@@ -33,7 +33,7 @@ pub struct Entry {
     pub url: String,
     /// The lockfile's integrity string verbatim, `sha512-` prefix included.
     pub sha512: String,
-    /// Lowercase hex — what `http_archive` expects.
+    /// Lowercase hex — what `http_file` expects.
     pub sha256: String,
     /// Compressed bytes.
     pub size: u64,
@@ -46,9 +46,9 @@ pub struct Entry {
     /// input, and re-deriving the root would mean re-downloading every
     /// tarball.
     ///
-    /// **Not** for `http_archive(strip_prefix = …)`: the prelude interpolates
-    /// that into a shell command unquoted, so a root containing a space
-    /// breaks the build. S4 emits it as the `[root]` sub-target instead.
+    /// No longer read by the emitter: `extract.cjs` drops the first path
+    /// component by position (S5.5 spec §3.2). It stays in the table because
+    /// removing it would be a format bump with no payoff.
     pub root: String,
     pub bin: BTreeMap<String, String>,
     pub has_install_script: bool,
