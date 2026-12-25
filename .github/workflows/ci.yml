@@ -148,10 +148,11 @@ jobs:
         working-directory: ${{ env.FIXTURE }}
       - name: buck2 run (peer instances, ESM root and the hoisted directory)
         # Each line is a defect that builds clean and fails only when Node
-        # runs: a peer-suffixed instance (peer ok), a "type": "module" root
-        # reinterpreting pudu's builder scripts or an archive that will not
-        # extract (pngjs ok, and the build before it), and a package that
-        # resolves only through .pnpm/node_modules (hoist ok).
+        # runs: the root's peer-suffixed instance linked to react 18 (peer ok),
+        # a "type": "module" root reinterpreting pudu's builder scripts or an
+        # archive that will not extract (pngjs ok, and the build before it),
+        # and js-tokens, a dependency of loose-envify only, resolving from
+        # react's store directory solely through .pnpm/node_modules (hoist ok).
         if: matrix.fixture == '03-peer-instances'
         run: |
           out=$(buck2 run //:main)
