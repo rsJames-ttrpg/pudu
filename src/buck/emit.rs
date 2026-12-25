@@ -36,9 +36,49 @@ pub fn importer_target_name(importer: &str) -> String {
     }
 }
 
+/// Which tree: an importer's full `node_modules`, or its production-only
+/// one (design §6.2). Orders by importer, then full before production.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TreeId {
+    pub importer: String,
+    pub prod: bool,
+}
+
+impl TreeId {
+    /// The target-name stem: the importer's name, plus `_prod` for the
+    /// production tree. Two trees must not share one.
+    fn stem(&self) -> String {
+        let name = importer_target_name(&self.importer);
+        if self.prod {
+            format!("{name}_prod")
+        } else {
+            name
+        }
+    }
+
+    /// The target's name: `<importer>_node_modules`, plus `_prod`.
+    fn target(&self) -> String {
+        let name = importer_target_name(&self.importer);
+        if self.prod {
+            format!("{name}_node_modules_prod")
+        } else {
+            format!("{name}_node_modules")
+        }
+    }
+
+    /// How an error names this tree to the person who must fix it.
+    fn describe(&self) -> String {
+        if self.prod {
+            format!("{} (production tree)", self.importer)
+        } else {
+            self.importer.clone()
+        }
+    }
+}
+
 pub fn render(
     entries: &BTreeMap<String, Entry>,
-    trees: &BTreeMap<String, store::Tree>,
+    trees: &BTreeMap<TreeId, store::Tree>,
     third_party_label: &str,
 ) -> Result<String, BuckError> {
     let mut out = String::from(HEADER);
@@ -75,27 +115,29 @@ pub fn render(
         out.push_str(")\n");
     }
 
-    // One `node_modules_tree` per importer, in `BTreeMap` order (which is
-    // importer-path order). Two importers can flatten to the same target
-    // name (`a/b` and `a_b`), which would produce a duplicate-target error
-    // from buck2 naming neither importer — caught here instead.
+    // Two `node_modules_tree`s per importer, in `BTreeMap` order (importer
+    // path, then full before production). Two importers can flatten to the
+    // same target name (`a/b` and `a_b`), which would produce a
+    // duplicate-target error from buck2 naming neither importer — caught
+    // here instead. The check is on the stem including `_prod`, so an
+    // importer named `x_prod` and the production tree of `x` are rejected
+    // too, though buck2 would see distinct target names: they read as the
+    // same thing.
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
-    for (importer, tree) in trees {
-        let name = importer_target_name(importer);
-        if let Some(first) = seen.get(&name) {
+    for (id, tree) in trees {
+        let importer = &id.importer;
+        let stem = id.stem();
+        if let Some(first) = seen.get(&stem) {
             return Err(BuckError::ImporterNameCollision {
-                target: name,
+                target: stem,
                 first: first.clone(),
-                second: importer.clone(),
+                second: id.describe(),
             });
         }
-        seen.insert(name.clone(), importer.clone());
+        seen.insert(stem, id.describe());
 
         out.push_str("\nnode_modules_tree(\n");
-        out.push_str(&format!(
-            "    name = {},\n",
-            starlark_string(&format!("{name}_node_modules"))
-        ));
+        out.push_str(&format!("    name = {},\n", starlark_string(&id.target())));
         if !tree.copies.is_empty() {
             out.push_str("    copies = {\n");
             for (dest, key) in &tree.copies {
@@ -327,6 +369,13 @@ mod tests {
         }
     }
 
+    fn tid(importer: &str, prod: bool) -> TreeId {
+        TreeId {
+            importer: importer.to_string(),
+            prod,
+        }
+    }
+
     #[test]
     fn the_root_importer_is_named_root() {
         assert_eq!(importer_target_name("."), "root");
@@ -340,7 +389,7 @@ mod tests {
     #[test]
     fn a_tree_target_is_emitted_per_importer() {
         let trees = BTreeMap::from([(
-            ".".to_string(),
+            tid(".", false),
             tree_of(
                 &[("left-pad", ".pnpm/left-pad@1.3.0/node_modules/left-pad")],
                 &[(
@@ -366,7 +415,7 @@ mod tests {
         let a = ".pnpm/p@1.0.0_x@1.0.0/node_modules/p";
         let b = ".pnpm/p@1.0.0_x@2.0.0/node_modules/p";
         let trees = BTreeMap::from([(
-            ".".to_string(),
+            tid(".", false),
             tree_of(&[("p", a)], &[(a, "p@1.0.0"), (b, "p@1.0.0")]),
         )]);
         let table = one("p@1.0.0", entry("https://r/p.tgz", "package", &[]));
@@ -383,7 +432,7 @@ mod tests {
     #[test]
     fn a_tree_naming_a_package_absent_from_the_table_is_an_error() {
         let trees = BTreeMap::from([(
-            ".".to_string(),
+            tid(".", false),
             tree_of(
                 &[],
                 &[(".pnpm/ghost@1.0.0/node_modules/ghost", "ghost@1.0.0")],
@@ -402,14 +451,14 @@ mod tests {
     /// to" — a failure no unit test on the store layout can reach.
     #[test]
     fn a_tree_target_is_visible_outside_the_third_party_directory() {
-        let trees = BTreeMap::from([("packages/app".to_string(), tree_of(&[], &[]))]);
+        let trees = BTreeMap::from([(tid("packages/app", false), tree_of(&[], &[]))]);
         let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
         assert!(out.contains("    visibility = [\"PUBLIC\"],\n)"), "{out}");
     }
 
     #[test]
     fn the_tree_macro_is_loaded() {
-        let trees = BTreeMap::from([(".".to_string(), tree_of(&[], &[]))]);
+        let trees = BTreeMap::from([(tid(".", false), tree_of(&[], &[]))]);
         let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
         assert!(out.contains("\"node_modules_tree\""));
     }
@@ -419,10 +468,62 @@ mod tests {
     #[test]
     fn colliding_importer_names_are_rejected() {
         let trees = BTreeMap::from([
-            ("a/b".to_string(), tree_of(&[], &[])),
-            ("a_b".to_string(), tree_of(&[], &[])),
+            (tid("a/b", false), tree_of(&[], &[])),
+            (tid("a_b", false), tree_of(&[], &[])),
         ]);
         let err = render(&BTreeMap::new(), &trees, "third-party/js").unwrap_err();
         assert!(matches!(err, BuckError::ImporterNameCollision { .. }));
+    }
+
+    #[test]
+    fn an_empty_tree_still_renders_a_valid_target() {
+        let trees = BTreeMap::from([(tid(".", true), tree_of(&[], &[]))]);
+        let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
+        assert!(
+            out.ends_with(
+                "\nnode_modules_tree(\n    name = \"root_node_modules_prod\",\n    \
+                 visibility = [\"PUBLIC\"],\n)\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("copies ="), "{out}");
+        assert!(!out.contains("links ="), "{out}");
+    }
+
+    #[test]
+    fn the_prod_tree_is_named_with_a_prod_suffix() {
+        let trees = BTreeMap::from([
+            (tid("packages/app", true), tree_of(&[], &[])),
+            (tid("packages/app", false), tree_of(&[], &[])),
+        ]);
+        let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
+        let full = out.find("name = \"packages_app_node_modules\",").unwrap();
+        let prod = out
+            .find("name = \"packages_app_node_modules_prod\",")
+            .unwrap();
+        assert!(full < prod, "full tree first: {out}");
+    }
+
+    /// An importer literally named `x_prod` and the production tree of `x`
+    /// both stem `x_prod`.
+    #[test]
+    fn an_importer_named_for_another_importers_prod_tree_is_rejected() {
+        let trees = BTreeMap::from([
+            (tid("x", true), tree_of(&[], &[])),
+            (tid("x_prod", false), tree_of(&[], &[])),
+        ]);
+        let err = render(&BTreeMap::new(), &trees, "third-party/js").unwrap_err();
+        match err {
+            BuckError::ImporterNameCollision {
+                target,
+                first,
+                second,
+            } => {
+                assert_eq!(target, "x_prod");
+                assert_eq!(first, "x (production tree)");
+                assert_eq!(second, "x_prod");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

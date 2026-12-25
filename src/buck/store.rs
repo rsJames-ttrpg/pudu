@@ -66,8 +66,19 @@ fn bins_of<'a>(
     entries.get(&package).into_iter().flat_map(|e| e.bin.iter())
 }
 
+/// Whether a tree of these root `kinds` follows an edge of this kind.
+///
+/// Production edges always; optional edges only when the tree has optional
+/// roots (pnpm's `--no-optional` leaves them out). The copy set, the sibling
+/// links and the hoist plan all ask this one question, so a link never names
+/// a package the tree did not copy.
+fn follows(kinds: &[RootKind], edge: EdgeKind) -> bool {
+    edge == EdgeKind::Prod || kinds.contains(&RootKind::Optional)
+}
+
 /// The snapshot keys reachable from `importer`'s roots of the given `kinds`,
-/// walking edges and stopping at anything absent from `nodes`.
+/// walking the edges `follows` allows and stopping at anything absent from
+/// `nodes`.
 ///
 /// The graph contains cycles (normal in real lockfiles — see
 /// `graph::find_cycles`), so this tracks a visited set rather than
@@ -94,7 +105,7 @@ fn reachable(
         let Some(node) = graph.nodes.get(key) else {
             continue;
         };
-        for edge in &node.edges {
+        for edge in node.edges.iter().filter(|e| follows(kinds, e.kind)) {
             if nodes.contains(&edge.target) && !seen.contains(&edge.target) {
                 stack.push(&edge.target);
             }
@@ -195,7 +206,7 @@ pub fn hoist_plan(
     kinds: &[RootKind],
     preclaimed: &BTreeSet<String>,
 ) -> BTreeMap<String, String> {
-    let include_optional = kinds.contains(&RootKind::Optional);
+    let include_optional = follows(kinds, EdgeKind::Optional);
 
     // Every direct dependency, in the order pnpm spreads them:
     // `{ ...devDependencies, ...dependencies, ...optionalDependencies }`.
@@ -306,7 +317,7 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
             format!("{}@{}", node.name, node.version),
         );
 
-        for edge in &node.edges {
+        for edge in node.edges.iter().filter(|e| follows(spec.kinds, e.kind)) {
             let Some(target) = graph.nodes.get(&edge.target) else {
                 continue;
             };
@@ -1216,5 +1227,139 @@ snapshots:
                 .contains_key(".pnpm/has-alias@1.0.0/node_modules/string-width"),
             "the alias must not also appear under the target's own name"
         );
+    }
+
+    /// `app` depends on `lib` (production), `tool` (dev) and `fsev`
+    /// (optional). `lib` depends on `shared` and optionally on `native`;
+    /// `tool` depends on `dev-only` and `shared`.
+    fn kinds_lockfile() -> Lockfile {
+        serde_norway::from_str(
+            r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      lib: {specifier: 1.0.0, version: 1.0.0}
+    devDependencies:
+      tool: {specifier: 1.0.0, version: 1.0.0}
+    optionalDependencies:
+      fsev: {specifier: 1.0.0, version: 1.0.0}
+  empty-prod:
+    devDependencies:
+      tool: {specifier: 1.0.0, version: 1.0.0}
+packages:
+  lib@1.0.0: {resolution: {integrity: sha512-x}}
+  tool@1.0.0: {resolution: {integrity: sha512-x}}
+  fsev@1.0.0: {resolution: {integrity: sha512-x}}
+  shared@1.0.0: {resolution: {integrity: sha512-x}}
+  native@1.0.0: {resolution: {integrity: sha512-x}}
+  dev-only@1.0.0: {resolution: {integrity: sha512-x}}
+snapshots:
+  lib@1.0.0:
+    dependencies: {shared: 1.0.0}
+    optionalDependencies: {native: 1.0.0}
+  tool@1.0.0:
+    dependencies: {dev-only: 1.0.0, shared: 1.0.0}
+  fsev@1.0.0: {}
+  shared@1.0.0: {}
+  native@1.0.0: {}
+  dev-only@1.0.0: {}
+"#,
+        )
+        .unwrap()
+    }
+
+    fn tree_of_kinds(graph: &Graph, importer: &str, kinds: &[RootKind], hoist: bool) -> Tree {
+        build(
+            graph,
+            &entries(&[]),
+            &TreeSpec {
+                importer,
+                nodes: &all_nodes(graph),
+                kinds,
+                hoist,
+            },
+        )
+    }
+
+    fn copied(t: &Tree, name: &str) -> bool {
+        t.copies
+            .values()
+            .any(|k| k.starts_with(&format!("{name}@")))
+    }
+
+    #[test]
+    fn a_tree_built_from_prod_and_optional_roots_omits_a_dev_only_package() {
+        let graph = Graph::build(&kinds_lockfile()).unwrap();
+        let full = tree_of_kinds(&graph, ".", ALL_KINDS, false);
+        let prod = tree_of_kinds(&graph, ".", &[RootKind::Prod, RootKind::Optional], false);
+        assert!(copied(&full, "dev-only") && copied(&full, "tool"));
+        assert!(!copied(&prod, "dev-only"), "{:?}", prod.copies);
+        assert!(!copied(&prod, "tool"));
+        assert!(!prod.links.contains_key("tool"));
+        // Shared with a production package, so it stays; so do the optional
+        // root and the optional edge.
+        for kept in ["lib", "shared", "fsev", "native"] {
+            assert!(copied(&prod, kept), "{kept} missing: {:?}", prod.copies);
+        }
+        assert!(prod.links.contains_key("fsev"));
+    }
+
+    #[test]
+    fn an_importer_with_no_production_dependencies_yields_an_empty_tree() {
+        let graph = Graph::build(&kinds_lockfile()).unwrap();
+        let prod = tree_of_kinds(
+            &graph,
+            "empty-prod",
+            &[RootKind::Prod, RootKind::Optional],
+            true,
+        );
+        assert_eq!(prod, Tree::default());
+    }
+
+    /// The hoist plan and the copy set must walk the same edges for any
+    /// `kinds`: a link to a package that was not copied dangles, and a copy
+    /// nothing can link is dead weight. With `[Prod]` the optional edge to
+    /// `native` and the optional root `fsev` are both out.
+    #[test]
+    fn the_hoist_plan_and_the_copy_set_follow_the_same_edges_for_any_kinds() {
+        let graph = Graph::build(&kinds_lockfile()).unwrap();
+        for kinds in [
+            &[RootKind::Prod][..],
+            &[RootKind::Prod, RootKind::Optional][..],
+            &[RootKind::Dev][..],
+            ALL_KINDS,
+        ] {
+            let t = tree_of_kinds(&graph, ".", kinds, true);
+            let copied_keys: BTreeSet<&str> = t.copies.values().map(String::as_str).collect();
+            for (dest, target) in &t.links {
+                if target.starts_with("../") {
+                    let dir = target.split('/').find(|part| *part != "..").unwrap();
+                    assert!(
+                        t.copies
+                            .keys()
+                            .any(|c| c.starts_with(&format!(".pnpm/{dir}/"))),
+                        "{kinds:?}: {dest} -> {target} dangles"
+                    );
+                }
+            }
+            let reached = reachable(&graph, &all_nodes(&graph), ".", kinds);
+            let copied_from_reach: BTreeSet<String> = reached
+                .iter()
+                .map(|k| {
+                    let n = &graph.nodes[k];
+                    format!("{}@{}", n.name, n.version)
+                })
+                .collect();
+            assert_eq!(
+                copied_keys,
+                copied_from_reach.iter().map(String::as_str).collect(),
+                "{kinds:?}"
+            );
+        }
+        let prod_only = tree_of_kinds(&graph, ".", &[RootKind::Prod], true);
+        assert!(!copied(&prod_only, "native"), "{:?}", prod_only.copies);
+        assert!(!prod_only.links.keys().any(|l| l.contains("native")));
+        assert!(prod_only.links.contains_key(".pnpm/node_modules/shared"));
     }
 }
