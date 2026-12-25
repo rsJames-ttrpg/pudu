@@ -140,6 +140,36 @@ fn the_fixtures_toolchains_buck_contains_inits_managed_block() {
     );
 }
 
+fn peer_instances_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/03-peer-instances")
+}
+
+/// The peer-instances fixture carries its own hand-copies of the same two
+/// files; they must not drift from init's either.
+#[test]
+fn the_peer_instances_fixtures_toolchains_bzl_matches_what_init_writes() {
+    let on_disk =
+        std::fs::read_to_string(peer_instances_dir().join("third-party/js/toolchains.bzl"))
+            .expect("fixture toolchains.bzl is readable");
+    assert_eq!(
+        on_disk,
+        pudu::cli::init::TOOLCHAINS_BZL,
+        "the fixture's toolchains.bzl has drifted from init's; re-copy the constant"
+    );
+}
+
+#[test]
+fn the_peer_instances_fixtures_toolchains_buck_contains_inits_managed_block() {
+    let on_disk = std::fs::read_to_string(peer_instances_dir().join("toolchains/BUCK"))
+        .expect("fixture toolchains/BUCK is readable");
+    let block = pudu::cli::toolchain::managed_block("@root//third-party/js:toolchains.bzl");
+    assert!(
+        on_disk.contains(&block),
+        "the fixture's toolchains/BUCK has drifted from init's managed block.\n\
+         expected to contain:\n{block}\nfound:\n{on_disk}"
+    );
+}
+
 #[cfg(test)]
 mod resolve_tests {
     use super::resolve;

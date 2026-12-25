@@ -435,6 +435,59 @@ fn the_pure_js_fixture_emits_stable_output() {
     );
 }
 
+#[test]
+fn the_peer_instances_fixture_emits_stable_output() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/buck/03-peer-instances");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+
+    common::pudu(tmp.path()).arg("buckify").assert().success();
+
+    let tp = tmp.path().join("third-party/js");
+    let buck = std::fs::read_to_string(tp.join("BUCK")).unwrap();
+
+    assert!(
+        !buck.contains("[root]"),
+        "no package target has a [root] sub-target: {buck}"
+    );
+
+    // Every package a tree names must be defined, or the tree would fail at
+    // analysis only when something builds it.
+    let defined: std::collections::BTreeSet<String> = buck
+        .lines()
+        .filter(|l| l.trim_start().starts_with("name = \""))
+        .map(|l| {
+            l.trim()
+                .trim_start_matches("name = \"")
+                .trim_end_matches("\",")
+                .to_string()
+        })
+        .collect();
+    let named: Vec<&str> = buck
+        .lines()
+        .filter_map(|l| l.split_once("\": \"//third-party/js:"))
+        .filter_map(|(_, rest)| rest.strip_suffix("\","))
+        .collect();
+    assert!(!named.is_empty(), "the trees name no packages at all");
+    for n in named {
+        assert!(
+            defined.contains(n),
+            "tree names //third-party/js:{n}, which no target defines"
+        );
+    }
+
+    insta::assert_snapshot!("peer_instances_BUCK", buck);
+    insta::assert_snapshot!(
+        "peer_instances_pudu_bzl",
+        std::fs::read_to_string(tp.join("pudu.bzl")).unwrap()
+    );
+    insta::assert_snapshot!(
+        "peer_instances_config_BUCK",
+        std::fs::read_to_string(tp.join("config/BUCK")).unwrap()
+    );
+}
+
 /// Runs `buckify` with `third_party_dir` set to `raw` and asserts it is
 /// rejected as `InputInvalid` (exit 3) with the `unusable_third_party_dir`
 /// diagnostic code, and that nothing is written.
