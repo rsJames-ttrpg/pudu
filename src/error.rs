@@ -155,6 +155,20 @@ pub enum ConfigError {
     #[diagnostic(code(pudu::config::duplicate_platform))]
     DuplicatePlatform { first: String, second: String },
 
+    #[error(
+        "platforms `{first}` and `{second}` emit the same constraint labels ({}), so Buck cannot tell them apart",
+        labels.join(", ")
+    )]
+    #[diagnostic(
+        code(pudu::config::indistinguishable_platforms),
+        help("declare `libc` on both platforms, or give them distinct `constraints`")
+    )]
+    IndistinguishablePlatforms {
+        first: String,
+        second: String,
+        labels: Vec<String>,
+    },
+
     #[error("platform `{platform}`: `{label}` is not a Buck target label")]
     #[diagnostic(
         code(pudu::config::bad_constraint_label),
