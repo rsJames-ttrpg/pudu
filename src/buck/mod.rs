@@ -135,7 +135,7 @@ impl Generated {
 pub fn generate(
     entries: &BTreeMap<String, Entry>,
     platforms: &BTreeMap<String, Platform>,
-    trees: &BTreeMap<String, store::Tree>,
+    trees: &BTreeMap<emit::TreeId, store::Tree>,
     third_party_dir: &Path,
 ) -> Result<Generated, BuckError> {
     let label =

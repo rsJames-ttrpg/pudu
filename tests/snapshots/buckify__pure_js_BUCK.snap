@@ -135,6 +135,45 @@ node_modules_tree(
 )
 
 node_modules_tree(
+    name = "root_node_modules_prod",
+    copies = {
+        ".pnpm/@jridgewell+gen-mapping@0.3.5/node_modules/@jridgewell/gen-mapping": "//third-party/js:@jridgewell+gen-mapping@0.3.5",
+        ".pnpm/@jridgewell+resolve-uri@3.1.2/node_modules/@jridgewell/resolve-uri": "//third-party/js:@jridgewell+resolve-uri@3.1.2",
+        ".pnpm/@jridgewell+set-array@1.2.1/node_modules/@jridgewell/set-array": "//third-party/js:@jridgewell+set-array@1.2.1",
+        ".pnpm/@jridgewell+sourcemap-codec@1.5.0/node_modules/@jridgewell/sourcemap-codec": "//third-party/js:@jridgewell+sourcemap-codec@1.5.0",
+        ".pnpm/@jridgewell+trace-mapping@0.3.25/node_modules/@jridgewell/trace-mapping": "//third-party/js:@jridgewell+trace-mapping@0.3.25",
+        ".pnpm/@types+node@22.20.0/node_modules/@types/node": "//third-party/js:@types+node@22.20.0",
+        ".pnpm/debug@4.3.4/node_modules/debug": "//third-party/js:debug@4.3.4",
+        ".pnpm/left-pad@1.3.0/node_modules/left-pad": "//third-party/js:left-pad@1.3.0",
+        ".pnpm/ms@2.1.2/node_modules/ms": "//third-party/js:ms@2.1.2",
+        ".pnpm/semver@7.6.3/node_modules/semver": "//third-party/js:semver@7.6.3",
+        ".pnpm/undici-types@6.21.0/node_modules/undici-types": "//third-party/js:undici-types@6.21.0",
+    },
+    links = {
+        ".bin/semver": "../.pnpm/semver@7.6.3/node_modules/semver/bin/semver.js",
+        ".pnpm/@jridgewell+gen-mapping@0.3.5/node_modules/@jridgewell/set-array": "../../../@jridgewell+set-array@1.2.1/node_modules/@jridgewell/set-array",
+        ".pnpm/@jridgewell+gen-mapping@0.3.5/node_modules/@jridgewell/sourcemap-codec": "../../../@jridgewell+sourcemap-codec@1.5.0/node_modules/@jridgewell/sourcemap-codec",
+        ".pnpm/@jridgewell+gen-mapping@0.3.5/node_modules/@jridgewell/trace-mapping": "../../../@jridgewell+trace-mapping@0.3.25/node_modules/@jridgewell/trace-mapping",
+        ".pnpm/@jridgewell+trace-mapping@0.3.25/node_modules/@jridgewell/resolve-uri": "../../../@jridgewell+resolve-uri@3.1.2/node_modules/@jridgewell/resolve-uri",
+        ".pnpm/@jridgewell+trace-mapping@0.3.25/node_modules/@jridgewell/sourcemap-codec": "../../../@jridgewell+sourcemap-codec@1.5.0/node_modules/@jridgewell/sourcemap-codec",
+        ".pnpm/@types+node@22.20.0/node_modules/undici-types": "../../undici-types@6.21.0/node_modules/undici-types",
+        ".pnpm/debug@4.3.4/node_modules/ms": "../../ms@2.1.2/node_modules/ms",
+        ".pnpm/node_modules/@jridgewell/resolve-uri": "../../@jridgewell+resolve-uri@3.1.2/node_modules/@jridgewell/resolve-uri",
+        ".pnpm/node_modules/@jridgewell/set-array": "../../@jridgewell+set-array@1.2.1/node_modules/@jridgewell/set-array",
+        ".pnpm/node_modules/@jridgewell/sourcemap-codec": "../../@jridgewell+sourcemap-codec@1.5.0/node_modules/@jridgewell/sourcemap-codec",
+        ".pnpm/node_modules/@jridgewell/trace-mapping": "../../@jridgewell+trace-mapping@0.3.25/node_modules/@jridgewell/trace-mapping",
+        ".pnpm/node_modules/ms": "../ms@2.1.2/node_modules/ms",
+        ".pnpm/node_modules/undici-types": "../undici-types@6.21.0/node_modules/undici-types",
+        "@jridgewell/gen-mapping": "../.pnpm/@jridgewell+gen-mapping@0.3.5/node_modules/@jridgewell/gen-mapping",
+        "@types/node": "../.pnpm/@types+node@22.20.0/node_modules/@types/node",
+        "debug": ".pnpm/debug@4.3.4/node_modules/debug",
+        "left-pad": ".pnpm/left-pad@1.3.0/node_modules/left-pad",
+        "semver": ".pnpm/semver@7.6.3/node_modules/semver",
+    },
+    visibility = ["PUBLIC"],
+)
+
+node_modules_tree(
     name = "packages_app_node_modules",
     copies = {
         ".pnpm/debug@4.3.4/node_modules/debug": "//third-party/js:debug@4.3.4",
@@ -149,7 +188,33 @@ node_modules_tree(
 )
 
 node_modules_tree(
+    name = "packages_app_node_modules_prod",
+    copies = {
+        ".pnpm/debug@4.3.4/node_modules/debug": "//third-party/js:debug@4.3.4",
+        ".pnpm/ms@2.1.2/node_modules/ms": "//third-party/js:ms@2.1.2",
+    },
+    links = {
+        ".pnpm/debug@4.3.4/node_modules/ms": "../../ms@2.1.2/node_modules/ms",
+        ".pnpm/node_modules/ms": "../ms@2.1.2/node_modules/ms",
+        "debug": ".pnpm/debug@4.3.4/node_modules/debug",
+    },
+    visibility = ["PUBLIC"],
+)
+
+node_modules_tree(
     name = "packages_legacy_node_modules",
+    copies = {
+        ".pnpm/semver@6.3.1/node_modules/semver": "//third-party/js:semver@6.3.1",
+    },
+    links = {
+        ".bin/semver": "../.pnpm/semver@6.3.1/node_modules/semver/bin/semver.js",
+        "semver": ".pnpm/semver@6.3.1/node_modules/semver",
+    },
+    visibility = ["PUBLIC"],
+)
+
+node_modules_tree(
+    name = "packages_legacy_node_modules_prod",
     copies = {
         ".pnpm/semver@6.3.1/node_modules/semver": "//third-party/js:semver@6.3.1",
     },

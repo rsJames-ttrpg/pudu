@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use anyhow::Result;
 
 use crate::buck;
+use crate::buck::emit::TreeId;
 use crate::cli::context::load_validated;
 use crate::cli::vendor::build_plan;
 use crate::error::{VendorError, render};
@@ -105,21 +106,26 @@ pub fn run(check: bool) -> Result<()> {
         }
     }
 
-    // Every root kind until per-tree kinds arrive (design §6.2).
-    let kinds = [RootKind::Prod, RootKind::Dev, RootKind::Optional];
-    let trees: BTreeMap<String, buck::store::Tree> = importers
+    // Two trees per importer (design §6.2): every root kind, and the
+    // production-only one that leaves out dev dependencies.
+    let all_kinds = [RootKind::Prod, RootKind::Dev, RootKind::Optional];
+    let prod_kinds = [RootKind::Prod, RootKind::Optional];
+    let trees: BTreeMap<TreeId, buck::store::Tree> = importers
         .into_iter()
-        .map(|importer| {
-            let spec = buck::store::TreeSpec {
-                importer,
-                nodes: &union,
-                kinds: &kinds,
-                hoist: config.store.hoist,
-            };
-            (
-                importer.to_string(),
-                buck::store::build(&graph, entries, &spec),
-            )
+        .flat_map(|importer| {
+            [(false, &all_kinds[..]), (true, &prod_kinds[..])].map(|(prod, kinds)| {
+                let spec = buck::store::TreeSpec {
+                    importer,
+                    nodes: &union,
+                    kinds,
+                    hoist: config.store.hoist,
+                };
+                let id = TreeId {
+                    importer: importer.to_string(),
+                    prod,
+                };
+                (id, buck::store::build(&graph, entries, &spec))
+            })
         })
         .collect();
 
