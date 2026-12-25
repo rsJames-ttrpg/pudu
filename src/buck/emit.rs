@@ -359,6 +359,27 @@ mod tests {
         ));
     }
 
+    /// Peer-suffixed instances are separate copies in the tree but one
+    /// archive: the package table has one entry, so one `npm_package`.
+    #[test]
+    fn two_peer_instances_of_one_package_share_one_archive_target() {
+        let a = ".pnpm/p@1.0.0_x@1.0.0/node_modules/p";
+        let b = ".pnpm/p@1.0.0_x@2.0.0/node_modules/p";
+        let trees = BTreeMap::from([(
+            ".".to_string(),
+            tree_of(&[("p", a)], &[(a, "p@1.0.0"), (b, "p@1.0.0")]),
+        )]);
+        let table = one("p@1.0.0", entry("https://r/p.tgz", "package", &[]));
+        let out = render(&table, &trees, "third-party/js").unwrap();
+        assert_eq!(out.matches("name = \"p@1.0.0\"").count(), 1, "{out}");
+        for path in [a, b] {
+            assert!(
+                out.contains(&format!("\"{path}\": \"//third-party/js:p@1.0.0\"")),
+                "{out}"
+            );
+        }
+    }
+
     #[test]
     fn a_tree_naming_a_package_absent_from_the_table_is_an_error() {
         let trees = BTreeMap::from([(

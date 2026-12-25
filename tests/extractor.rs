@@ -464,6 +464,19 @@ fn an_old_style_directory_entry_is_not_written_as_a_file() {
 }
 
 #[test]
+fn a_trailing_slash_entry_with_a_body_is_an_error() {
+    // A directory has no data. A regular entry named like one but carrying a
+    // body is malformed, not a directory to skip.
+    let run = extract(
+        &Tar::default()
+            .entry("package/lib/", EntryType::Regular, 0o644, b"payload")
+            .gz(),
+        &[],
+    );
+    run.assert_failed_naming("package/lib/");
+}
+
+#[test]
 fn a_ustar_prefix_is_joined_to_the_name() {
     let mut h = Header::new_ustar();
     h.as_ustar_mut().unwrap().prefix[.."package/deep".len()].copy_from_slice(b"package/deep");

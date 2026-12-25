@@ -94,8 +94,8 @@ hoisted() {
 capture() {
   local name="$1" os="$2" cpu="$3" libc="$4"
   local full prod
-  full="$(mktemp -d)"
-  prod="$(mktemp -d)"
+  full="$(mktemp -d "$OUT/full.XXXXXX")"
+  prod="$(mktemp -d "$OUT/prod.XXXXXX")"
 
   install "$full" "$os" "$cpu" "$libc"
   if ! store_listing "$full" | diff -q - "$HERE/$name.txt" >/dev/null; then
