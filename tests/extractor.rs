@@ -110,6 +110,12 @@ impl Run {
 /// Writes the archive, the manifest and the script to separate places, then
 /// runs `node extract.cjs <manifest> <outDir>` — the script's whole CLI.
 fn extract(tgz: &[u8], bins: &[&str]) -> Run {
+    extract_to(tgz, bins, "")
+}
+
+/// The same, with `suffix` appended to the output directory argument, to
+/// spell it `out/` or `out/.` without changing the directory it names.
+fn extract_to(tgz: &[u8], bins: &[&str], suffix: &str) -> Run {
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("pkg.tgz");
     std::fs::write(&archive, tgz).unwrap();
@@ -128,7 +134,7 @@ fn extract(tgz: &[u8], bins: &[&str]) -> Run {
     let output = match std::process::Command::new("node")
         .arg(&script)
         .arg(&manifest)
-        .arg(&out)
+        .arg(format!("{}{suffix}", out.display()))
         .output()
     {
         Ok(o) => o,
@@ -373,4 +379,99 @@ fn a_corrupt_header_checksum_is_an_error() {
     // checksum was computed leaves the stored checksum wrong.
     tar.0[0] = b'Q';
     extract(&tar.gz(), &[]).assert_failed_naming("checksum");
+}
+
+/// A pax record, `<len> <key>=<value>\n`, where `<len>` counts the whole
+/// record including its own digits.
+fn pax_record(key: &str, value: &str) -> String {
+    let body = format!(" {key}={value}\n");
+    let mut len = body.len();
+    while (len.to_string().len() + body.len()) != len {
+        len = len.to_string().len() + body.len();
+    }
+    format!("{len}{body}")
+}
+
+#[test]
+fn an_output_directory_spelled_with_a_trailing_slash_still_extracts() {
+    let run = extract_to(
+        &Tar::default().file("package/lib/index.js", 0o644, "x").gz(),
+        &[],
+        "/",
+    );
+    run.assert_ok();
+    assert_eq!(run.read("lib/index.js"), "x");
+}
+
+#[test]
+fn a_pax_size_is_not_applied_to_a_following_long_name_header() {
+    let deep = "d".repeat(120);
+    let path = format!("package/{deep}/f.js");
+    let pax = pax_record("size", "3");
+    let long = format!("{path}\0");
+
+    let mut tar = Tar::default();
+    tar.raw(
+        &header(
+            Header::new_ustar(),
+            "PaxHeader/f.js",
+            EntryType::XHeader,
+            0o644,
+            pax.len() as u64,
+        ),
+        pax.as_bytes(),
+    );
+    tar.raw(
+        &header(
+            Header::new_gnu(),
+            "././@LongLink",
+            EntryType::GNULongName,
+            0o644,
+            long.len() as u64,
+        ),
+        long.as_bytes(),
+    );
+    tar.raw(
+        &header(
+            Header::new_gnu(),
+            &path[..100],
+            EntryType::Regular,
+            0o644,
+            3,
+        ),
+        b"abc",
+    );
+
+    let run = extract(&tar.gz(), &[]);
+    run.assert_ok();
+    assert_eq!(run.read(&format!("{deep}/f.js")), "abc");
+}
+
+#[test]
+fn an_old_style_directory_entry_is_not_written_as_a_file() {
+    // Before typeflag `5` existed, a directory was a regular entry whose
+    // name ended in `/`.
+    let run = extract(
+        &Tar::default()
+            .entry("package/lib/", EntryType::Regular, 0o755, b"")
+            .file("package/lib/x.js", 0o644, "x")
+            .gz(),
+        &[],
+    );
+    run.assert_ok();
+    assert!(run.out.join("lib").is_dir(), "lib must be a directory");
+    assert_eq!(run.read("lib/x.js"), "x");
+}
+
+#[test]
+fn a_ustar_prefix_is_joined_to_the_name() {
+    let mut h = Header::new_ustar();
+    h.as_ustar_mut().unwrap().prefix[.."package/deep".len()].copy_from_slice(b"package/deep");
+    let h = header(h, "file.js", EntryType::Regular, 0o644, 2);
+    let mut tar = Tar::default();
+    tar.raw(&h, b"ok");
+
+    let run = extract(&tar.gz(), &[]);
+    run.assert_ok();
+    assert_eq!(run.read("deep/file.js"), "ok");
 }

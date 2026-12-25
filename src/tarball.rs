@@ -266,10 +266,17 @@ pub fn file_list(bytes: &[u8]) -> Result<BTreeSet<String>, VendorError> {
         .map_err(|e| malformed(format!("cannot read tar entries: {e}")))?
     {
         let entry = entry.map_err(|e| malformed(format!("cannot read tar entry: {e}")))?;
-        if !entry.header().entry_type().is_file() {
+        // Regular and contiguous files, as the extractor takes them; an
+        // old-style directory (a regular entry named with a trailing `/`)
+        // is not a file.
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_contiguous()) {
             continue;
         }
         let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        if path.ends_with('/') {
+            continue;
+        }
         let Some((_, rest)) = path.split_once('/') else {
             return Err(malformed(format!(
                 "entry `{path}` has no directory component to drop"
@@ -527,6 +534,48 @@ mod tests {
                 "package.json".to_string(),
                 "ts5.6/index.d.ts".to_string(),
             ])
+        );
+    }
+
+    /// A gzipped tar of `(path, type, body)` entries, written byte for byte
+    /// so that a type the builder has no opinion about still lands as given.
+    fn typed_tarball(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for (path, kind, body) in entries {
+            let mut h = tar::Header::new_ustar();
+            h.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+            h.set_mode(0o644);
+            h.set_size(body.len() as u64);
+            h.set_entry_type(*kind);
+            h.set_cksum();
+            raw.extend_from_slice(h.as_bytes());
+            raw.extend_from_slice(body.as_bytes());
+            raw.extend(std::iter::repeat_n(0, (512 - body.len() % 512) % 512));
+        }
+        raw.extend(std::iter::repeat_n(0, 1024));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&raw).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn file_list_counts_a_contiguous_entry_as_a_file() {
+        let bytes = typed_tarball(&[("package/contiguous.js", tar::EntryType::Continuous, "x")]);
+        assert_eq!(
+            file_list(&bytes).unwrap(),
+            BTreeSet::from(["contiguous.js".to_string()])
+        );
+    }
+
+    #[test]
+    fn file_list_does_not_list_an_old_style_directory_entry() {
+        let bytes = typed_tarball(&[
+            ("package/lib/", tar::EntryType::Regular, ""),
+            ("package/lib/x.js", tar::EntryType::Regular, "x"),
+        ]);
+        assert_eq!(
+            file_list(&bytes).unwrap(),
+            BTreeSet::from(["lib/x.js".to_string()])
         );
     }
 
