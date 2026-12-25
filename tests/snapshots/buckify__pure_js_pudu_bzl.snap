@@ -185,7 +185,11 @@ function main() {
     }
 
     const type = String.fromCharCode(block[156] || 0x30);
-    const size = pax.size !== undefined ? Number(pax.size) : number(block, 124, 12, "size");
+    // A pax `size` belongs to the next real entry, not to the metadata
+    // headers (`x`, `g`, `L`, `K`) that may sit between it and that entry.
+    const metadata = type === "x" || type === "g" || type === "L" || type === "K";
+    const size =
+      !metadata && pax.size !== undefined ? Number(pax.size) : number(block, 124, 12, "size");
     if (!Number.isSafeInteger(size) || size < 0) fail(`${archive}: bad size at offset ${at}`);
     const dataStart = at + BLOCK;
     const dataEnd = dataStart + size;
@@ -213,7 +217,10 @@ function main() {
     pax = {};
     longName = null;
 
-    if (type === "0" || type === "7") {
+    if ((type === "0" || type === "7") && entryPath.endsWith("/")) {
+      // A directory written before typeflag `5` existed: a regular entry
+      // whose name ends in `/`. Directories are made for the files in them.
+    } else if (type === "0" || type === "7") {
       const rel = within(entryPath);
       const mode = number(block, 100, 8, "mode");
       files.set(rel, { data, executable: (mode & 0o111) !== 0 || bins.has(rel), entryPath });
@@ -227,10 +234,13 @@ function main() {
     }
   }
 
+  // Resolved once, so that `out/` and `out` are the same directory and the
+  // walk up from a file's directory ends at it (or at the filesystem root).
+  const root = path.resolve(outDir);
   const made = new Set();
   function directory(dir) {
     if (made.has(dir)) return;
-    if (dir !== outDir) directory(path.dirname(dir));
+    if (dir !== root && path.dirname(dir) !== dir) directory(path.dirname(dir));
     try {
       fs.mkdirSync(dir);
     } catch (e) {
@@ -240,9 +250,9 @@ function main() {
     made.add(dir);
   }
 
-  directory(outDir);
+  directory(root);
   for (const [rel, file] of files) {
-    const dest = path.join(outDir, rel);
+    const dest = path.join(root, rel);
     const mode = file.executable ? 0o755 : 0o644;
     try {
       directory(path.dirname(dest));
