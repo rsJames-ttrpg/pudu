@@ -98,7 +98,7 @@ def _node_modules_tree_impl(ctx):
     path is ever interpolated into a command line.
     """
     out = ctx.actions.declare_output("node_modules", dir = True)
-    builder = ctx.actions.write("build_tree.js", _BUILD_TREE)
+    builder = ctx.actions.write("build_tree.cjs", _BUILD_TREE)
     copies = {
         dest: dep[DefaultInfo].default_outputs[0]
         for dest, dep in ctx.attrs.copies.items()
@@ -159,7 +159,7 @@ def _node_app_dir(ctx):
     """
     tree = ctx.attrs.node_modules[DefaultInfo].default_outputs[0]
     app = ctx.actions.declare_output("app", dir = True)
-    builder = ctx.actions.write("build_app.js", _BUILD_APP)
+    builder = ctx.actions.write("build_app.cjs", _BUILD_APP)
     copies = {src.short_path: src for src in ctx.attrs.srcs}
     manifest = ctx.actions.write_json(
         "app_manifest.json",
