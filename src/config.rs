@@ -21,6 +21,7 @@ pub struct Config {
     pub fixups: FixupsConfig,
     pub scripts: ScriptsConfig,
     pub buck: BuckConfig,
+    pub store: StoreConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -66,6 +67,13 @@ pub struct BuckConfig {
     pub node_toolchain: String,
 }
 
+/// The generated `node_modules` trees (design §5.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreConfig {
+    /// Emit pnpm's hoisted `.pnpm/node_modules` directory.
+    pub hoist: bool,
+}
+
 // --- Raw (on-disk) shapes -------------------------------------------------
 
 pub(crate) fn default_third_party_dir() -> PathBuf {
@@ -103,6 +111,8 @@ struct RawConfig {
     scripts: RawScripts,
     #[serde(default)]
     buck: RawBuck,
+    #[serde(default)]
+    store: RawStore,
 }
 
 // `flatten` collects the scope keys, so `deny_unknown_fields` cannot be used here.
@@ -169,6 +179,21 @@ impl Default for RawBuck {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStore {
+    #[serde(default = "default_true")]
+    hoist: bool,
+}
+
+impl Default for RawStore {
+    fn default() -> Self {
+        Self {
+            hoist: default_true(),
+        }
+    }
+}
+
 fn parse_fixup_registry(value: &str) -> Result<FixupRegistry> {
     if value == "none" {
         return Ok(FixupRegistry::None);
@@ -228,6 +253,9 @@ impl Config {
             buck: BuckConfig {
                 file_name: raw.buck.file_name,
                 node_toolchain: raw.buck.node_toolchain,
+            },
+            store: StoreConfig {
+                hoist: raw.store.hoist,
             },
         })
     }
@@ -544,6 +572,37 @@ registry_rev = "deadbeef"
         assert_eq!(c.buck.node_toolchain, "toolchains//:node");
         assert_eq!(c.fixups.registry, FixupRegistry::None);
         assert!(c.fixups.allow_local_overrides);
+    }
+
+    #[test]
+    fn hoisting_is_on_by_default() {
+        let c = Config::from_str(
+            "lockfile_path = \"x\"\n[platforms.p]\nos=\"linux\"\ncpu=\"x64\"\n",
+            Path::new("pudu.toml"),
+        )
+        .unwrap();
+        assert!(c.store.hoist);
+    }
+
+    #[test]
+    fn explicit_store_hoist_false_is_honored() {
+        let c = Config::from_str(
+            "lockfile_path = \"x\"\n[platforms.p]\nos=\"linux\"\ncpu=\"x64\"\n[store]\nhoist = false\n",
+            Path::new("pudu.toml"),
+        )
+        .unwrap();
+        assert!(!c.store.hoist);
+    }
+
+    #[test]
+    fn rejects_unknown_store_key() {
+        let err = Config::from_str(
+            "lockfile_path = \"x\"\n[platforms.p]\nos=\"linux\"\ncpu=\"x64\"\n[store]\nhoisting = false\n",
+            Path::new("pudu.toml"),
+        )
+        .unwrap_err();
+        let msg = crate::error::full_message(&err);
+        assert!(msg.contains("hoisting"), "{msg}");
     }
 
     #[test]

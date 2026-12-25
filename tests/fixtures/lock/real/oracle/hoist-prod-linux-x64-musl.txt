@@ -1,0 +1,15 @@
+@fixture/app	WORKSPACE
+@fixture/lib	WORKSPACE
+baseline-browser-mapping	baseline-browser-mapping@2.11.20/node_modules/baseline-browser-mapping
+browserslist	browserslist@4.28.1/node_modules/browserslist
+caniuse-lite	caniuse-lite@1.0.30001810/node_modules/caniuse-lite
+electron-to-chromium	electron-to-chromium@1.5.417/node_modules/electron-to-chromium
+escalade	escalade@3.2.0/node_modules/escalade
+js-tokens	js-tokens@4.0.0/node_modules/js-tokens
+loose-envify	loose-envify@1.4.0/node_modules/loose-envify
+node-releases	node-releases@2.0.54/node_modules/node-releases
+picocolors	picocolors@1.1.1/node_modules/picocolors
+react	react@18.3.1/node_modules/react
+react-dom	react-dom@18.3.1_react@18.3.1/node_modules/react-dom
+scheduler	scheduler@0.23.2/node_modules/scheduler
+update-browserslist-db	update-browserslist-db@1.2.3_browserslist@4.28.1/node_modules/update-browserslist-db

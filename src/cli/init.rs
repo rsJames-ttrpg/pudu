@@ -380,7 +380,10 @@ fn render_config(
         "file_name      = \"{}\"\n",
         crate::config::default_file_name()
     ));
-    s.push_str(&format!("node_toolchain = \"{node_toolchain}\"\n"));
+    s.push_str(&format!("node_toolchain = \"{node_toolchain}\"\n\n"));
+    s.push_str("[store]\n");
+    s.push_str("# Emit pnpm's hoisted node_modules/.pnpm/node_modules, as pnpm install does.\n");
+    s.push_str("hoist = true\n");
     s
 }
 
@@ -840,6 +843,7 @@ mod tests {
         assert_eq!(generated.scripts.allow, defaults.scripts.allow);
         assert_eq!(generated.buck.file_name, defaults.buck.file_name);
         assert_eq!(generated.buck.node_toolchain, defaults.buck.node_toolchain);
+        assert_eq!(generated.store.hoist, defaults.store.hoist);
         assert_eq!(generated.platforms, defaults.platforms);
         // The whole struct, so a field added later is covered without
         // anyone remembering to extend the list above.

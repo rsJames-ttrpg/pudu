@@ -14,7 +14,7 @@ use crate::buck;
 use crate::cli::context::load_validated;
 use crate::cli::vendor::build_plan;
 use crate::error::{VendorError, render};
-use crate::lock::Graph;
+use crate::lock::{Graph, RootKind};
 use crate::packages::{self, Loaded};
 use crate::platform::prune::prune;
 
@@ -105,12 +105,20 @@ pub fn run(check: bool) -> Result<()> {
         }
     }
 
+    // Every root kind until per-tree kinds arrive (design §6.2).
+    let kinds = [RootKind::Prod, RootKind::Dev, RootKind::Optional];
     let trees: BTreeMap<String, buck::store::Tree> = importers
         .into_iter()
-        .map(|i| {
+        .map(|importer| {
+            let spec = buck::store::TreeSpec {
+                importer,
+                nodes: &union,
+                kinds: &kinds,
+                hoist: config.store.hoist,
+            };
             (
-                i.to_string(),
-                buck::store::build(&graph, &union, entries, i),
+                importer.to_string(),
+                buck::store::build(&graph, entries, &spec),
             )
         })
         .collect();
