@@ -635,6 +635,21 @@ pub enum BuckError {
         second: String,
     },
 
+    #[error(
+        "importer `{importer}`: tree entry `{instance}` names package `{package}`, which is absent from packages.toml"
+    )]
+    #[diagnostic(
+        code(pudu::buckify::missing_package),
+        help(
+            "packages.toml is out of step with the lockfile. Re-run `pudu vendor`, then `pudu buckify`."
+        )
+    )]
+    MissingPackage {
+        importer: String,
+        instance: String,
+        package: String,
+    },
+
     #[error("cannot write {path}")]
     #[diagnostic(code(pudu::buckify::write_failed))]
     WriteFailed {
@@ -668,6 +683,9 @@ impl BuckError {
             // directories, but the fix lives in pudu.toml/the workspace
             // layout, not in pudu itself.
             BuckError::ImporterNameCollision { .. } => ExitCode::InputInvalid,
+            // packages.toml came from `pudu vendor` and is stale against the
+            // lockfile; the input is invalid, not pudu.
+            BuckError::MissingPackage { .. } => ExitCode::InputInvalid,
             // An I/O failure mid-write or mid-read is unexpected, like any
             // other I/O failure elsewhere in pudu.
             BuckError::WriteFailed { .. } | BuckError::ReadFailed { .. } => ExitCode::Internal,

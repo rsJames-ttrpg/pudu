@@ -28,7 +28,9 @@ use crate::packages::Entry;
 /// One importer's store layout.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Tree {
-    /// Destination path in the tree → snapshot key whose `[root]` goes there.
+    /// Destination path in the tree → package key (`<name>@<version>`, the
+    /// `packages.toml` key) whose `[root]` is copied there. Several peer
+    /// instances of one package share that one archive.
     pub copies: BTreeMap<String, String>,
     /// Destination path in the tree → relative symlink target.
     pub links: BTreeMap<String, String>,
@@ -127,7 +129,10 @@ pub fn build(
             continue;
         };
         let dir = &node.name;
-        tree.copies.insert(store_path(key, dir), key.clone());
+        tree.copies.insert(
+            store_path(key, dir),
+            format!("{}@{}", node.name, node.version),
+        );
 
         for edge in &node.edges {
             let Some(target) = graph.nodes.get(&edge.target) else {
@@ -300,6 +305,44 @@ snapshots:
             t.copies
                 .get(".pnpm/@jridgewell+gen-mapping@0.3.5/node_modules/@jridgewell/gen-mapping"),
             Some(&"@jridgewell/gen-mapping@0.3.5".to_string())
+        );
+    }
+
+    #[test]
+    fn a_peer_instance_is_copied_from_its_package_archive() {
+        let lock: Lockfile = serde_norway::from_str(
+            r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      use-sync-external-store:
+        specifier: 1.2.0
+        version: 1.2.0(react@18.3.1)
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
+packages:
+  use-sync-external-store@1.2.0:
+    resolution: {integrity: sha512-x}
+  react@18.3.1:
+    resolution: {integrity: sha512-x}
+snapshots:
+  use-sync-external-store@1.2.0(react@18.3.1):
+    dependencies:
+      react: 18.3.1
+  react@18.3.1: {}
+"#,
+        )
+        .unwrap();
+        let graph = Graph::build(&lock).unwrap();
+        let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
+        let t = build(&graph, &nodes, &entries(&[]), ".");
+        assert_eq!(
+            t.copies.get(
+                ".pnpm/use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store"
+            ),
+            Some(&"use-sync-external-store@1.2.0".to_string())
         );
     }
 
