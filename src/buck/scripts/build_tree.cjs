@@ -1,0 +1,39 @@
+const fs = require("fs");
+const path = require("path");
+
+const [, , manifestPath, outDir] = process.argv;
+const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+
+// Hardlink rather than copy: this is pnpm's own strategy, and it makes a
+// tree cost O(entries) instead of O(bytes). The inode is shared with
+// buck2's extraction output, so nothing may ever write into the tree.
+// linkSync fails across a filesystem boundary; copying is the fallback.
+function place(from, to) {
+  const st = fs.lstatSync(from);
+  if (st.isDirectory()) {
+    fs.mkdirSync(to, { recursive: true });
+    for (const entry of fs.readdirSync(from)) {
+      place(path.join(from, entry), path.join(to, entry));
+    }
+  } else if (st.isSymbolicLink()) {
+    place(fs.realpathSync(from), to);
+  } else {
+    try {
+      fs.linkSync(from, to);
+    } catch (e) {
+      fs.copyFileSync(from, to);
+    }
+  }
+}
+
+for (const [dest, src] of Object.entries(manifest.copies)) {
+  const d = path.join(outDir, dest);
+  fs.mkdirSync(path.dirname(d), { recursive: true });
+  place(Array.isArray(src) ? src.join("") : src, d);
+}
+
+for (const [dest, target] of Object.entries(manifest.links)) {
+  const d = path.join(outDir, dest);
+  fs.mkdirSync(path.dirname(d), { recursive: true });
+  fs.symlinkSync(Array.isArray(target) ? target.join("") : target, d);
+}

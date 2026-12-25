@@ -3,7 +3,8 @@
 //! Static text. Nothing is interpolated, so this file is byte-identical in
 //! every project and carries none of `format.rs`'s escaping risk.
 
-const BODY: &str = r##"
+const BODY: &str = concat!(
+    r##"
 load("@prelude//:rules.bzl", "http_archive")
 
 # `NodeToolchainInfo` is defined in `toolchains.bzl`, which `pudu init` writes
@@ -40,46 +41,9 @@ def npm_package(name, url, sha256, size, root, bin = {}, visibility = None):
     )
 
 _BUILD_TREE = '''
-const fs = require("fs");
-const path = require("path");
-
-const [, , manifestPath, outDir] = process.argv;
-const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-
-// Hardlink rather than copy: this is pnpm's own strategy, and it makes a
-// tree cost O(entries) instead of O(bytes). The inode is shared with
-// buck2's extraction output, so nothing may ever write into the tree.
-// linkSync fails across a filesystem boundary; copying is the fallback.
-function place(from, to) {
-  const st = fs.lstatSync(from);
-  if (st.isDirectory()) {
-    fs.mkdirSync(to, { recursive: true });
-    for (const entry of fs.readdirSync(from)) {
-      place(path.join(from, entry), path.join(to, entry));
-    }
-  } else if (st.isSymbolicLink()) {
-    place(fs.realpathSync(from), to);
-  } else {
-    try {
-      fs.linkSync(from, to);
-    } catch (e) {
-      fs.copyFileSync(from, to);
-    }
-  }
-}
-
-for (const [dest, src] of Object.entries(manifest.copies)) {
-  const d = path.join(outDir, dest);
-  fs.mkdirSync(path.dirname(d), { recursive: true });
-  place(Array.isArray(src) ? src.join("") : src, d);
-}
-
-for (const [dest, target] of Object.entries(manifest.links)) {
-  const d = path.join(outDir, dest);
-  fs.mkdirSync(path.dirname(d), { recursive: true });
-  fs.symlinkSync(Array.isArray(target) ? target.join("") : target, d);
-}
-'''
+"##,
+    include_str!("scripts/build_tree.cjs"),
+    r##"'''
 
 def _node_modules_tree_impl(ctx):
     """One importer's node_modules, shaped exactly like pnpm's.
@@ -95,7 +59,7 @@ def _node_modules_tree_impl(ctx):
     path is ever interpolated into a command line.
     """
     out = ctx.actions.declare_output("node_modules", dir = True)
-    builder = ctx.actions.write("build_tree.js", _BUILD_TREE)
+    builder = ctx.actions.write("build_tree.cjs", _BUILD_TREE)
     copies = {
         dest: dep[DefaultInfo].default_outputs[0]
         for dest, dep in ctx.attrs.copies.items()
@@ -122,28 +86,9 @@ node_modules_tree = rule(
 )
 
 _BUILD_APP = '''
-const fs = require("fs");
-const path = require("path");
-
-const [, , manifestPath, outDir] = process.argv;
-const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-
-// First-party sources are copied, never hardlinked. A hardlink would share
-// an inode with a file in the user's working tree, so an in-place write
-// would mutate a build output directly. The store's inodes are different in
-// kind: they belong to immutable buck-out extractions.
-for (const [dest, src] of Object.entries(manifest.copies)) {
-  const d = path.join(outDir, dest);
-  fs.mkdirSync(path.dirname(d), { recursive: true });
-  fs.copyFileSync(Array.isArray(src) ? src.join("") : src, d);
-}
-
-for (const [dest, target] of Object.entries(manifest.links)) {
-  const d = path.join(outDir, dest);
-  fs.mkdirSync(path.dirname(d), { recursive: true });
-  fs.symlinkSync(Array.isArray(target) ? target.join("") : target, d);
-}
-'''
+"##,
+    include_str!("scripts/build_app.cjs"),
+    r##"'''
 
 def _node_app_dir(ctx):
     """The runnable directory: first-party sources plus one node_modules link.
@@ -156,7 +101,7 @@ def _node_app_dir(ctx):
     """
     tree = ctx.attrs.node_modules[DefaultInfo].default_outputs[0]
     app = ctx.actions.declare_output("app", dir = True)
-    builder = ctx.actions.write("build_app.js", _BUILD_APP)
+    builder = ctx.actions.write("build_app.cjs", _BUILD_APP)
     copies = {src.short_path: src for src in ctx.attrs.srcs}
     manifest = ctx.actions.write_json(
         "app_manifest.json",
@@ -245,7 +190,16 @@ _NODE_ATTRS = {
 node_binary = rule(impl = _node_binary_impl, attrs = _NODE_ATTRS)
 
 node_test = rule(impl = _node_test_impl, attrs = _NODE_ATTRS)
-"##;
+"##
+);
+
+/// The tree builder, spliced into `pudu.bzl` and written by
+/// `node_modules_tree` as `build_tree.cjs`.
+pub const BUILD_TREE_CJS: &str = include_str!("scripts/build_tree.cjs");
+
+/// The app builder, spliced into `pudu.bzl` and written by `node_binary` and
+/// `node_test` as `build_app.cjs`.
+pub const BUILD_APP_CJS: &str = include_str!("scripts/build_app.cjs");
 
 pub fn render() -> String {
     format!("{}{}", crate::buck::HEADER, BODY)
@@ -254,6 +208,32 @@ pub fn render() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every script pudu writes into an action is `.cjs`. A project whose
+    /// root `package.json` says `"type": "module"` makes Node read a `.js`
+    /// file as ESM, where `require` does not exist; `.cjs` is CommonJS
+    /// whatever the nearest `package.json` says.
+    #[test]
+    fn no_action_script_is_named_dot_js() {
+        let s = render();
+        let calls: Vec<&str> = s
+            .match_indices("actions.write(")
+            .map(|(i, _)| s[i..].lines().next().unwrap())
+            .collect();
+        assert!(!calls.is_empty(), "pudu.bzl writes no scripts at all");
+        for call in calls {
+            assert!(!call.contains(".js\""), "a script named .js: {call}");
+        }
+    }
+
+    /// The scripts sit inside Starlark `'''` strings; one containing that
+    /// sequence would end the string early and the file would not parse.
+    #[test]
+    fn no_script_contains_a_starlark_triple_quote() {
+        for script in [BUILD_TREE_CJS, BUILD_APP_CJS] {
+            assert!(!script.contains("'''"));
+        }
+    }
 
     #[test]
     fn the_macro_file_opens_with_the_generated_banner() {
