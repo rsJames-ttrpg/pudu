@@ -638,10 +638,12 @@ pub enum BuckError {
     )]
     UnusableThirdPartyDir { path: PathBuf, reason: String },
 
-    #[error("two importers both map to the Buck target name `{target}`: `{first}` and `{second}`")]
+    #[error("two generated targets would both be named `{target}`: {first}, and {second}")]
     #[diagnostic(
         code(pudu::buckify::importer_name_collision),
-        help("rename one of the workspace directories, or give it a distinct path")
+        help(
+            "an importer's tree is `<importer>_node_modules` (and `_node_modules_prod`), with `/` flattened to `_`; a tree that differs by platform is also emitted as `<that name>--<platform key>`. Rename the workspace directory or the platform key in pudu.toml so the names differ."
+        )
     )]
     ImporterNameCollision {
         target: String,

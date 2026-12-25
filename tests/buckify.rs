@@ -56,7 +56,8 @@ impl Fixture {
     /// `package`, no bin), `tool@2.0.0` (root `package`, bin `cli.js`),
     /// `@types/node@22.20.0` (root `node v22.20`, the space case) and
     /// `mac-only@3.0.0` (`os: [darwin]`, surviving only on the second
-    /// configured platform).
+    /// configured platform). The lockfile also holds `orphan@1.0.0`, which
+    /// nothing depends on: `vendor` fetches it, but no tree places it.
     fn new() -> Self {
         let server = MockServer::start();
         let plain = tarball_rooted("package", &[("package.json", r#"{"name":"left-pad"}"#)]);
@@ -77,6 +78,7 @@ impl Fixture {
         // `os: [darwin]`, so S2 prunes it away on `linux-x64-gnu` and it
         // survives only because a second platform is configured.
         let mac = tarball_rooted("package", &[("package.json", r#"{"name":"mac-only"}"#)]);
+        let orphan = tarball_rooted("package", &[("package.json", r#"{"name":"orphan"}"#)]);
 
         server.mock(|when, then| {
             when.method(GET).path("/left-pad/-/left-pad-1.3.0.tgz");
@@ -93,6 +95,10 @@ impl Fixture {
         server.mock(|when, then| {
             when.method(GET).path("/mac-only/-/mac-only-3.0.0.tgz");
             then.status(200).body(mac.clone());
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/orphan/-/orphan-1.0.0.tgz");
+            then.status(200).body(orphan.clone());
         });
 
         let dir = tempfile::tempdir().unwrap();
@@ -124,13 +130,16 @@ impl Fixture {
              \x20 tool@2.0.0:\n    resolution: {{integrity: {}}}\n    hasBin: true\n\n\
              \x20 '@types/node@22.20.0':\n    resolution: {{integrity: {}}}\n\n\
              \x20 mac-only@3.0.0:\n    resolution: {{integrity: {}}}\n    os: [darwin]\n\n\
+             \x20 orphan@1.0.0:\n    resolution: {{integrity: {}}}\n\n\
              snapshots:\n\n  left-pad@1.3.0: {{}}\n\n  tool@2.0.0: {{}}\n\n\
              \x20 '@types/node@22.20.0': {{}}\n\n\
-             \x20 mac-only@3.0.0: {{}}\n",
+             \x20 mac-only@3.0.0: {{}}\n\n\
+             \x20 orphan@1.0.0: {{}}\n",
             integrity_of(&plain),
             integrity_of(&tool),
             integrity_of(&types_node),
             integrity_of(&mac),
+            integrity_of(&orphan),
         );
         std::fs::write(dir.path().join("pnpm-lock.yaml"), lock).unwrap();
 
@@ -258,13 +267,63 @@ fn a_space_rooted_package_needs_no_root_in_the_generated_buck() {
 
 #[test]
 fn a_package_surviving_on_only_one_platform_still_gets_a_target() {
-    // The emitted set is the union across platforms: an http_archive does not
+    // The archive set is the union across platforms: an npm_package does not
     // vary by platform, and a macOS-only package must not vanish from a
-    // buckify run on Linux.
+    // buckify run on Linux. The darwin tree places mac-only and the linux
+    // tree does not, so the root's tree is two targets behind an alias.
     let f = Fixture::new();
     f.cmd().arg("vendor").assert().success();
     f.cmd().arg("buckify").assert().success();
-    assert!(f.read("BUCK").contains(r#"name = "mac-only@3.0.0","#));
+    let buck = f.read("BUCK");
+    assert!(buck.contains(r#"name = "mac-only@3.0.0","#), "{buck}");
+
+    let darwin = buck
+        .find("name = \"root_node_modules--darwin-arm64\",")
+        .unwrap_or_else(|| panic!("no darwin tree: {buck}"));
+    let linux = buck
+        .find("name = \"root_node_modules--linux-x64-gnu\",")
+        .unwrap_or_else(|| panic!("no linux tree: {buck}"));
+    assert!(buck[darwin..linux].contains("//third-party/js:mac-only@3.0.0"));
+    let linux_tree = &buck[linux..];
+    let linux_tree = &linux_tree[..linux_tree.find("\n)\n").unwrap()];
+    assert!(!linux_tree.contains("mac-only"), "{linux_tree}");
+
+    assert!(
+        buck.contains(
+            "\nalias(\n    name = \"root_node_modules\",\n    actual = select({\n        \
+             \"//third-party/js/config:darwin-arm64\": \":root_node_modules--darwin-arm64\",\n        \
+             \"//third-party/js/config:linux-x64-gnu\": \":root_node_modules--linux-x64-gnu\",\n    \
+             }),\n    visibility = [\"PUBLIC\"],\n)\n"
+        ),
+        "{buck}"
+    );
+}
+
+/// TD-S2-01: `packages.toml` is lockfile-wide, so it holds rows no tree
+/// uses. They get no `npm_package`, and that is neither stale nor worth a
+/// warning.
+#[test]
+fn a_vendored_package_no_tree_places_is_left_out_without_complaint() {
+    let f = Fixture::new();
+    f.cmd().arg("vendor").assert().success();
+    assert!(f.read("packages.toml").contains("orphan@1.0.0"));
+
+    let out = f.cmd().arg("buckify").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("orphan"), "{stderr}");
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert!(!f.read("BUCK").contains("orphan"));
+    f.cmd().args(["buckify", "--check"]).assert().success();
+}
+
+#[test]
+fn buckify_check_is_stable_with_per_platform_trees() {
+    let f = Fixture::new();
+    f.cmd().arg("vendor").assert().success();
+    f.cmd().arg("buckify").assert().success();
+    assert!(f.read("BUCK").contains("select({"), "fixture must split");
+    f.cmd().args(["buckify", "--check"]).assert().success();
 }
 
 #[test]
