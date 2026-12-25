@@ -275,6 +275,11 @@ pub fn file_list(bytes: &[u8]) -> Result<BTreeSet<String>, VendorError> {
         }
         let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
         if path.ends_with('/') {
+            if entry.size() > 0 {
+                return Err(malformed(format!(
+                    "entry `{path}` is named like a directory but has a body"
+                )));
+            }
             continue;
         }
         let Some((_, rest)) = path.split_once('/') else {
@@ -576,6 +581,16 @@ mod tests {
         assert_eq!(
             file_list(&bytes).unwrap(),
             BTreeSet::from(["lib/x.js".to_string()])
+        );
+    }
+
+    #[test]
+    fn file_list_rejects_a_trailing_slash_entry_with_a_body() {
+        let bytes = typed_tarball(&[("package/lib/", tar::EntryType::Regular, "payload")]);
+        let err = file_list(&bytes).unwrap_err();
+        assert!(
+            matches!(&err, VendorError::MalformedTarball { reason, .. } if reason.contains("package/lib/")),
+            "{err:?}"
         );
     }
 

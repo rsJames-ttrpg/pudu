@@ -171,6 +171,8 @@ function main() {
     if ((type === "0" || type === "7") && entryPath.endsWith("/")) {
       // A directory written before typeflag `5` existed: a regular entry
       // whose name ends in `/`. Directories are made for the files in them.
+      // One with a body is not a directory, so it is malformed.
+      if (size > 0) fail(`${archive}: entry "${entryPath}" is named like a directory but has a body`);
     } else if (type === "0" || type === "7") {
       const rel = within(entryPath);
       const mode = number(block, 100, 8, "mode");

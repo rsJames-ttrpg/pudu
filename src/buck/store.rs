@@ -254,12 +254,18 @@ pub fn hoist_plan(
     }
 
     // Step 3.
-    let id = |key: &str| {
-        let node = &graph.nodes[key];
-        format!("{}/node_modules/{}", node.target_name, node.name)
-    };
-    let mut order: Vec<(usize, String, &str)> =
-        order.into_iter().map(|(d, k)| (d, id(k), k)).collect();
+    // A key the graph lacks has no directory to order by and no children.
+    let mut order: Vec<(usize, String, &str)> = order
+        .into_iter()
+        .filter_map(|(d, k)| {
+            let node = graph.nodes.get(k)?;
+            Some((
+                d,
+                format!("{}/node_modules/{}", node.target_name, node.name),
+                k,
+            ))
+        })
+        .collect();
     order.sort();
 
     // Step 4.
@@ -674,12 +680,33 @@ snapshots:
     }
 
     /// `a` and `z` are both depth 0; `a` sorts first, so its `shared@2`
-    /// wins over `z`'s `shared@1`.
+    /// wins over `z`'s `shared@1`. Here the package-directory order and the
+    /// snapshot-key order agree; `at_equal_depth_pnpms_directory_order_decides_not_the_key`
+    /// is the test that distinguishes them.
     #[test]
-    fn at_equal_depth_the_lower_snapshot_key_wins() {
+    fn at_equal_depth_the_lower_package_directory_wins() {
         assert_eq!(
             plan_for_root(&hoist_graph()).get("shared"),
             Some(&"shared@2.0.0".to_string())
+        );
+    }
+
+    /// `hoist_plan` is `pub`: a key in `installed` that the graph does not
+    /// have is skipped, as `reachable` and `hoist_into` skip it, not indexed.
+    #[test]
+    fn hoist_plan_ignores_an_installed_key_the_graph_does_not_have() {
+        let mut graph = hoist_graph();
+        // `c` now depends on a key the graph has no node for.
+        graph.nodes.remove("deep@2.0.0");
+        let without: BTreeSet<String> = all_nodes(&graph);
+        let mut with = without.clone();
+        with.insert("ghost@1.0.0".to_string());
+        with.insert("deep@2.0.0".to_string());
+        let preclaimed = installed_root_names(&graph, ".", ALL_KINDS, &without);
+        let expected = hoist_plan(&graph, &without, &["."], ALL_KINDS, &preclaimed);
+        assert_eq!(
+            hoist_plan(&graph, &with, &["."], ALL_KINDS, &preclaimed),
+            expected
         );
     }
 
