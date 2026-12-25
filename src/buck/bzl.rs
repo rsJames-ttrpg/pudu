@@ -5,42 +5,86 @@
 
 const BODY: &str = concat!(
     r##"
-load("@prelude//:rules.bzl", "http_archive")
+load("@prelude//:rules.bzl", "http_file")
 
 # `NodeToolchainInfo` is defined in `toolchains.bzl`, which `pudu init` writes
 # into this same directory. That file is user-owned ("Safe to edit"), so this
 # load is a contract between a generated file and a user-editable one.
 load(":toolchains.bzl", "NodeToolchainInfo")
 
-def npm_package(name, url, sha256, size, root, bin = {}, visibility = None):
-    """One registry tarball, extracted and verified by Buck.
+def npm_package(name, url, sha256, size, bin = {}, visibility = None):
+    """One registry tarball: downloaded and verified by Buck, unpacked by pudu.
 
-    The archive is deliberately NOT stripped. The buck2 prelude interpolates
-    `strip_prefix` unquoted into a shell command, and an archive root is
-    third-party data that can contain a space: `@types/node` unpacks to
-    `node v22.20`, which tar then reads as two arguments. The root is exposed
-    as the `[root]` sub-target instead, which is a pure artifact projection
-    and never reaches a shell.
+    Two targets. `<name>.tgz` is the download: `http_file` checks `sha256` and
+    `size_bytes`. `<name>` is a directory that IS the package root, with a
+    `[bin/<bin name>]` sub-target per declared bin.
+
+    The prelude's `http_archive` is not used. Its fixed `tar` command trusts
+    the modes recorded in the archive, so a package that records a directory
+    without its execute bit unpacks into a directory nothing can enter; and its
+    `strip_prefix` is interpolated unquoted into a shell, while an archive's
+    top-level name is third-party data that can hold a space (`@types/node`
+    unpacks to `node v22.20`). `extract.cjs` instead drops the first path
+    component by position, whatever it is called, writes regular files only,
+    and normalises every mode — pnpm's and npm's behaviour.
 
     `sha512` is not passed: Buck2 verifies sha1 or sha256 only. The lockfile's
     sha512 is verified by `pudu vendor` and recorded in packages.toml.
     """
-    sub_targets = {"root": [root]}
-    for bin_name, bin_path in bin.items():
-        # A list: `unarchive` takes dict[str, list[str]].
-        sub_targets["bin/" + bin_name] = [root + "/" + bin_path]
-
-    http_archive(
-        name = name,
+    http_file(
+        name = name + ".tgz",
         urls = [url],
         sha256 = sha256,
         size_bytes = size,
-        type = "tar.gz",
-        sub_targets = sub_targets,
+    )
+    _npm_package_dir(
+        name = name,
+        archive = ":" + name + ".tgz",
+        bin = bin,
         visibility = visibility or ["PUBLIC"],
     )
 
-_BUILD_TREE = '''
+_EXTRACT = r'''
+"##,
+    include_str!("scripts/extract.cjs"),
+    r##"'''
+
+def _npm_package_dir_impl(ctx):
+    """Runs `extract.cjs` on the archive; the output directory is the package.
+
+    The archive path and the bin paths reach the script as a JSON manifest,
+    so nothing a package supplies is ever interpolated into a command line.
+    """
+    out = ctx.actions.declare_output("package", dir = True)
+    extractor = ctx.actions.write("extract.cjs", _EXTRACT)
+    manifest = ctx.actions.write_json(
+        "extract_manifest.json",
+        {"archive": ctx.attrs.archive, "bins": sorted(ctx.attrs.bin.values())},
+        with_inputs = True,
+    )
+    node = ctx.attrs._node_toolchain[NodeToolchainInfo].node
+    ctx.actions.run(
+        cmd_args(node, extractor, manifest, out.as_output()),
+        category = "npm_package",
+    )
+    return [DefaultInfo(
+        default_output = out,
+        sub_targets = {
+            "bin/" + bin_name: [DefaultInfo(default_output = out.project(bin_path))]
+            for bin_name, bin_path in ctx.attrs.bin.items()
+        },
+    )]
+
+_npm_package_dir = rule(
+    impl = _npm_package_dir_impl,
+    attrs = {
+        "archive": attrs.source(),
+        "bin": attrs.dict(attrs.string(), attrs.string(), default = {}),
+        "_node_toolchain": attrs.toolchain_dep(default = "toolchains//:node"),
+    },
+)
+
+_BUILD_TREE = r'''
 "##,
     include_str!("scripts/build_tree.cjs"),
     r##"'''
@@ -85,7 +129,7 @@ node_modules_tree = rule(
     },
 )
 
-_BUILD_APP = '''
+_BUILD_APP = r'''
 "##,
     include_str!("scripts/build_app.cjs"),
     r##"'''
@@ -193,6 +237,10 @@ node_test = rule(impl = _node_test_impl, attrs = _NODE_ATTRS)
 "##
 );
 
+/// The package extractor (spec §3.3), spliced into `pudu.bzl` and written by
+/// `npm_package`'s extraction rule as `extract.cjs`.
+pub const EXTRACT_CJS: &str = include_str!("scripts/extract.cjs");
+
 /// The tree builder, spliced into `pudu.bzl` and written by
 /// `node_modules_tree` as `build_tree.cjs`.
 pub const BUILD_TREE_CJS: &str = include_str!("scripts/build_tree.cjs");
@@ -230,7 +278,7 @@ mod tests {
     /// sequence would end the string early and the file would not parse.
     #[test]
     fn no_script_contains_a_starlark_triple_quote() {
-        for script in [BUILD_TREE_CJS, BUILD_APP_CJS] {
+        for script in [EXTRACT_CJS, BUILD_TREE_CJS, BUILD_APP_CJS] {
             assert!(!script.contains("'''"));
         }
     }
@@ -240,49 +288,97 @@ mod tests {
         assert!(render().starts_with(crate::buck::HEADER));
     }
 
+    /// The prelude's `http_archive` runs a fixed `tar` that trusts archive
+    /// modes, and interpolates `strip_prefix` unquoted into a shell (spec
+    /// §1.1, §3). Neither may come back.
+    ///
+    /// Asserts on the call and the attribute assignment, not the bare words:
+    /// the docstring names both deliberately, so that a maintainer grepping
+    /// for them finds the reason they are absent.
     #[test]
-    fn the_macro_never_passes_strip_prefix() {
-        // Spec §1.1. The prelude interpolates strip_prefix unquoted into a
-        // shell script, and `@types/node` unpacks to `node v22.20`. If this
-        // ever fails, 18 packages in the 400-package fixture stop building.
-        //
-        // Asserts on the attribute assignment, not the bare word: the
-        // docstring names `strip_prefix` deliberately, so that a maintainer
-        // grepping for it finds the reason it is absent.
+    fn the_macro_does_not_use_http_archive_or_strip_prefix() {
+        let s = render();
         assert!(
-            !render().contains("strip_prefix ="),
-            "pudu.bzl must never pass strip_prefix to http_archive"
+            !s.contains("http_archive("),
+            "pudu.bzl must not call http_archive"
+        );
+        assert!(
+            !s.contains("strip_prefix ="),
+            "pudu.bzl must never pass strip_prefix"
         );
     }
 
     #[test]
-    fn the_root_is_exposed_as_a_sub_target() {
-        let out = render();
-        assert!(out.contains(r#"sub_targets = {"root": [root]}"#));
+    fn the_download_is_an_http_file_checked_by_hash_and_size() {
+        let s = render();
+        assert!(s.contains("http_file(\n        name = name + \".tgz\","));
+        assert!(s.contains("sha256 = sha256,"));
+        assert!(s.contains("size_bytes = size,"));
+    }
+
+    /// The extraction's output directory is the package root, so there is
+    /// nothing for a `[root]` sub-target to point at — and the macro no longer
+    /// takes the archive's top-level name at all.
+    #[test]
+    fn there_is_no_root_sub_target_or_root_parameter() {
+        let s = render();
+        assert!(
+            s.contains("def npm_package(name, url, sha256, size, bin = {}, visibility = None):")
+        );
+        assert!(!s.contains("\"root\""));
     }
 
     #[test]
-    fn bin_entries_are_joined_under_the_unstripped_root() {
-        // Nothing is stripped, so a bin path must be prefixed with the root
-        // to address the file inside the archive.
-        assert!(render().contains(r#"sub_targets["bin/" + bin_name] = [root + "/" + bin_path]"#));
+    fn bin_sub_targets_project_into_the_extracted_package() {
+        let s = render();
+        assert!(s.contains(
+            "\"bin/\" + bin_name: [DefaultInfo(default_output = out.project(bin_path))]"
+        ));
     }
 
     #[test]
-    fn sha512_is_not_passed_to_http_archive() {
+    fn the_extractor_runs_under_the_node_toolchain_with_a_manifest() {
+        let s = render();
+        let rule = s
+            .split_once("def _npm_package_dir_impl(ctx):")
+            .expect("the extraction rule must be defined")
+            .1
+            .split_once("_npm_package_dir = rule(")
+            .unwrap()
+            .0;
+        assert!(rule.contains("ctx.actions.write(\"extract.cjs\", _EXTRACT)"));
+        assert!(rule.contains("ctx.attrs._node_toolchain[NodeToolchainInfo].node"));
+        assert!(rule.contains("with_inputs = True"));
+        assert!(rule.contains("cmd_args(node, extractor, manifest, out.as_output())"));
+    }
+
+    /// The scripts are spliced in verbatim, so a backslash in one (a regex,
+    /// say) must reach Node as written. Only a raw string guarantees that.
+    #[test]
+    fn every_script_sits_in_a_raw_string() {
+        let s = render();
+        for name in ["_EXTRACT", "_BUILD_TREE", "_BUILD_APP"] {
+            assert!(s.contains(&format!("{name} = r'''\n")), "{name}");
+        }
+    }
+
+    #[test]
+    fn sha512_is_not_passed_to_http_file() {
         // Buck2 cannot verify sha512 (design §4). It is verified at vendor
-        // time and kept in packages.toml for audit. As above, the docstring
-        // mentions it; only the attribute is forbidden.
+        // time and kept in packages.toml for audit. The docstring mentions
+        // it; only the attribute is forbidden.
         assert!(!render().contains("sha512 ="));
     }
 
     #[test]
-    fn the_macro_documents_why_strip_prefix_is_absent() {
+    fn the_macro_documents_why_http_archive_is_not_used() {
         // The absence is the whole point of the design; an undocumented
         // absence invites a future maintainer to add it back.
         let out = render();
-        assert!(out.contains("strip_prefix"), "the docstring must name it");
-        assert!(out.contains("node v22.20"), "and give the concrete case");
+        assert!(out.contains("http_archive"), "the docstring must name it");
+        assert!(out.contains("strip_prefix"), "and the shell hazard");
+        assert!(out.contains("node v22.20"), "with the concrete case");
+        assert!(out.contains("execute bit"), "and the mode hazard");
     }
 
     #[test]

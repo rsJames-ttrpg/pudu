@@ -234,14 +234,22 @@ fn buckify_writes_three_files_and_a_second_run_is_byte_identical() {
 }
 
 #[test]
-fn the_space_rooted_package_emits_its_real_root_and_no_strip_prefix() {
+fn a_space_rooted_package_needs_no_root_in_the_generated_buck() {
+    // The extractor drops the first path component by position (spec §3.2),
+    // so `node v22.20` is recorded in packages.toml but never reaches BUCK.
     let f = Fixture::new();
     f.cmd().arg("vendor").assert().success();
     f.cmd().arg("buckify").assert().success();
 
+    assert!(
+        f.read("packages.toml").contains("node v22.20"),
+        "vendor still records the root"
+    );
     let buck = f.read("BUCK");
     assert!(buck.contains(r#"name = "@types+node@22.20.0","#), "{buck}");
-    assert!(buck.contains(r#"root = "node v22.20","#), "{buck}");
+    assert!(!buck.contains("root ="), "{buck}");
+    assert!(!buck.contains("node v22.20"), "{buck}");
+    assert!(!buck.contains("[root]"), "{buck}");
     assert!(
         !f.read("pudu.bzl").contains("strip_prefix ="),
         "spec §1.1: strip_prefix reaches a shell unquoted"

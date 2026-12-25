@@ -64,7 +64,6 @@ pub fn render(
         out.push_str(&format!("    url = {},\n", starlark_string(&e.url)));
         out.push_str(&format!("    sha256 = {},\n", starlark_string(&e.sha256)));
         out.push_str(&format!("    size = {},\n", e.size));
-        out.push_str(&format!("    root = {},\n", starlark_string(&e.root)));
         if !e.bin.is_empty() {
             let rendered: Vec<String> = e
                 .bin
@@ -110,7 +109,7 @@ pub fn render(
                 out.push_str(&format!(
                     "        {}: {},\n",
                     starlark_string(dest),
-                    starlark_string(&format!("//{third_party_label}:{}[root]", target_name(key)))
+                    starlark_string(&format!("//{third_party_label}:{}", target_name(key)))
                 ));
             }
             out.push_str("    },\n");
@@ -218,14 +217,18 @@ mod tests {
         assert!(!out.contains("@types/node@22.20.0"));
     }
 
+    /// The extractor drops the archive's first component by position, so
+    /// the recorded root (`node v22.20`, with its space) has no consumer in
+    /// the generated `BUCK` (spec §3.2).
     #[test]
-    fn a_space_in_the_root_is_emitted_as_a_quoted_literal() {
+    fn the_archive_root_is_not_emitted() {
         let t = one(
             "@types/node@22.20.0",
             entry("https://r/node.tgz", "node v22.20", &[]),
         );
         let out = render(&t, &BTreeMap::new(), "third-party/js").unwrap();
-        assert!(out.contains(r#"root = "node v22.20","#));
+        assert!(!out.contains("root ="), "{out}");
+        assert!(!out.contains("node v22.20"), "{out}");
         assert!(!out.contains("strip_prefix"));
     }
 
@@ -304,7 +307,7 @@ mod tests {
     #[test]
     fn sha512_and_has_install_script_do_not_reach_the_output() {
         // sha512 is unverifiable by Buck2 (design §4); has_install_script is
-        // S6's gate, not an http_archive attribute.
+        // S6's gate, not an npm_package attribute.
         let t = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
         let out = render(&t, &BTreeMap::new(), "third-party/js").unwrap();
         assert!(!out.contains("sha512"));
@@ -352,7 +355,7 @@ mod tests {
         assert!(out.contains("\"left-pad\": \".pnpm/left-pad@1.3.0/node_modules/left-pad\""));
         assert!(out.contains(
             "\".pnpm/left-pad@1.3.0/node_modules/left-pad\": \
-             \"//third-party/js:left-pad@1.3.0[root]\""
+             \"//third-party/js:left-pad@1.3.0\""
         ));
     }
 
