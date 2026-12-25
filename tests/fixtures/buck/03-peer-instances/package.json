@@ -1,0 +1,11 @@
+{
+  "name": "peer-instances",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "pngjs": "7.0.0",
+    "react": "18.3.1",
+    "use-sync-external-store": "1.2.0"
+  }
+}

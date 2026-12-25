@@ -88,6 +88,13 @@ npm_package(
     bin = {"semver": "bin/semver.js"},
 )
 
+npm_package(
+    name = "undici-types@6.21.0",
+    url = "https://registry.npmjs.org/undici-types/-/undici-types-6.21.0.tgz",
+    sha256 = "cfa1a9a5e18988850e548f4f6b629c58da32dc32bebb116e58ea301e516fd16d",
+    size = 21020,
+)
+
 node_modules_tree(
     name = "root_node_modules",
     copies = {
@@ -101,6 +108,7 @@ node_modules_tree(
         ".pnpm/left-pad@1.3.0/node_modules/left-pad": "//third-party/js:left-pad@1.3.0",
         ".pnpm/ms@2.1.2/node_modules/ms": "//third-party/js:ms@2.1.2",
         ".pnpm/semver@7.6.3/node_modules/semver": "//third-party/js:semver@7.6.3",
+        ".pnpm/undici-types@6.21.0/node_modules/undici-types": "//third-party/js:undici-types@6.21.0",
     },
     links = {
         ".bin/semver": "../.pnpm/semver@7.6.3/node_modules/semver/bin/semver.js",
@@ -109,12 +117,14 @@ node_modules_tree(
         ".pnpm/@jridgewell+gen-mapping@0.3.5/node_modules/@jridgewell/trace-mapping": "../../../@jridgewell+trace-mapping@0.3.25/node_modules/@jridgewell/trace-mapping",
         ".pnpm/@jridgewell+trace-mapping@0.3.25/node_modules/@jridgewell/resolve-uri": "../../../@jridgewell+resolve-uri@3.1.2/node_modules/@jridgewell/resolve-uri",
         ".pnpm/@jridgewell+trace-mapping@0.3.25/node_modules/@jridgewell/sourcemap-codec": "../../../@jridgewell+sourcemap-codec@1.5.0/node_modules/@jridgewell/sourcemap-codec",
+        ".pnpm/@types+node@22.20.0/node_modules/undici-types": "../../undici-types@6.21.0/node_modules/undici-types",
         ".pnpm/debug@4.3.4/node_modules/ms": "../../ms@2.1.2/node_modules/ms",
         ".pnpm/node_modules/@jridgewell/resolve-uri": "../../@jridgewell+resolve-uri@3.1.2/node_modules/@jridgewell/resolve-uri",
         ".pnpm/node_modules/@jridgewell/set-array": "../../@jridgewell+set-array@1.2.1/node_modules/@jridgewell/set-array",
         ".pnpm/node_modules/@jridgewell/sourcemap-codec": "../../@jridgewell+sourcemap-codec@1.5.0/node_modules/@jridgewell/sourcemap-codec",
         ".pnpm/node_modules/@jridgewell/trace-mapping": "../../@jridgewell+trace-mapping@0.3.25/node_modules/@jridgewell/trace-mapping",
         ".pnpm/node_modules/ms": "../ms@2.1.2/node_modules/ms",
+        ".pnpm/node_modules/undici-types": "../undici-types@6.21.0/node_modules/undici-types",
         "@jridgewell/gen-mapping": "../.pnpm/@jridgewell+gen-mapping@0.3.5/node_modules/@jridgewell/gen-mapping",
         "@types/node": "../.pnpm/@types+node@22.20.0/node_modules/@types/node",
         "debug": ".pnpm/debug@4.3.4/node_modules/debug",
