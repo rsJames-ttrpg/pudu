@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use pudu::buck::store::{self, Tree};
-use pudu::lock::{Graph, parse_lockfile};
+use pudu::buck::store::{self, Tree, TreeSpec};
+use pudu::lock::{Graph, RootKind, parse_lockfile};
 use pudu::packages::{Entry, Loaded};
 
 fn fixture_dir() -> PathBuf {
@@ -69,16 +69,30 @@ fn lands_in_a_copy(tree: &Tree, path: &str) -> bool {
 
 /// A tree whose sibling link points at a package that was pruned away would
 /// dangle. `buck2 build` accepts a dangling symlink silently, so the only
-/// gate is that pudu never emits one.
+/// gate is that pudu never emits one. Hoisting is on, so the links under
+/// `.pnpm/node_modules/` must land in a copy too.
 #[test]
 fn no_link_target_is_missing_from_the_copies_map() {
     let (graph, entries) = fixture_graph();
     let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
     let importers: BTreeSet<&str> = graph.roots.iter().map(|r| r.importer.as_str()).collect();
+    let kinds = [RootKind::Prod, RootKind::Dev, RootKind::Optional];
 
     let mut checked = 0usize;
+    let mut hoisted = 0usize;
     for importer in importers {
-        let tree = store::build(&graph, &nodes, &entries, importer);
+        let spec = TreeSpec {
+            importer,
+            nodes: &nodes,
+            kinds: &kinds,
+            hoist: true,
+        };
+        let tree = store::build(&graph, &entries, &spec);
+        hoisted += tree
+            .links
+            .keys()
+            .filter(|k| k.starts_with(".pnpm/node_modules/"))
+            .count();
         for (dest, target) in &tree.links {
             let resolved = resolve(dest, target).unwrap_or_else(|| {
                 panic!("{importer}: link {dest} -> {target} climbs above the tree root")
@@ -95,6 +109,7 @@ fn no_link_target_is_missing_from_the_copies_map() {
 
     // A sweep over an empty map passes vacuously and proves nothing.
     assert!(checked > 0, "the sweep examined no links at all");
+    assert!(hoisted > 0, "the sweep examined no hoisted links");
 }
 
 /// `tests/fixtures/buck/01-pure-js/third-party/js/toolchains.bzl` is a
