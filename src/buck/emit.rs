@@ -100,6 +100,13 @@ pub fn render(
         if !tree.copies.is_empty() {
             out.push_str("    copies = {\n");
             for (dest, key) in &tree.copies {
+                if !entries.contains_key(key) {
+                    return Err(BuckError::MissingPackage {
+                        importer: importer.clone(),
+                        instance: dest.clone(),
+                        package: key.clone(),
+                    });
+                }
                 out.push_str(&format!(
                     "        {}: {},\n",
                     starlark_string(dest),
@@ -339,13 +346,30 @@ mod tests {
                 )],
             ),
         )]);
-        let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
+        let table = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
+        let out = render(&table, &trees, "third-party/js").unwrap();
         assert!(out.contains("node_modules_tree(\n    name = \"root_node_modules\","));
         assert!(out.contains("\"left-pad\": \".pnpm/left-pad@1.3.0/node_modules/left-pad\""));
         assert!(out.contains(
             "\".pnpm/left-pad@1.3.0/node_modules/left-pad\": \
              \"//third-party/js:left-pad@1.3.0[root]\""
         ));
+    }
+
+    #[test]
+    fn a_tree_naming_a_package_absent_from_the_table_is_an_error() {
+        let trees = BTreeMap::from([(
+            ".".to_string(),
+            tree_of(
+                &[],
+                &[(".pnpm/ghost@1.0.0/node_modules/ghost", "ghost@1.0.0")],
+            ),
+        )]);
+        let err = render(&BTreeMap::new(), &trees, "third-party/js").unwrap_err();
+        assert!(
+            matches!(&err, BuckError::MissingPackage { package, .. } if package == "ghost@1.0.0"),
+            "{err:?}"
+        );
     }
 
     /// A tree is consumed from the importer's own package, outside
