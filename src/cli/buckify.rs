@@ -1,10 +1,11 @@
 //! `pudu buckify` — the generated Buck2 files.
 //!
-//! Adds no analysis. The set of packages to emit is exactly the set
-//! `pudu vendor` would fetch (the union of what survives pruning on any
-//! configured platform), so `vendor::build_plan` computes it and
-//! `packages::staleness` insists the table agrees before anything is
-//! rendered. Design §4's "vendor is mandatory before buckify" is that check.
+//! Adds no analysis. The package table must be exactly the set `pudu vendor`
+//! would fetch (the union of what survives pruning on any configured
+//! platform), so `vendor::build_plan` computes it and `packages::staleness`
+//! insists the table agrees before anything is rendered. Design §4's "vendor
+//! is mandatory before buckify" is that check. Of those packages, only the
+//! ones some platform's tree places reach `BUCK` (design §6.4).
 
 use std::collections::BTreeMap;
 
@@ -65,27 +66,6 @@ pub fn run(check: bool) -> Result<()> {
         Loaded::Absent | Loaded::WrongVersion(_) => &empty,
     };
 
-    // S5 emits a single tree over the union of platform views. That is exact
-    // only while no package is platform-gated; the moment one is, the tree
-    // carries packages that do not belong on some platform. S5.5 replaces this
-    // with one tree per platform behind a select().
-    let views: Vec<&std::collections::BTreeSet<String>> =
-        matrix.views.values().map(|v| &v.nodes).collect();
-    if let Some(first) = views.first()
-        && views.iter().any(|v| v != first)
-    {
-        eprintln!(
-            "warning: configured platforms resolve to different package sets; \
-             the generated node_modules trees cover their union and are not \
-             yet platform-specific (S5.5)"
-        );
-    }
-
-    let union: std::collections::BTreeSet<String> = matrix
-        .views
-        .values()
-        .flat_map(|v| v.nodes.iter().cloned())
-        .collect();
     let importers: std::collections::BTreeSet<&str> =
         graph.roots.iter().map(|r| r.importer.as_str()).collect();
 
@@ -107,24 +87,34 @@ pub fn run(check: bool) -> Result<()> {
     }
 
     // Two trees per importer (design §6.2): every root kind, and the
-    // production-only one that leaves out dev dependencies.
+    // production-only one that leaves out dev dependencies. Each is built
+    // once per platform from that platform's own surviving set (design
+    // §6.1), which is also what the hoist plan sees as installed: pnpm
+    // hands a hoisted name to the runner-up when the winner is skipped.
     let all_kinds = [RootKind::Prod, RootKind::Dev, RootKind::Optional];
     let prod_kinds = [RootKind::Prod, RootKind::Optional];
-    let trees: BTreeMap<TreeId, buck::store::Tree> = importers
+    let trees: BTreeMap<TreeId, BTreeMap<String, buck::store::Tree>> = importers
         .into_iter()
         .flat_map(|importer| {
             [(false, &all_kinds[..]), (true, &prod_kinds[..])].map(|(prod, kinds)| {
-                let spec = buck::store::TreeSpec {
-                    importer,
-                    nodes: &union,
-                    kinds,
-                    hoist: config.store.hoist,
-                };
+                let per_platform = matrix
+                    .views
+                    .iter()
+                    .map(|(platform, view)| {
+                        let spec = buck::store::TreeSpec {
+                            importer,
+                            nodes: &view.nodes,
+                            kinds,
+                            hoist: config.store.hoist,
+                        };
+                        (platform.clone(), buck::store::build(&graph, entries, &spec))
+                    })
+                    .collect();
                 let id = TreeId {
                     importer: importer.to_string(),
                     prod,
                 };
-                (id, buck::store::build(&graph, entries, &spec))
+                (id, per_platform)
             })
         })
         .collect();
