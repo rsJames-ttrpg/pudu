@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::lock::graph::{EdgeKind, Graph, RootKind};
+use crate::lock::graph::{EdgeKind, Graph, Node, RootKind};
 use crate::lock::snapshot_key::target_name;
 use crate::packages::Entry;
 
@@ -55,11 +55,15 @@ fn store_path(key: &str, dir: &str) -> String {
 }
 
 /// The bins a package exposes, as `(bin_name, path_within_the_package)`.
+///
+/// The package table is keyed `<name>@<version>`, not by snapshot key, so a
+/// peer-suffixed instance looks its bins up by its package's key.
 fn bins_of<'a>(
     entries: &'a BTreeMap<String, Entry>,
-    key: &str,
+    node: &Node,
 ) -> impl Iterator<Item = (&'a String, &'a String)> {
-    entries.get(key).into_iter().flat_map(|e| e.bin.iter())
+    let package = format!("{}@{}", node.name, node.version);
+    entries.get(&package).into_iter().flat_map(|e| e.bin.iter())
 }
 
 /// The snapshot keys reachable from `importer`'s roots of the given `kinds`,
@@ -321,7 +325,7 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
             // A package's dependencies' bins are visible to it, at
             // `.pnpm/<tn(k)>/node_modules/.bin/`. Three levels below
             // `.pnpm/`: `<tn>`, `node_modules`, `.bin`.
-            for (bin_name, bin_path) in bins_of(entries, &edge.target) {
+            for (bin_name, bin_path) in bins_of(entries, target) {
                 tree.links.insert(
                     format!(".pnpm/{}/node_modules/.bin/{bin_name}", target_name(key)),
                     format!(
@@ -357,7 +361,7 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
 
         // A direct dependency's bins go in the importer's own `.bin/`, one
         // level below the tree root.
-        for (bin_name, bin_path) in bins_of(entries, key) {
+        for (bin_name, bin_path) in bins_of(entries, node) {
             tree.links.insert(
                 format!(".bin/{bin_name}"),
                 format!("{}{}/{bin_path}", up(1), store_path(key, &node.name)),
@@ -429,8 +433,7 @@ fn hoist_into(
 
         // `.pnpm/node_modules/.bin/` is two levels below `.pnpm/`. Bins are
         // looked up by package key, as the archive is.
-        let package = format!("{}@{}", node.name, node.version);
-        for (bin_name, bin_path) in bins_of(entries, &package) {
+        for (bin_name, bin_path) in bins_of(entries, node) {
             tree.links.insert(
                 format!(".pnpm/node_modules/.bin/{bin_name}"),
                 format!(
@@ -1003,6 +1006,67 @@ snapshots:
         assert_eq!(
             t.links.get(".pnpm/debug@4.3.4/node_modules/.bin/ms"),
             Some(&"../../../ms@2.1.2/node_modules/ms/bin/ms.js".to_string())
+        );
+    }
+
+    /// `a` (a direct dependency) and `.` both depend on a peer-suffixed
+    /// `tool`; the package table is keyed by the bare `tool@1.0.0`.
+    fn peer_suffixed_tool_tree() -> Tree {
+        let lock: Lockfile = serde_norway::from_str(
+            r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: 1.0.0
+        version: 1.0.0
+      tool:
+        specifier: 1.0.0
+        version: 1.0.0(peer@1.0.0)
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-x}
+  tool@1.0.0:
+    resolution: {integrity: sha512-x}
+  peer@1.0.0:
+    resolution: {integrity: sha512-x}
+snapshots:
+  a@1.0.0:
+    dependencies:
+      tool: 1.0.0(peer@1.0.0)
+  tool@1.0.0(peer@1.0.0):
+    dependencies:
+      peer: 1.0.0
+  peer@1.0.0: {}
+"#,
+        )
+        .unwrap();
+        let graph = Graph::build(&lock).unwrap();
+        let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
+        build_tree(
+            &graph,
+            &nodes,
+            &entries(&[("tool@1.0.0", "tool", "cli.js")]),
+            ".",
+        )
+    }
+
+    #[test]
+    fn a_direct_dependency_with_a_peer_suffix_gets_its_top_level_bin() {
+        let tree = peer_suffixed_tool_tree();
+        assert_eq!(
+            tree.links.get(".bin/tool"),
+            Some(&"../.pnpm/tool@1.0.0_peer@1.0.0/node_modules/tool/cli.js".to_string())
+        );
+    }
+
+    #[test]
+    fn a_dependents_bin_directory_links_a_peer_suffixed_dependencys_bin() {
+        let tree = peer_suffixed_tool_tree();
+        assert_eq!(
+            tree.links.get(".pnpm/a@1.0.0/node_modules/.bin/tool"),
+            Some(&"../../../tool@1.0.0_peer@1.0.0/node_modules/tool/cli.js".to_string())
         );
     }
 
