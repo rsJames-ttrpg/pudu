@@ -129,6 +129,33 @@ node_modules_tree = rule(
     },
 )
 
+def _workspace_package_impl(ctx):
+    """A workspace package's directory, as it would be published.
+
+    Each source sits at its path relative to the package, so `package.json`
+    is at the top when it is listed. `node_modules_tree` copies this directory
+    into the store as it copies an extracted archive; any other rule whose
+    default output is the package directory serves as well, so a package can
+    be a build result instead.
+
+    The files are copies, not symlinks. A symlinked source points out of the
+    tree into the working copy, Node realpaths through it, and a `require`
+    from the package then searches the working copy's `node_modules` rather
+    than the store's.
+    """
+    out = ctx.actions.copied_dir(
+        "package",
+        {src.short_path: src for src in ctx.attrs.srcs},
+    )
+    return [DefaultInfo(default_output = out)]
+
+workspace_package = rule(
+    impl = _workspace_package_impl,
+    attrs = {
+        "srcs": attrs.list(attrs.source(), default = []),
+    },
+)
+
 _BUILD_APP = r'''
 "##,
     include_str!("scripts/build_app.cjs"),
@@ -528,6 +555,33 @@ mod tests {
             "the docstring must say why the obvious rule does not work, \
              or the next reader will try it again"
         );
+    }
+
+    /// A workspace package's directory is assembled by Buck itself, so the
+    /// rule runs no Node and takes no toolchain; its only attribute is
+    /// `srcs` (Buck adds `name` and `visibility`).
+    #[test]
+    fn the_workspace_package_rule_is_defined() {
+        let s = render("toolchains//:node", None);
+        let rule = s
+            .split_once("def _workspace_package_impl(ctx):")
+            .expect("workspace_package's implementation must be defined")
+            .1;
+        let (body, attrs) = rule
+            .split_once("workspace_package = rule(")
+            .expect("workspace_package must be a rule");
+        assert!(
+            body.contains("ctx.actions.copied_dir("),
+            "the package directory must hold copies, not symlinks"
+        );
+        assert!(body.contains("{src.short_path: src for src in ctx.attrs.srcs}"));
+        let attrs = attrs.split_once("\n)\n").unwrap().0;
+        assert!(
+            attrs.contains("\"srcs\": attrs.list(attrs.source(), default = []),"),
+            "{attrs}"
+        );
+        assert_eq!(attrs.matches("attrs.").count(), 2, "only srcs: {attrs}");
+        assert!(!attrs.contains("_node_toolchain"), "{attrs}");
     }
 
     #[test]

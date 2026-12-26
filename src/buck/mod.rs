@@ -154,7 +154,7 @@ pub fn generate(
             },
         })?;
     Ok(Generated {
-        buck: emit::render(entries, trees, &label)?,
+        buck: emit::render(entries, trees, &label, labels.workspace_targets)?,
         bzl: bzl::render(labels.node_toolchain, labels.toolchain_bzl),
         config: config::render(platforms),
     })
@@ -173,6 +173,9 @@ pub struct Labels<'a> {
     /// `[buck] toolchain_bzl`; `None` is the `toolchains.bzl` beside
     /// `pudu.bzl`.
     pub toolchain_bzl: Option<&'a str>,
+    /// Importer key → the Buck label whose default output is that
+    /// workspace package's directory.
+    pub workspace_targets: &'a BTreeMap<String, String>,
 }
 
 #[cfg(test)]

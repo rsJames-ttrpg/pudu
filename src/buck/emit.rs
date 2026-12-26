@@ -125,6 +125,7 @@ impl<'t> TreeTargets<'t> {
 /// `npm_package`. The table is lockfile-wide (`pudu vendor` fetches for every
 /// platform), so a package pruned everywhere, or reachable only through a
 /// pruned parent, has a row but no consumer. `buckify` reports this count.
+/// A workspace copy names an importer, not a row, so it counts for nothing.
 pub fn placed_packages<'a>(
     entries: &'a BTreeMap<String, Entry>,
     trees: &BTreeMap<TreeId, BTreeMap<String, store::Tree>>,
@@ -140,12 +141,16 @@ pub fn placed_packages<'a>(
         .collect()
 }
 
+/// `workspace_targets` maps each workspace package's importer key to the
+/// Buck label whose default output is that package's directory.
 pub fn render(
     entries: &BTreeMap<String, Entry>,
     trees: &BTreeMap<TreeId, BTreeMap<String, store::Tree>>,
     third_party_label: &str,
+    workspace_targets: &BTreeMap<String, String>,
 ) -> Result<String, BuckError> {
-    // Every copy must name a package the table has.
+    // Every copy must name a package the table has, and every workspace copy
+    // an importer with a target.
     for (id, per_platform) in trees {
         for tree in per_platform.values() {
             if let Some((dest, key)) = tree.copies.iter().find(|(_, k)| !entries.contains_key(*k)) {
@@ -153,6 +158,15 @@ pub fn render(
                     importer: id.importer.clone(),
                     instance: dest.clone(),
                     package: key.clone(),
+                });
+            }
+            if let Some(importer) = tree
+                .workspace_copies
+                .values()
+                .find(|i| !workspace_targets.contains_key(*i))
+            {
+                return Err(BuckError::MissingWorkspaceTarget {
+                    importer: importer.clone(),
                 });
             }
         }
@@ -241,7 +255,7 @@ pub fn render(
     // before production), each followed by its alias when it has one.
     for (id, targets) in &planned {
         for (name, _, tree) in &targets.concrete {
-            render_tree(&mut out, name, tree, third_party_label);
+            render_tree(&mut out, name, tree, third_party_label, workspace_targets);
         }
         if !targets.arms.is_empty() {
             render_alias(&mut out, &id.target(), &targets.arms, third_party_label);
@@ -251,16 +265,41 @@ pub fn render(
     Ok(out)
 }
 
-fn render_tree(out: &mut String, name: &str, tree: &store::Tree, third_party_label: &str) {
+/// `render` has already checked that every workspace copy's importer has a
+/// target in `workspace_targets`.
+fn render_tree(
+    out: &mut String,
+    name: &str,
+    tree: &store::Tree,
+    third_party_label: &str,
+    workspace_targets: &BTreeMap<String, String>,
+) {
     out.push_str("\nnode_modules_tree(\n");
     out.push_str(&format!("    name = {},\n", starlark_string(name)));
-    if !tree.copies.is_empty() {
+    // Archive copies and workspace copies share one dict, in destination
+    // order: the rule copies a workspace package's directory as it copies an
+    // extracted archive. The two maps never share a key, since
+    // `store::build` puts each node in exactly one of them.
+    let copies: BTreeMap<&str, String> = tree
+        .copies
+        .iter()
+        .map(|(dest, key)| {
+            (
+                dest.as_str(),
+                format!("//{third_party_label}:{}", target_name(key)),
+            )
+        })
+        .chain(tree.workspace_copies.iter().filter_map(|(dest, importer)| {
+            Some((dest.as_str(), workspace_targets.get(importer)?.clone()))
+        }))
+        .collect();
+    if !copies.is_empty() {
         out.push_str("    copies = {\n");
-        for (dest, key) in &tree.copies {
+        for (dest, label) in &copies {
             out.push_str(&format!(
                 "        {}: {},\n",
                 starlark_string(dest),
-                starlark_string(&format!("//{third_party_label}:{}", target_name(key)))
+                starlark_string(label)
             ));
         }
         out.push_str("    },\n");
@@ -359,7 +398,7 @@ mod tests {
     #[test]
     fn the_file_opens_with_the_banner_and_loads_the_macro() {
         let t = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
-        let out = render(&t, &placing(&t), "third-party/js").unwrap();
+        let out = render(&t, &placing(&t), "third-party/js", &BTreeMap::new()).unwrap();
         assert!(out.starts_with(crate::buck::HEADER));
         assert!(
             out.contains(
@@ -387,7 +426,7 @@ mod tests {
     #[test]
     fn the_load_label_follows_the_configured_third_party_dir() {
         let t = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
-        let out = render(&t, &BTreeMap::new(), "vendor/npm").unwrap();
+        let out = render(&t, &BTreeMap::new(), "vendor/npm", &BTreeMap::new()).unwrap();
         assert!(
             out.contains(r#"load("//vendor/npm:pudu.bzl", "node_modules_tree", "npm_package")"#)
         );
@@ -403,7 +442,7 @@ mod tests {
             "@types/node@22.20.0",
             entry("https://r/node.tgz", "node v22.20", &[]),
         );
-        let out = render(&t, &placing(&t), "third-party/js").unwrap();
+        let out = render(&t, &placing(&t), "third-party/js", &BTreeMap::new()).unwrap();
         assert!(out.contains(r#"name = "@types+node@22.20.0","#), "{out}");
         assert!(!out.contains("@types/node@22.20.0"));
     }
@@ -417,7 +456,7 @@ mod tests {
             "@types/node@22.20.0",
             entry("https://r/node.tgz", "node v22.20", &[]),
         );
-        let out = render(&t, &placing(&t), "third-party/js").unwrap();
+        let out = render(&t, &placing(&t), "third-party/js", &BTreeMap::new()).unwrap();
         assert!(!out.contains("root ="), "{out}");
         assert!(!out.contains("node v22.20"), "{out}");
         assert!(!out.contains("strip_prefix"));
@@ -427,7 +466,7 @@ mod tests {
     fn bin_is_omitted_when_empty_and_sorted_when_present() {
         let empty = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
         assert!(
-            !render(&empty, &placing(&empty), "third-party/js")
+            !render(&empty, &placing(&empty), "third-party/js", &BTreeMap::new())
                 .unwrap()
                 .contains("bin =")
         );
@@ -440,7 +479,7 @@ mod tests {
                 &[("zed", "z.js"), ("abe", "a.js")],
             ),
         );
-        let out = render(&two, &placing(&two), "third-party/js").unwrap();
+        let out = render(&two, &placing(&two), "third-party/js", &BTreeMap::new()).unwrap();
         let abe = out.find("\"abe\"").unwrap();
         let zed = out.find("\"zed\"").unwrap();
         assert!(abe < zed, "bin entries must be sorted");
@@ -453,7 +492,7 @@ mod tests {
             "alpha@1.0.0".to_string(),
             entry("https://r/a.tgz", "package", &[]),
         );
-        let out = render(&t, &placing(&t), "third-party/js").unwrap();
+        let out = render(&t, &placing(&t), "third-party/js", &BTreeMap::new()).unwrap();
         assert!(out.find("alpha@1.0.0").unwrap() < out.find("zeta@1.0.0").unwrap());
     }
 
@@ -464,7 +503,7 @@ mod tests {
             "semver@6.3.1".to_string(),
             entry("https://r/s6.tgz", "package", &[]),
         );
-        let out = render(&t, &placing(&t), "third-party/js").unwrap();
+        let out = render(&t, &placing(&t), "third-party/js", &BTreeMap::new()).unwrap();
         assert_eq!(out.matches("npm_package(").count(), 2);
         assert!(out.contains(r#"name = "semver@6.3.1","#));
         assert!(out.contains(r#"name = "semver@7.6.3","#));
@@ -476,7 +515,7 @@ mod tests {
             "tool@1.0.0",
             entry("https://r/t.tgz", "package", &[("bang!", "b.js")]),
         );
-        let err = render(&t, &placing(&t), "third-party/js").unwrap_err();
+        let err = render(&t, &placing(&t), "third-party/js", &BTreeMap::new()).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("tool@1.0.0"), "{msg}");
         assert!(msg.contains("bang!"), "{msg}");
@@ -490,8 +529,8 @@ mod tests {
             entry("https://r/a.tgz", "package", &[("x", "x.js")]),
         );
         assert_eq!(
-            render(&t, &placing(&t), "third-party/js").unwrap(),
-            render(&t, &placing(&t), "third-party/js").unwrap()
+            render(&t, &placing(&t), "third-party/js", &BTreeMap::new()).unwrap(),
+            render(&t, &placing(&t), "third-party/js", &BTreeMap::new()).unwrap()
         );
     }
 
@@ -500,7 +539,7 @@ mod tests {
         // sha512 is unverifiable by Buck2 (design §4); has_install_script is
         // S6's gate, not an npm_package attribute.
         let t = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
-        let out = render(&t, &placing(&t), "third-party/js").unwrap();
+        let out = render(&t, &placing(&t), "third-party/js", &BTreeMap::new()).unwrap();
         assert!(!out.contains("sha512"));
         assert!(!out.contains("has_install_script"));
     }
@@ -511,6 +550,7 @@ mod tests {
                 .iter()
                 .map(|(d, k)| (d.to_string(), k.to_string()))
                 .collect(),
+            workspace_copies: BTreeMap::new(),
             links: links
                 .iter()
                 .map(|(d, t)| (d.to_string(), t.to_string()))
@@ -558,7 +598,7 @@ mod tests {
             )),
         )]);
         let table = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
-        let out = render(&table, &trees, "third-party/js").unwrap();
+        let out = render(&table, &trees, "third-party/js", &BTreeMap::new()).unwrap();
         assert!(out.contains("node_modules_tree(\n    name = \"root_node_modules\","));
         assert!(out.contains("\"left-pad\": \".pnpm/left-pad@1.3.0/node_modules/left-pad\""));
         assert!(out.contains(
@@ -578,7 +618,7 @@ mod tests {
             everywhere(tree_of(&[("p", a)], &[(a, "p@1.0.0"), (b, "p@1.0.0")])),
         )]);
         let table = one("p@1.0.0", entry("https://r/p.tgz", "package", &[]));
-        let out = render(&table, &trees, "third-party/js").unwrap();
+        let out = render(&table, &trees, "third-party/js", &BTreeMap::new()).unwrap();
         assert_eq!(out.matches("name = \"p@1.0.0\"").count(), 1, "{out}");
         for path in [a, b] {
             assert!(
@@ -597,11 +637,103 @@ mod tests {
                 &[(".pnpm/ghost@1.0.0/node_modules/ghost", "ghost@1.0.0")],
             )),
         )]);
-        let err = render(&BTreeMap::new(), &trees, "third-party/js").unwrap_err();
+        let err = render(&BTreeMap::new(), &trees, "third-party/js", &BTreeMap::new()).unwrap_err();
         assert!(
             matches!(&err, BuckError::MissingPackage { package, .. } if package == "ghost@1.0.0"),
             "{err:?}"
         );
+    }
+
+    fn lib_target() -> BTreeMap<String, String> {
+        BTreeMap::from([("packages/lib".to_string(), "//packages/lib:pkg".to_string())])
+    }
+
+    /// A tree holding one workspace copy of `packages/lib` and one archive
+    /// copy of `left-pad`.
+    fn with_workspace_copy() -> Trees {
+        let mut tree = left_pad();
+        tree.workspace_copies.insert(
+            ".pnpm/lib@file+packages+lib/node_modules/lib".to_string(),
+            "packages/lib".to_string(),
+        );
+        BTreeMap::from([(tid("packages/app", false), everywhere(tree))])
+    }
+
+    #[test]
+    fn a_workspace_copy_is_rendered_as_the_configured_label() {
+        let table = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
+        let out = render(
+            &table,
+            &with_workspace_copy(),
+            "third-party/js",
+            &lib_target(),
+        )
+        .unwrap();
+        // One `copies` dict, in destination order: `.pnpm/left-pad…` sorts
+        // before `.pnpm/lib@…`.
+        assert!(
+            out.contains(
+                "    copies = {\n        \
+                 \".pnpm/left-pad@1.3.0/node_modules/left-pad\": \"//third-party/js:left-pad@1.3.0\",\n        \
+                 \".pnpm/lib@file+packages+lib/node_modules/lib\": \"//packages/lib:pkg\",\n    \
+                 },\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches("copies = {").count(), 1, "{out}");
+    }
+
+    /// A tree that is nothing but a workspace copy still renders `copies`.
+    #[test]
+    fn a_tree_with_only_a_workspace_copy_renders_its_copies() {
+        let mut tree = tree_of(&[], &[]);
+        tree.workspace_copies.insert(
+            ".pnpm/lib@file+packages+lib/node_modules/lib".to_string(),
+            "packages/lib".to_string(),
+        );
+        let trees = BTreeMap::from([(tid("packages/app", false), everywhere(tree))]);
+        let out = render(&BTreeMap::new(), &trees, "third-party/js", &lib_target()).unwrap();
+        assert!(
+            out.contains(
+                "    copies = {\n        \
+                 \".pnpm/lib@file+packages+lib/node_modules/lib\": \"//packages/lib:pkg\",\n    },\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_workspace_copy_with_no_label_is_an_error() {
+        let table = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
+        let err = render(
+            &table,
+            &with_workspace_copy(),
+            "third-party/js",
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, BuckError::MissingWorkspaceTarget { importer } if importer == "packages/lib"),
+            "{err:?}"
+        );
+        let code = miette::Diagnostic::code(&err).unwrap().to_string();
+        assert_eq!(code, "pudu::buckify::missing_workspace_target");
+    }
+
+    /// A workspace copy names an importer, not a package-table row, even
+    /// when the two strings coincide.
+    #[test]
+    fn placed_packages_ignores_workspace_copies() {
+        let mut table = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
+        table.insert(
+            "packages/lib".to_string(),
+            entry("https://r/x.tgz", "package", &[]),
+        );
+        let placed: Vec<&String> = placed_packages(&table, &with_workspace_copy())
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(placed, vec!["left-pad@1.3.0"]);
     }
 
     /// A tree is consumed from the importer's own package, outside
@@ -611,14 +743,14 @@ mod tests {
     #[test]
     fn a_tree_target_is_visible_outside_the_third_party_directory() {
         let trees = BTreeMap::from([(tid("packages/app", false), everywhere(tree_of(&[], &[])))]);
-        let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
+        let out = render(&BTreeMap::new(), &trees, "third-party/js", &BTreeMap::new()).unwrap();
         assert!(out.contains("    visibility = [\"PUBLIC\"],\n)"), "{out}");
     }
 
     #[test]
     fn the_tree_macro_is_loaded() {
         let trees = BTreeMap::from([(tid(".", false), everywhere(tree_of(&[], &[])))]);
-        let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
+        let out = render(&BTreeMap::new(), &trees, "third-party/js", &BTreeMap::new()).unwrap();
         assert!(out.contains("\"node_modules_tree\""));
     }
 
@@ -630,7 +762,7 @@ mod tests {
             (tid("a/b", false), everywhere(tree_of(&[], &[]))),
             (tid("a_b", false), everywhere(tree_of(&[], &[]))),
         ]);
-        let err = render(&BTreeMap::new(), &trees, "third-party/js").unwrap_err();
+        let err = render(&BTreeMap::new(), &trees, "third-party/js", &BTreeMap::new()).unwrap_err();
         match err {
             BuckError::ImporterNameCollision {
                 target,
@@ -648,7 +780,7 @@ mod tests {
     #[test]
     fn an_empty_tree_still_renders_a_valid_target() {
         let trees = BTreeMap::from([(tid(".", true), everywhere(tree_of(&[], &[])))]);
-        let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
+        let out = render(&BTreeMap::new(), &trees, "third-party/js", &BTreeMap::new()).unwrap();
         assert!(
             out.ends_with(
                 "\nnode_modules_tree(\n    name = \"root_node_modules_prod\",\n    \
@@ -666,7 +798,7 @@ mod tests {
             (tid("packages/app", true), everywhere(tree_of(&[], &[]))),
             (tid("packages/app", false), everywhere(tree_of(&[], &[]))),
         ]);
-        let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
+        let out = render(&BTreeMap::new(), &trees, "third-party/js", &BTreeMap::new()).unwrap();
         let full = out.find("name = \"packages_app_node_modules\",").unwrap();
         let prod = out
             .find("name = \"packages_app_node_modules_prod\",")
@@ -683,7 +815,7 @@ mod tests {
             (tid("x", true), everywhere(tree_of(&[], &[]))),
             (tid("x_prod", false), everywhere(tree_of(&[], &[]))),
         ]);
-        let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
+        let out = render(&BTreeMap::new(), &trees, "third-party/js", &BTreeMap::new()).unwrap();
         assert!(out.contains("name = \"x_node_modules_prod\","), "{out}");
         assert!(out.contains("name = \"x_prod_node_modules\","), "{out}");
     }
@@ -725,7 +857,7 @@ mod tests {
             ]),
         )]);
         let table = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
-        let out = render(&table, &trees, "third-party/js").unwrap();
+        let out = render(&table, &trees, "third-party/js", &BTreeMap::new()).unwrap();
         assert_eq!(out.matches("node_modules_tree(\n").count(), 1, "{out}");
         assert!(out.contains("name = \"root_node_modules\","), "{out}");
         assert!(!out.contains("--"), "{out}");
@@ -742,7 +874,7 @@ mod tests {
                 ("linux-x64-gnu", with_native("x64@1.0.0")),
             ]),
         )]);
-        let out = render(&native_table(), &trees, "third-party/js").unwrap();
+        let out = render(&native_table(), &trees, "third-party/js", &BTreeMap::new()).unwrap();
         assert_eq!(out.matches("node_modules_tree(\n").count(), 2, "{out}");
         assert!(
             out.contains(
@@ -790,7 +922,7 @@ mod tests {
                 ("c-x64-musl", with_native("x64@1.0.0")),
             ]),
         )]);
-        let out = render(&native_table(), &trees, "vendor/npm").unwrap();
+        let out = render(&native_table(), &trees, "vendor/npm", &BTreeMap::new()).unwrap();
         assert_eq!(out.matches("node_modules_tree(\n").count(), 2, "{out}");
         assert!(
             out.contains("name = \"root_node_modules--a-arm64\","),
@@ -825,7 +957,7 @@ mod tests {
                 ("linux-x64-gnu", with_native("x64@1.0.0")),
             ]),
         )]);
-        let out = render(&native_table(), &trees, "third-party/js").unwrap();
+        let out = render(&native_table(), &trees, "third-party/js", &BTreeMap::new()).unwrap();
         assert!(out.contains("select("), "{out}");
         assert!(!out.contains("DEFAULT"), "{out}");
     }
@@ -841,7 +973,7 @@ mod tests {
                 ("linux-x64-gnu", left_pad()),
             ]),
         )]);
-        let out = render(&native_table(), &trees, "third-party/js").unwrap();
+        let out = render(&native_table(), &trees, "third-party/js", &BTreeMap::new()).unwrap();
         assert_eq!(out.matches("npm_package(").count(), 2, "{out}");
         assert!(out.contains("name = \"arm@1.0.0\","), "{out}");
         assert!(out.contains("name = \"left-pad@1.3.0\","), "{out}");
@@ -866,7 +998,7 @@ mod tests {
                 on([("a_node_modules", left_pad()), ("b", left_pad())]),
             ),
         ]);
-        let err = render(&native_table(), &trees, "third-party/js").unwrap_err();
+        let err = render(&native_table(), &trees, "third-party/js", &BTreeMap::new()).unwrap_err();
         match err {
             BuckError::ImporterNameCollision {
                 target,
@@ -901,7 +1033,7 @@ mod tests {
             tid(".", false),
             on([("a.tgz", odd), ("b", tree_of(&[], &[]))]),
         )]);
-        let err = render(&table, &trees, "third-party/js").unwrap_err();
+        let err = render(&table, &trees, "third-party/js", &BTreeMap::new()).unwrap_err();
         match err {
             BuckError::ImporterNameCollision {
                 target,

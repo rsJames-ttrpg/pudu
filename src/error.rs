@@ -733,6 +733,17 @@ pub enum BuckError {
         package: String,
     },
 
+    #[error(
+        "workspace package `{importer}` is placed in a node_modules tree, but has no Buck target"
+    )]
+    #[diagnostic(
+        code(pudu::buckify::missing_workspace_target),
+        help(
+            "a workspace package's files come from a Buck target whose default output is the package directory. Name it in pudu.toml with `[workspace] package_target`, or `[workspace.targets]` for this importer."
+        )
+    )]
+    MissingWorkspaceTarget { importer: String },
+
     #[error("cannot write {path}")]
     #[diagnostic(code(pudu::buckify::write_failed))]
     WriteFailed {
@@ -771,6 +782,8 @@ impl BuckError {
             // packages.toml came from `pudu vendor` and is stale against the
             // lockfile; the input is invalid, not pudu.
             BuckError::MissingPackage { .. } => ExitCode::InputInvalid,
+            // The label for a workspace package comes from pudu.toml.
+            BuckError::MissingWorkspaceTarget { .. } => ExitCode::InputInvalid,
             // An I/O failure mid-write or mid-read is unexpected, like any
             // other I/O failure elsewhere in pudu.
             BuckError::WriteFailed { .. } | BuckError::ReadFailed { .. } => ExitCode::Internal,
