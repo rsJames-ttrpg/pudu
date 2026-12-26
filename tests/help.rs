@@ -84,3 +84,13 @@ fn a_bad_change_directory_is_a_usage_error() {
     assert!(stderr.contains("pudu::usage::bad_directory"), "{stderr}");
     assert!(stderr.contains("no/such/dir"), "{stderr}");
 }
+
+#[test]
+fn version_is_the_cargo_version_unless_the_build_overrides_it() {
+    let out = pudu().arg("--version").output().unwrap();
+    let expected = match option_env!("PUDU_BUILD_VERSION") {
+        Some(v) => format!("pudu {v}\n"),
+        None => format!("pudu {}\n", env!("CARGO_PKG_VERSION")),
+    };
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
