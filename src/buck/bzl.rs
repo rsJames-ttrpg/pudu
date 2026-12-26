@@ -313,15 +313,39 @@ const TOOLCHAIN_ATTR: &str = "attrs.toolchain_dep(default = \"toolchains//:node\
 
 /// `pudu.bzl`, with every rule taking Node from `node_toolchain`
 /// (`[buck] node_toolchain` in `pudu.toml`).
-pub fn render(node_toolchain: &str) -> String {
+///
+/// `toolchain_bzl` (`[buck] toolchain_bzl`) is where `NodeToolchainInfo` is
+/// loaded from; `None` is the `toolchains.bzl` in the same directory. Two
+/// generated trees that load it from one shared file agree on the provider,
+/// so one Node toolchain target can serve both.
+pub fn render(node_toolchain: &str, toolchain_bzl: Option<&str>) -> String {
+    use crate::buck::format::starlark_string;
     let attr = format!(
         "attrs.toolchain_dep(default = {})",
-        crate::buck::format::starlark_string(node_toolchain)
+        starlark_string(node_toolchain)
     );
+    let mut body = BODY.replace(TOOLCHAIN_ATTR, &attr);
+    if let Some(label) = toolchain_bzl {
+        body = body.replace(LOCAL_TOOLCHAIN_LOAD, &shared_toolchain_load(label));
+    }
+    format!("{}{}", crate::buck::HEADER, body)
+}
+
+/// The comment and `load` that `BODY` carries for a tree with its own
+/// `toolchains.bzl`.
+const LOCAL_TOOLCHAIN_LOAD: &str = r#"# `NodeToolchainInfo` is defined in `toolchains.bzl`, which `pudu init` writes
+# into this same directory. That file is user-owned ("Safe to edit"), so this
+# load is a contract between a generated file and a user-editable one.
+load(":toolchains.bzl", "NodeToolchainInfo")
+"#;
+
+fn shared_toolchain_load(label: &str) -> String {
     format!(
-        "{}{}",
-        crate::buck::HEADER,
-        BODY.replace(TOOLCHAIN_ATTR, &attr)
+        "# `NodeToolchainInfo` is loaded from the file `[buck] toolchain_bzl` names in\n\
+         # pudu.toml, so that every generated tree loading it from there shares one\n\
+         # provider, and one Node toolchain target can serve them all.\n\
+         load({}, \"NodeToolchainInfo\")\n",
+        crate::buck::format::starlark_string(label)
     )
 }
 
@@ -335,7 +359,7 @@ mod tests {
     /// whatever the nearest `package.json` says.
     #[test]
     fn no_action_script_is_named_dot_js() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         let calls: Vec<&str> = s
             .match_indices("actions.write(")
             .map(|(i, _)| s[i..].lines().next().unwrap())
@@ -357,7 +381,7 @@ mod tests {
 
     #[test]
     fn the_macro_file_opens_with_the_generated_banner() {
-        assert!(render("toolchains//:node").starts_with(crate::buck::HEADER));
+        assert!(render("toolchains//:node", None).starts_with(crate::buck::HEADER));
     }
 
     /// The prelude's `http_archive` runs a fixed `tar` that trusts archive
@@ -369,7 +393,7 @@ mod tests {
     /// for them finds the reason they are absent.
     #[test]
     fn the_macro_does_not_use_http_archive_or_strip_prefix() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(
             !s.contains("http_archive("),
             "pudu.bzl must not call http_archive"
@@ -382,7 +406,7 @@ mod tests {
 
     #[test]
     fn the_download_is_an_http_file_checked_by_hash_and_size() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(s.contains("http_file(\n        name = name + \".tgz\","));
         assert!(s.contains("sha256 = sha256,"));
         assert!(s.contains("size_bytes = size,"));
@@ -393,7 +417,7 @@ mod tests {
     /// takes the archive's top-level name at all.
     #[test]
     fn there_is_no_root_sub_target_or_root_parameter() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(
             s.contains("def npm_package(name, url, sha256, size, bin = {}, visibility = None):")
         );
@@ -402,7 +426,7 @@ mod tests {
 
     #[test]
     fn bin_sub_targets_project_into_the_extracted_package() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(s.contains(
             "\"bin/\" + bin_name: [DefaultInfo(default_output = out.project(bin_path))]"
         ));
@@ -410,7 +434,7 @@ mod tests {
 
     #[test]
     fn the_extractor_runs_under_the_node_toolchain_with_a_manifest() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         let rule = s
             .split_once("def _npm_package_dir_impl(ctx):")
             .expect("the extraction rule must be defined")
@@ -428,7 +452,7 @@ mod tests {
     /// say) must reach Node as written. Only a raw string guarantees that.
     #[test]
     fn every_script_sits_in_a_raw_string() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         for name in ["_EXTRACT", "_BUILD_TREE", "_BUILD_APP", "_NODE_RUN"] {
             assert!(s.contains(&format!("{name} = r'''\n")), "{name}");
         }
@@ -439,14 +463,14 @@ mod tests {
         // Buck2 cannot verify sha512 (design §4). It is verified at vendor
         // time and kept in packages.toml for audit. The docstring mentions
         // it; only the attribute is forbidden.
-        assert!(!render("toolchains//:node").contains("sha512 ="));
+        assert!(!render("toolchains//:node", None).contains("sha512 ="));
     }
 
     #[test]
     fn the_macro_documents_why_http_archive_is_not_used() {
         // The absence is the whole point of the design; an undocumented
         // absence invites a future maintainer to add it back.
-        let out = render("toolchains//:node");
+        let out = render("toolchains//:node", None);
         assert!(out.contains("http_archive"), "the docstring must name it");
         assert!(out.contains("strip_prefix"), "and the shell hazard");
         assert!(out.contains("node v22.20"), "with the concrete case");
@@ -457,19 +481,22 @@ mod tests {
     fn the_file_is_constant() {
         // No interpolation of any kind, so there is no escaping risk here and
         // the file is byte-identical across every project.
-        assert_eq!(render("toolchains//:node"), render("toolchains//:node"));
+        assert_eq!(
+            render("toolchains//:node", None),
+            render("toolchains//:node", None)
+        );
     }
 
     #[test]
     fn the_tree_rule_is_defined() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(s.contains("node_modules_tree = rule("));
         assert!(s.contains("ctx.actions.declare_output(\"node_modules\", dir = True)"));
     }
 
     #[test]
     fn the_tree_rule_takes_node_from_the_toolchain() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(s.contains("load(\":toolchains.bzl\", \"NodeToolchainInfo\")"));
         assert!(s.contains("attrs.toolchain_dep(default = \"toolchains//:node\")"));
     }
@@ -479,7 +506,7 @@ mod tests {
     /// hazard class (S4 §1.4) by construction rather than by escaping.
     #[test]
     fn tree_inputs_travel_as_a_manifest_not_as_arguments() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(s.contains("ctx.actions.write_json("));
         assert!(s.contains("with_inputs = True"));
     }
@@ -488,14 +515,14 @@ mod tests {
     /// O(bytes). The copy fallback covers a cross-filesystem buck-out.
     #[test]
     fn the_builder_hardlinks_with_a_copy_fallback() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(s.contains("fs.linkSync"));
         assert!(s.contains("fs.copyFileSync"));
     }
 
     #[test]
     fn the_macro_documents_why_the_tree_is_not_a_filegroup() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(
             s.contains("filegroup"),
             "the docstring must say why the obvious rule does not work, \
@@ -505,7 +532,7 @@ mod tests {
 
     #[test]
     fn node_binary_is_defined() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(s.contains("node_binary = rule("));
         assert!(s.contains("node_test = rule("));
     }
@@ -516,14 +543,14 @@ mod tests {
     /// dangling link builds clean (S5 design §1.3).
     #[test]
     fn node_binary_keeps_the_tree_materialized() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(s.contains("other_outputs = [app, tree]"));
         assert!(s.contains("hidden = [app, tree]"));
     }
 
     #[test]
     fn node_binary_places_the_tree_link_relative_to_the_app_directory() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(s.contains("relative_to = (app, 0)"));
     }
 
@@ -532,7 +559,7 @@ mod tests {
     /// package supplies travels as a JSON manifest instead.
     #[test]
     fn the_launcher_shell_quotes_main() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(
             s.contains(r#"main = ctx.attrs.main.replace("'", "'\\''")"#),
             "main must be single-quote escaped before it reaches the script"
@@ -553,7 +580,7 @@ mod tests {
     /// target platform through a `configured_alias` (spec §15 finding 2).
     #[test]
     fn pudu_bzl_defines_node_run_with_an_exec_dep() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         let rule = s
             .split_once("def _node_run_impl(ctx):")
             .expect("node_run's implementation must be defined")
@@ -578,7 +605,7 @@ mod tests {
 
     #[test]
     fn node_test_reports_itself_to_the_test_runner() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         assert!(s.contains("ExternalRunnerTestInfo"));
     }
 
@@ -591,7 +618,7 @@ mod tests {
     /// anywhere in the file passes on `_BUILD_TREE`'s prose alone.
     #[test]
     fn node_binary_documents_why_first_party_sources_are_copied() {
-        let s = render("toolchains//:node");
+        let s = render("toolchains//:node", None);
         let app = s
             .split_once("_BUILD_APP = ")
             .expect("the app builder script must be defined")
@@ -610,14 +637,14 @@ mod tests {
     /// every rule hardcoded `toolchains//:node`.
     #[test]
     fn every_rule_takes_node_from_the_configured_toolchain() {
-        let default = render("toolchains//:node");
+        let default = render("toolchains//:node", None);
         let rules = default.matches(TOOLCHAIN_ATTR).count();
         assert_eq!(
             rules, 4,
             "npm_package, node_modules_tree, the app rules, node_run"
         );
 
-        let s = render("//build/node:hermetic");
+        let s = render("//build/node:hermetic", None);
         assert!(!s.contains("toolchains//:node"));
         assert_eq!(
             s.matches("attrs.toolchain_dep(default = \"//build/node:hermetic\")")
@@ -628,7 +655,26 @@ mod tests {
 
     #[test]
     fn a_toolchain_label_is_written_as_a_starlark_string() {
-        let s = render("//a:b\"c");
+        let s = render("//a:b\"c", None);
         assert!(s.contains("attrs.toolchain_dep(default = \"//a:b\\\"c\")"));
+    }
+
+    #[test]
+    fn the_provider_is_loaded_from_the_tree_itself_by_default() {
+        let s = render("toolchains//:node", None);
+        assert_eq!(s.matches(LOCAL_TOOLCHAIN_LOAD).count(), 1);
+    }
+
+    /// Two trees each loading their own `toolchains.bzl` have two distinct
+    /// `NodeToolchainInfo` types, and no one toolchain target satisfies both.
+    #[test]
+    fn a_shared_toolchain_file_replaces_the_local_load() {
+        let s = render("toolchains//:node", Some("//build/node:toolchains.bzl"));
+        assert!(!s.contains("load(\":toolchains.bzl\""));
+        assert_eq!(
+            s.matches("load(\"//build/node:toolchains.bzl\", \"NodeToolchainInfo\")")
+                .count(),
+            1
+        );
     }
 }
