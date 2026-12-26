@@ -88,26 +88,25 @@ pub enum RootKind {
 /// string-width:     5.1.2                -> string-width@5.1.2
 /// string-width-cjs: string-width@4.2.3   -> string-width@4.2.3
 /// eslint:           9.39.2(jiti@2.6.1)   -> eslint@9.39.2(jiti@2.6.1)
+/// '@scope/lib':     file:packages/@scope/lib
+///                                        -> @scope/lib@file:packages/@scope/lib
 /// ```
+///
+/// The rule is pnpm's (`refToRelative` in `@pnpm/dependency-path`): the
+/// value names a package when it starts with `@`, or when its first `@`
+/// comes before any `:` and before any `(`. An `@` after a `:` belongs to a
+/// path or URL (`file:packages/@scope/lib`, `git+ssh://git@host/...`), and
+/// one after a `(` to a peer suffix.
 pub fn resolve_edge(link_name: &str, value: &str) -> String {
-    let head = strip_peer_suffix(value);
-    // An '@' beyond position 0 in the head means the value already names a
-    // package. Position 0 is excluded so a scoped alias target still works.
-    if head.char_indices().any(|(i, c)| c == '@' && i > 0) {
+    let names_a_package = value.starts_with('@')
+        || value.find('@').is_some_and(|at| {
+            let before = |c| value.find(c).is_none_or(|i| at < i);
+            before(':') && before('(')
+        });
+    if names_a_package {
         value.to_string()
     } else {
         format!("{link_name}@{value}")
-    }
-}
-
-/// The value with any peer suffix removed — everything from the first `(`
-/// onward. A plain left-to-right search suffices: the *first* `(` in the
-/// string is always the depth-0 one (any nested `(` can only occur after it),
-/// so there is no need to track paren depth here.
-fn strip_peer_suffix(s: &str) -> &str {
-    match s.find('(') {
-        Some(i) => &s[..i],
-        None => s,
     }
 }
 
@@ -782,6 +781,108 @@ snapshots:
         );
     }
 
+    /// As pnpm 10.21.0 writes a workspace laid out as `packages/@scope/lib`
+    /// with `injectWorkspacePackages: true`: the `file:` value has an `@`
+    /// in its path, which is not an npm alias.
+    const SCOPED_DIRECTORY_LOCK: &str = r#"
+lockfileVersion: '9.0'
+importers:
+  packages/@scope/lib:
+    dependencies:
+      '@scope/util': {specifier: 'workspace:*', version: 'file:packages/@scope/util(ms@2.1.2)'}
+      ms: {specifier: 2.1.2, version: 2.1.2}
+  packages/@scope/util: {}
+  packages/app:
+    dependencies:
+      '@scope/lib': {specifier: 'workspace:*', version: file:packages/@scope/lib}
+packages:
+  '@scope/lib@file:packages/@scope/lib':
+    resolution: {directory: packages/@scope/lib, type: directory}
+  '@scope/util@file:packages/@scope/util':
+    resolution: {directory: packages/@scope/util, type: directory}
+    peerDependencies: {ms: ^2.1.0}
+  ms@2.1.2:
+    resolution: {integrity: sha512-m}
+snapshots:
+  '@scope/lib@file:packages/@scope/lib':
+    dependencies:
+      '@scope/util': file:packages/@scope/util(ms@2.1.2)
+      ms: 2.1.2
+  '@scope/util@file:packages/@scope/util(ms@2.1.2)':
+    dependencies: {ms: 2.1.2}
+  ms@2.1.2: {}
+"#;
+
+    #[test]
+    fn a_file_root_with_an_at_in_its_path_resolves_to_its_snapshot() {
+        let g = build(SCOPED_DIRECTORY_LOCK);
+        let key = "@scope/lib@file:packages/@scope/lib";
+        let r = g
+            .roots
+            .iter()
+            .find(|r| r.importer == "packages/app")
+            .unwrap();
+        assert_eq!(r.target.as_deref(), Some(key));
+        assert_eq!(r.link, None);
+        let n = &g.nodes[key];
+        assert_eq!(n.name, "@scope/lib");
+        assert_eq!(n.version, "file:packages/@scope/lib");
+        assert_eq!(n.target_name, "@scope+lib@file+packages+@scope+lib");
+        assert_eq!(n.workspace.as_deref(), Some("packages/@scope/lib"));
+    }
+
+    #[test]
+    fn a_file_snapshot_edge_with_an_at_in_its_path_resolves_to_its_snapshot() {
+        let g = build(SCOPED_DIRECTORY_LOCK);
+        let key = "@scope/util@file:packages/@scope/util(ms@2.1.2)";
+        let lib = &g.nodes["@scope/lib@file:packages/@scope/lib"];
+        let e = lib
+            .edges
+            .iter()
+            .find(|e| e.link_name == "@scope/util")
+            .unwrap();
+        assert_eq!(e.target, key);
+        let n = &g.nodes[key];
+        assert_eq!(n.name, "@scope/util");
+        assert_eq!(n.version, "file:packages/@scope/util");
+        assert_eq!(n.peers, vec!["ms@2.1.2".to_string()]);
+        assert_eq!(
+            n.target_name,
+            "@scope+util@file+packages+@scope+util_ms@2.1.2"
+        );
+        assert_eq!(n.workspace.as_deref(), Some("packages/@scope/util"));
+    }
+
+    #[test]
+    fn a_file_root_whose_snapshot_is_absent_is_an_unresolved_edge() {
+        let (lf, _) = parse_lockfile(
+            r#"
+lockfileVersion: '9.0'
+importers:
+  packages/app:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: file:packages/lib}
+  packages/lib: {}
+packages: {}
+snapshots: {}
+"#,
+            Path::new("/x"),
+        )
+        .unwrap();
+        match Graph::build(&lf).unwrap_err() {
+            LockError::UnresolvedEdge {
+                from,
+                link_name,
+                resolved,
+            } => {
+                assert_eq!(from, "importer packages/app");
+                assert_eq!(link_name, "lib");
+                assert_eq!(resolved, "lib@file:packages/lib");
+            }
+            other => panic!("expected UnresolvedEdge, got {other:?}"),
+        }
+    }
+
     /// The brief's version of this test only asserted that the two strings
     /// mangle to the same target name — it never drove `Graph::build`, so it
     /// would pass even if collision detection were entirely absent. This
@@ -910,6 +1011,24 @@ snapshots:
             resolve_edge("foo", "1.0.0(bar@2.0.0)"),
             "foo@1.0.0(bar@2.0.0)",
             "an '@' inside the peer suffix must not be mistaken for an alias"
+        );
+        assert_eq!(
+            resolve_edge("@scope/lib", "file:packages/@scope/lib"),
+            "@scope/lib@file:packages/@scope/lib",
+            "an '@' after a ':' is part of a path or URL, not an alias"
+        );
+        assert_eq!(
+            resolve_edge("lib", "file:packages/@scope/lib(ms@2.1.2)"),
+            "lib@file:packages/@scope/lib(ms@2.1.2)"
+        );
+        assert_eq!(
+            resolve_edge("dep", "git+ssh://git@example.com/u/r.git#abcdef"),
+            "dep@git+ssh://git@example.com/u/r.git#abcdef"
+        );
+        assert_eq!(
+            resolve_edge("alias", "real@file:vendor/real.tgz"),
+            "real@file:vendor/real.tgz",
+            "an '@' before the first ':' still names the package"
         );
     }
 }

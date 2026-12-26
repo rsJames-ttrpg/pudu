@@ -9,10 +9,11 @@
 //! A peer is itself a full key, so the grammar is recursive and the parens
 //! balance to arbitrary depth — real lockfiles nest three levels and reach
 //! 272 characters in the committed fixture, and 422 in a larger project
-//! measured during the field survey. Two shortcuts are wrong, and both are
+//! measured during the field survey. Three shortcuts are wrong, and all are
 //! guarded by tests:
-//! splitting on the first `(` ignores nesting, and splitting the head on the
-//! first `@` breaks scoped names.
+//! splitting on the first `(` ignores nesting, splitting the head on the
+//! very first `@` breaks scoped names, and splitting it on the last `@`
+//! breaks a version with an `@` of its own (`file:packages/@scope/lib`).
 
 use std::fmt;
 
@@ -106,13 +107,14 @@ impl SnapshotKey {
         };
         let suffix_base = base + head.len();
 
-        // The split is the LAST '@' at index > 0. Index 0 is excluded because
-        // a scoped name starts with '@'.
+        // The split is the FIRST '@' at index > 0, as in pnpm's `dp.parse`:
+        // the name is `(@scope/)?ident`, so index 0 is excluded for a scoped
+        // name and the name holds no other '@'. The version can hold one of
+        // its own (`file:packages/@scope/lib`, `git+ssh://git@host/...`).
         let at = head
             .char_indices()
-            .filter(|(i, c)| *c == '@' && *i > 0)
+            .find(|(i, c)| *c == '@' && *i > 0)
             .map(|(i, _)| i)
-            .next_back()
             .ok_or_else(|| err(0, "expected `name@version`"))?;
 
         let (name, version) = (&head[..at], &head[at + 1..]);
@@ -339,6 +341,26 @@ mod tests {
         let k = SnapshotKey::parse("@babel/core@7.28.6").unwrap();
         assert_eq!(k.name, "@babel/core");
         assert_eq!(k.version, "7.28.6");
+    }
+
+    #[test]
+    fn the_version_starts_at_the_first_at_after_the_name() {
+        // A `file:` path or a URL can hold an `@` of its own.
+        let k = SnapshotKey::parse("@scope/lib@file:packages/@scope/lib").unwrap();
+        assert_eq!(k.name, "@scope/lib");
+        assert_eq!(k.version, "file:packages/@scope/lib");
+
+        let k = SnapshotKey::parse("lib@file:packages/@scope/lib(ms@2.1.2)").unwrap();
+        assert_eq!(k.name, "lib");
+        assert_eq!(k.version, "file:packages/@scope/lib");
+        assert_eq!(k.base(), "lib@file:packages/@scope/lib");
+        assert_eq!(k.peers.len(), 1);
+
+        let git = "mypkg@git+ssh://git@example.com/u/r.git#abcdef";
+        let k = SnapshotKey::parse(git).unwrap();
+        assert_eq!(k.name, "mypkg");
+        assert_eq!(k.version, "git+ssh://git@example.com/u/r.git#abcdef");
+        assert_eq!(k.canonical(), git);
     }
 
     #[test]
