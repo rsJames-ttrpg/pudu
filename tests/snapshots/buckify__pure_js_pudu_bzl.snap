@@ -1,5 +1,6 @@
 ---
 source: tests/buckify.rs
+assertion_line: 487
 expression: "std::fs::read_to_string(tp.join(\"pudu.bzl\")).unwrap()"
 ---
 ##
@@ -516,3 +517,158 @@ _NODE_ATTRS = {
 node_binary = rule(impl = _node_binary_impl, attrs = _NODE_ATTRS)
 
 node_test = rule(impl = _node_test_impl, attrs = _NODE_ATTRS)
+
+_NODE_RUN = r'''
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { spawnSync } = require("child_process");
+
+const [, , manifestPath, outPath] = process.argv;
+const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+const str = (v) => (Array.isArray(v) ? v.join("") : v);
+
+class StepError extends Error {}
+
+// The working directory is scratch, never the tree and never an output: a
+// fresh directory under `scratch` (or the action's temp directory), removed
+// afterwards, so the action declares exactly one output.
+const scratchRoot = manifest.scratch
+  ? str(manifest.scratch)
+  : process.env.BUCK_SCRATCH_PATH || os.tmpdir();
+fs.mkdirSync(scratchRoot, { recursive: true });
+const work = fs.mkdtempSync(path.join(path.resolve(scratchRoot), "node_run-"));
+
+// `node_modules` is a real directory of links, one per top-level entry of the
+// tree; a scope directory gets one level more, and `.bin` and `.pnpm` are
+// linked whole. Node realpaths through every link into the genuine store, so
+// resolution is unchanged; but a tool that writes `node_modules/.cache` now
+// writes into scratch, and the tree, whose files share inodes with every
+// package extraction, stays untouched.
+function linkTree(tree, into) {
+  fs.mkdirSync(into);
+  for (const name of fs.readdirSync(tree)) {
+    const from = path.join(tree, name);
+    const st = fs.lstatSync(from);
+    if (name.startsWith("@") && st.isDirectory()) {
+      fs.mkdirSync(path.join(into, name));
+      for (const pkg of fs.readdirSync(from)) {
+        fs.symlinkSync(path.join(from, pkg), path.join(into, name, pkg));
+      }
+    } else {
+      fs.symlinkSync(from, path.join(into, name));
+    }
+  }
+}
+
+// Each step names a bin in `.bin`. It is run by this same Node on the bin's
+// real target script, with no shell: the arguments reach the tool exactly
+// as written in the BUCK file. A bin that is not a Node script is out of
+// scope.
+function runStep(step, index, nodeModules, env) {
+  const [bin, ...args] = step;
+  const shown = step.join(" ");
+  const link = path.join(nodeModules, ".bin", bin);
+  let script;
+  try {
+    script = fs.realpathSync(link);
+  } catch (e) {
+    throw new StepError(
+      `node_run: step ${index + 1} (${shown}): no bin \`${bin}\` in node_modules/.bin ` +
+        `(looked for ${link}). The first element of a step names a bin of a ` +
+        `package in the tree.`,
+    );
+  }
+  const r = spawnSync(process.execPath, [script, ...args], {
+    cwd: work,
+    env,
+    stdio: "inherit",
+  });
+  if (r.error) {
+    throw new StepError(`node_run: step ${index + 1} (${shown}) could not start: ${r.error.message}`);
+  }
+  if (r.status !== 0) {
+    const how = r.signal ? `was killed by ${r.signal}` : `exited with status ${r.status}`;
+    throw new StepError(`node_run: step ${index + 1} (${shown}) ${how}`);
+  }
+}
+
+try {
+  for (const [rel, src] of Object.entries(manifest.srcs)) {
+    const d = path.join(work, rel);
+    fs.mkdirSync(path.dirname(d), { recursive: true });
+    fs.copyFileSync(str(src), d);
+  }
+  const nodeModules = path.join(work, "node_modules");
+  linkTree(path.resolve(str(manifest.node_modules)), nodeModules);
+
+  const env = { ...process.env, ...manifest.env };
+  manifest.steps.forEach((step, i) => runStep(step, i, nodeModules, env));
+
+  const produced = path.join(work, manifest.out);
+  if (!fs.existsSync(produced)) {
+    throw new StepError(
+      `node_run: the steps finished but did not produce \`out\` = ${manifest.out} ` +
+        `(looked for ${produced})`,
+    );
+  }
+  // Dereferenced: a link in the result could point into scratch, which is
+  // about to be removed.
+  fs.cpSync(produced, outPath, { recursive: true, dereference: true });
+} catch (e) {
+  if (!(e instanceof StepError)) throw e;
+  console.error(e.message);
+  process.exitCode = 1;
+} finally {
+  fs.rmSync(work, { recursive: true, force: true });
+}
+'''
+
+def _node_run_impl(ctx):
+    """Build steps (a bundler, a type checker) run against a node_modules tree.
+
+    `node_modules` is an `exec_dep`: under a `configured_alias` to arm64 a
+    tree's per-platform `alias` still resolves for the machine running the
+    action, so an arm64 image built on x86_64 runs x86_64 native build tools.
+    A hand-written `genrule` that symlinks the tree in gets the target
+    platform's tree, and lets the tools write into it.
+
+    The steps run in a scratch directory inside the action: the sources
+    copied in at their package-relative paths, and a `node_modules` that is a
+    real directory of links to the tree's top-level entries. A tool that
+    writes `node_modules/.cache` writes into scratch; the tree is untouched.
+    Steps, environment and paths travel as a JSON manifest, and each step is
+    run by the toolchain's Node with no shell.
+    """
+    tree = ctx.attrs.node_modules[DefaultInfo].default_outputs[0]
+    out = ctx.actions.declare_output("out", ctx.attrs.out)
+    runner = ctx.actions.write("node_run.cjs", _NODE_RUN)
+    manifest = ctx.actions.write_json(
+        "node_run_manifest.json",
+        {
+            "srcs": {src.short_path: src for src in ctx.attrs.srcs},
+            "node_modules": tree,
+            "steps": ctx.attrs.steps,
+            "env": ctx.attrs.env,
+            "out": ctx.attrs.out,
+        },
+        with_inputs = True,
+    )
+    node = ctx.attrs._node_toolchain[NodeToolchainInfo].node
+    ctx.actions.run(
+        cmd_args(node, runner, manifest, out.as_output()),
+        category = "node_run",
+    )
+    return [DefaultInfo(default_output = out)]
+
+node_run = rule(
+    impl = _node_run_impl,
+    attrs = {
+        "srcs": attrs.list(attrs.source()),
+        "node_modules": attrs.exec_dep(),
+        "steps": attrs.list(attrs.list(attrs.string())),
+        "env": attrs.dict(attrs.string(), attrs.string(), default = {}),
+        "out": attrs.string(),
+        "_node_toolchain": attrs.toolchain_dep(default = "toolchains//:node"),
+    },
+)
