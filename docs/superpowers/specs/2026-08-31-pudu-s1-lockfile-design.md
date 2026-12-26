@@ -314,6 +314,9 @@ pub struct Node {
     pub meta: PackageMeta,          // resolved via the key's base()
     pub edges: Vec<Edge>,           // sorted by link_name
     pub optional: bool,
+    // Some(importer key) for an injected workspace package: a `file:`
+    // snapshot whose directory resolution is itself an importer (§6.3).
+    pub workspace: Option<String>,
 }
 
 pub struct Edge {
@@ -328,6 +331,9 @@ pub struct Root {
     // None for link: roots, which name another importer rather than a
     // package (§6.3).
     pub target: Option<String>,
+    // For a link: root, the importer key it resolves to; None otherwise, and
+    // for a link: whose path is not an importer (§6.3).
+    pub link: Option<String>,
     pub specifier: String,          // the range as written
     pub kind: RootKind,             // Prod | Dev | Optional
 }
@@ -373,7 +379,7 @@ kind. S1 keeps all three; which are reachable is a later stage's filter.
 A root whose lockfile `version` is `link:<path>` names another importer rather
 than a package. S1 records the root with its raw specifier and a `None`
 target, plus `link`, the importer key the path resolves to (`None` when it is
-not an importer); placing it is S5.6's problem. A `file:` version is not an
+not an importer); placing it is S5.6a's job (`workspace::fold`). A `file:` version is not an
 importer: a `file:` tarball is a package with its own snapshot, and an
 injected workspace package (`file:<dir>` whose `packages:` entry has a
 `directory` resolution naming an importer) is a node marked with that
