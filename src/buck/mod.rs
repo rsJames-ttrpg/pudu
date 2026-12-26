@@ -140,6 +140,7 @@ pub fn generate(
     platforms: &BTreeMap<String, Platform>,
     trees: &BTreeMap<emit::TreeId, BTreeMap<String, store::Tree>>,
     third_party_dir: &Path,
+    node_toolchain: &str,
 ) -> Result<Generated, BuckError> {
     let label =
         normalized_label(third_party_dir).map_err(|reason| BuckError::UnusableThirdPartyDir {
@@ -148,7 +149,7 @@ pub fn generate(
         })?;
     Ok(Generated {
         buck: emit::render(entries, trees, &label)?,
-        bzl: bzl::render(),
+        bzl: bzl::render(node_toolchain),
         config: config::render(platforms),
     })
 }
