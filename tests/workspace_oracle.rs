@@ -29,6 +29,7 @@ use pudu::workspace::{Manifest, fold, read_manifest, workspace_importers};
 
 const FIXTURE: &str = "tests/fixtures/buck/05-workspace";
 const PEER_DISAGREEMENT: &str = "tests/fixtures/lock/peer-disagreement";
+const MIXED_FORMS: &str = "tests/fixtures/lock/mixed-forms";
 /// The fixture's one platform, as `pudu.toml` names it.
 const PLATFORM: &str = "linux-x64";
 const IMPORTERS: [&str; 4] = [".", "packages/app", "packages/lib", "packages/util"];
@@ -530,11 +531,12 @@ fn hoisted_aliases_agree_with_pnpm_where_they_can() {
 }
 
 // ---------------------------------------------------------------------------
-// The peer check.
+// Lock-only workspaces: a lockfile and `package.json` files, never built.
 
-#[test]
-fn disagreeing_peers_are_refused() {
-    let dir = Path::new(PEER_DISAGREEMENT);
+/// The graph of `dir`'s `pnpm-lock.yaml` and the manifests of its workspace
+/// packages.
+fn lock_only(dir: &str) -> (Graph, BTreeMap<String, Manifest>) {
+    let dir = Path::new(dir);
     let path = dir.join("pnpm-lock.yaml");
     let (lockfile, _) =
         parse_lockfile(&read(path.to_str().unwrap()), &path).expect("lockfile parses");
@@ -546,6 +548,56 @@ fn disagreeing_peers_are_refused() {
             (importer, manifest)
         })
         .collect();
+    (graph, manifests)
+}
+
+/// A lockfile pnpm 10.21.0 wrote with `injectWorkspacePackages: true` and
+/// its default `dedupeInjectedDeps`: app's `lib` is injected (its peer
+/// `react` differs from lib's own), lib's `ws-util` stays `link:`, and the
+/// injected lib snapshot depends on `ws-util@file:packages/util`. Folding
+/// lib's link must reuse that node, not collide with it.
+#[test]
+fn a_lockfile_mixing_the_forms_builds_every_tree() {
+    let (graph, manifests) = lock_only(MIXED_FORMS);
+    let ws = Workspace {
+        nodes: graph.nodes.keys().cloned().collect(),
+        graph,
+        manifests,
+        entries: BTreeMap::new(),
+        hoist: true,
+    };
+    for importer in IMPORTERS {
+        for prod in [false, true] {
+            ws.tree(importer, prod);
+        }
+    }
+
+    // lib's own tree: ws-util is pnpm's node, and react is lib's 18.2.0
+    // alone (the injected instance's 18.3.1 belongs to app's tree).
+    let lib = ws.tree("packages/lib", false);
+    assert_eq!(
+        lib.links.get("ws-util").map(String::as_str),
+        Some(".pnpm/ws-util@file+packages+util/node_modules/ws-util")
+    );
+    assert_eq!(
+        lib.links
+            .get(".pnpm/ws-util@file+packages+util/node_modules/ms")
+            .map(String::as_str),
+        Some("../../ms@2.1.2/node_modules/ms")
+    );
+    let reacts: BTreeSet<&str> = placed_dirs(&lib)
+        .into_iter()
+        .filter(|d| d.starts_with("react@"))
+        .collect();
+    assert_eq!(reacts, BTreeSet::from(["react@18.2.0"]));
+}
+
+// ---------------------------------------------------------------------------
+// The peer check.
+
+#[test]
+fn disagreeing_peers_are_refused() {
+    let (graph, manifests) = lock_only(PEER_DISAGREEMENT);
     match fold(&graph, "packages/app", &manifests) {
         Err(WorkspaceError::PeerDisagreement {
             consumer,
