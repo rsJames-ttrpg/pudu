@@ -305,7 +305,7 @@ mod tests {
     use super::*;
     use crate::config::{
         BuckConfig, Config, FixupRegistry, FixupsConfig, Platform, RegistryConfig, ScriptsConfig,
-        StoreConfig,
+        StoreConfig, WorkspaceConfig,
     };
     use crate::lock::graph::{Graph, Node};
     use crate::lock::types::{PackageMeta, Resolution};
@@ -355,6 +355,10 @@ mod tests {
                 toolchain_bzl: None,
             },
             store: StoreConfig { hoist: true },
+            workspace: WorkspaceConfig {
+                package_target: "pkg".to_string(),
+                targets: BTreeMap::new(),
+            },
         }
     }
 
