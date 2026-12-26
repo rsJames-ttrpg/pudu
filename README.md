@@ -144,6 +144,32 @@ node_toolchain = "root//build/node:hermetic"
 - Keep the target outside the pudu-managed block in `toolchains/BUCK`, which `pudu init --force` rewrites.
 - This is the Node that runs the build. `node_run` runs its steps under it, and so does the launcher `node_binary` writes for `buck2 run`.
 
+To have several pudu trees share one Node toolchain, they must also share one `NodeToolchainInfo`. By default each tree loads it from its own `toolchains.bzl`, so two trees have two distinct provider types and no single toolchain target satisfies both. Name one file for all of them:
+
+```toml
+# pudu.toml, in each tree
+[buck]
+toolchain_bzl = "//build/node:toolchains.bzl"
+```
+
+`pudu.bzl` then loads `NodeToolchainInfo` from that label. `pudu init --toolchain-bzl <label>` records the option, writes no local `toolchains.bzl`, and leaves `toolchains/BUCK` alone: the toolchain target is yours, built on the shared provider.
+
+### Several lockfiles in one Buck cell
+
+`pudu.toml` does not have to sit at the cell root. A repository with a lockfile in `apps/web/` and another in `apps/admin/` runs pudu once in each directory, and needs no Buck cell per lockfile:
+
+```toml
+# apps/web/pudu.toml
+[buck]
+package_prefix = "apps/web"   # path from the cell root to this file's directory
+```
+
+- Every label pudu emits becomes `//apps/web/third-party/js:…`: the `load` at the top of the generated `BUCK`, the package labels inside each tree, and the platform settings a split tree selects on. Your own `BUCK` files name the tree the same way, e.g. `//apps/web/third-party/js:root_node_modules`.
+- Files are written where they always were, relative to `pudu.toml`.
+- Leave the option out and pudu works it out: the cell root is the nearest directory, from `pudu.toml` upward, that holds a `.buckconfig`. With none in sight the prefix is empty. Set `package_prefix = ""` to say "this directory is the cell root" regardless.
+- `pudu init` in such a directory records the prefix it found and puts the Node toolchain block in the cell root's `toolchains/BUCK`.
+- The examples in this README are written for a `pudu.toml` at the cell root; below it, put the prefix in front of `third-party/js` in each label.
+
 ### Building for another architecture
 
 A tree is chosen by the target platform, and a build step has to run on the build machine, so an arm64 build on an x86_64 machine needs both at once. Declare a platform target over the same prelude constraints pudu selects on, and point a `configured_alias` at it. From `tests/fixtures/buck/02-platform-optional`:
@@ -221,6 +247,11 @@ allow = []      # lifecycle-script allowlist; empty = block all
 
 [store]
 hoist = true    # pnpm's .pnpm/node_modules; false emits no hoisted directory
+
+[buck]
+node_toolchain = "toolchains//:node"            # the Node every generated rule runs under
+# package_prefix = "apps/web"                   # cell root -> this directory; detected when absent
+# toolchain_bzl  = "//build/node:toolchains.bzl"  # shared NodeToolchainInfo; default: this tree's own
 ```
 
 ## Lifecycle scripts

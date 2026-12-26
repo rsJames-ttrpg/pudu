@@ -341,6 +341,8 @@ fn render_config(
     lockfile_path: &str,
     third_party_dir: &str,
     node_toolchain: &str,
+    package_prefix: Option<&str>,
+    toolchain_bzl: Option<&str>,
     platforms: &BTreeMap<String, Platform>,
     detected: bool,
 ) -> String {
@@ -382,7 +384,16 @@ fn render_config(
         "file_name      = \"{}\"\n",
         crate::config::default_file_name()
     ));
-    s.push_str(&format!("node_toolchain = \"{node_toolchain}\"\n\n"));
+    s.push_str(&format!("node_toolchain = \"{node_toolchain}\"\n"));
+    if let Some(prefix) = package_prefix {
+        s.push_str("# Path from the Buck cell root to this file's directory.\n");
+        s.push_str(&format!("package_prefix = \"{prefix}\"\n"));
+    }
+    if let Some(label) = toolchain_bzl {
+        s.push_str("# Where pudu.bzl loads NodeToolchainInfo from.\n");
+        s.push_str(&format!("toolchain_bzl  = \"{label}\"\n"));
+    }
+    s.push('\n');
     s.push_str("[store]\n");
     s.push_str("# Emit pnpm's hoisted node_modules/.pnpm/node_modules, as pnpm install does.\n");
     s.push_str("hoist = true\n");
@@ -395,7 +406,20 @@ fn slashed(p: &Path) -> String {
 }
 
 /// Scaffold a pudu project in `path` (default: the current directory).
-pub fn run(force: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
+pub fn run(
+    force: bool,
+    toolchain_bzl: Option<String>,
+    path: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    if let Some(label) = &toolchain_bzl
+        && !crate::config::is_bzl_label(label)
+    {
+        return Err(crate::error::ConfigError::BadToolchainBzl {
+            label: label.clone(),
+        }
+        .into());
+    }
+
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     // Absolutize `root` before detecting: `detect`'s upward walk terminates
     // at an empty parent, so a relative `path` (including `.`) cannot ascend
@@ -446,13 +470,40 @@ pub fn run(force: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
     let third_party_dir = crate::config::default_third_party_dir();
     let third_party_rel = slashed(&third_party_dir);
 
-    // The `@root//` cell in the load label is anchored at the Buck cell root,
-    // which pudu cannot see. The lockfile directory is the best available
-    // proxy; when init's root sits below it, the label needs that prefix, and
-    // the guess is worth saying out loud (I8).
+    // Labels are anchored at the Buck cell root. The nearest `.buckconfig`
+    // at or above `root` marks it, the same rule `pudu buckify` applies when
+    // `[buck] package_prefix` is absent; a prefix found this way is written
+    // into pudu.toml so it stays put, and `toolchains/` belongs beside that
+    // `.buckconfig` rather than beside pudu.toml.
+    //
+    // With no `.buckconfig` in sight the lockfile directory is the best
+    // available proxy for the `toolchains/BUCK` load label, as before; when
+    // init's root sits below it the label needs that prefix, and the guess
+    // is worth saying out loud (I8).
+    let detected_cell_root = root
+        .ancestors()
+        .find(|dir| dir.join(".buckconfig").is_file())
+        .map(Path::to_path_buf);
+    let package_prefix = detected_cell_root
+        .as_ref()
+        .and_then(|cell_root| root.strip_prefix(cell_root).ok())
+        .map(slashed)
+        .filter(|prefix| !prefix.is_empty());
     let lockfile_dir = found.as_ref().and_then(|d| d.lockfile.parent());
-    let cell_prefix = match lockfile_dir {
-        Some(dir) if dir != root => {
+    let cell_prefix = match (&detected_cell_root, lockfile_dir) {
+        (Some(cell_root), _) => {
+            if let Some(prefix) = &package_prefix {
+                eprint!(
+                    "{}",
+                    render(&InitWarning::CellRootDetected {
+                        cell_root: cell_root.clone(),
+                        prefix: prefix.clone(),
+                    })
+                );
+            }
+            package_prefix.clone()
+        }
+        (None, Some(dir)) if dir != root => {
             let rel = pathdiff::diff_paths(&root, dir).unwrap_or_default();
             if rel.as_os_str().is_empty() || rel.starts_with("..") {
                 None
@@ -485,7 +536,10 @@ pub fn run(force: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
     // so its existence stays a reliable "init fully completed" sentinel —
     // the actual write order is third-party/js/* -> toolchains/BUCK ->
     // pudu.toml, and the "wrote ..." lines follow that same order.
-    let tc_dir = root.join("toolchains");
+    let tc_dir = detected_cell_root
+        .as_deref()
+        .unwrap_or(&root)
+        .join("toolchains");
     let tc_path = tc_dir.join("BUCK");
     let existing = match std::fs::read_to_string(&tc_path) {
         Ok(t) => Some(t),
@@ -495,10 +549,19 @@ pub fn run(force: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
         }
     };
     let block = toolchain::managed_block(&bzl_label);
-    let (tc_written, outcome) = toolchain::apply(existing.as_deref(), &block, force);
+    // A shared `toolchains.bzl` means the Node toolchain is the user's, built
+    // on the shared provider. pudu's block would define a second one on a
+    // provider this tree no longer has, so nothing is written there.
+    let (tc_written, outcome) = match &toolchain_bzl {
+        Some(_) => (None, None),
+        None => {
+            let (written, outcome) = toolchain::apply(existing.as_deref(), &block, force);
+            (written, Some(outcome))
+        }
+    };
 
     let node_toolchain = match &outcome {
-        AppendOutcome::ExistingToolchain { name, .. } => format!("toolchains//:{name}"),
+        Some(AppendOutcome::ExistingToolchain { name, .. }) => format!("toolchains//:{name}"),
         _ => crate::config::default_node_toolchain(),
     };
 
@@ -519,6 +582,9 @@ pub fn run(force: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
         (".gitignore", THIRD_PARTY_GITIGNORE),
         ("fixups/.gitkeep", ""),
     ] {
+        if rel == "toolchains.bzl" && toolchain_bzl.is_some() {
+            continue;
+        }
         let p = tp.join(rel);
         if p.exists() {
             eprint!(
@@ -543,10 +609,13 @@ pub fn run(force: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
             .with_context(|| format!("cannot write {}", tc_path.display()))?;
     }
     match outcome {
-        AppendOutcome::Created | AppendOutcome::Appended | AppendOutcome::Replaced => {
+        None => {
+            next_steps = "check `[buck] node_toolchain` in pudu.toml names a toolchain built on the shared NodeToolchainInfo, then pudu vendor && pudu buckify";
+        }
+        Some(AppendOutcome::Created | AppendOutcome::Appended | AppendOutcome::Replaced) => {
             println!("wrote {}", tc_path.display());
         }
-        AppendOutcome::AlreadyManaged => {
+        Some(AppendOutcome::AlreadyManaged) => {
             if force {
                 // TD-S0-13 made force-over-an-already-current-block report
                 // AlreadyManaged (nothing to do) instead of re-Replacing a
@@ -565,7 +634,7 @@ pub fn run(force: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
                 );
             }
         }
-        AppendOutcome::StaleManaged => {
+        Some(AppendOutcome::StaleManaged) => {
             println!(
                 "{} has an outdated pudu-managed block (pass --force to refresh)",
                 tc_path.display()
@@ -580,7 +649,7 @@ pub fn run(force: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
             next_steps =
                 "pass --force to refresh toolchains/BUCK, then pudu vendor && pudu buckify";
         }
-        AppendOutcome::ExistingToolchain { name, parsed } => {
+        Some(AppendOutcome::ExistingToolchain { name, parsed }) => {
             eprint!(
                 "{}",
                 render(&InitWarning::ExistingToolchain {
@@ -602,7 +671,7 @@ pub fn run(force: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
             next_steps =
                 "check `[buck] node_toolchain` in pudu.toml, then pudu vendor && pudu buckify";
         }
-        AppendOutcome::Unparseable => {
+        Some(AppendOutcome::Unparseable) => {
             eprint!(
                 "{}",
                 render(&InitWarning::UnbalancedMarkers {
@@ -630,6 +699,8 @@ pub fn run(force: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
             &lockfile_rel,
             &third_party_rel,
             &node_toolchain,
+            package_prefix.as_deref(),
+            toolchain_bzl.as_deref(),
             &derived.platforms,
             found.is_some(),
         ),
@@ -827,6 +898,8 @@ mod tests {
             "pnpm-lock.yaml",
             &slashed(&crate::config::default_third_party_dir()),
             &crate::config::default_node_toolchain(),
+            None,
+            None,
             &defaults.platforms,
             true,
         );

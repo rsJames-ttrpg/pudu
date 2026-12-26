@@ -66,6 +66,12 @@ pub struct ScriptsConfig {
 pub struct BuckConfig {
     pub file_name: String,
     pub node_toolchain: String,
+    /// The path from the Buck cell root to the directory holding `pudu.toml`.
+    /// `None` means "work it out": see [`Config::package_prefix`].
+    pub package_prefix: Option<PathBuf>,
+    /// Where `pudu.bzl` loads `NodeToolchainInfo` from. `None` means the
+    /// `toolchains.bzl` beside it, which `pudu init` writes.
+    pub toolchain_bzl: Option<String>,
 }
 
 /// The generated `node_modules` trees (design §5.3).
@@ -169,6 +175,10 @@ struct RawBuck {
     file_name: String,
     #[serde(default = "default_node_toolchain")]
     node_toolchain: String,
+    #[serde(default)]
+    package_prefix: Option<PathBuf>,
+    #[serde(default)]
+    toolchain_bzl: Option<String>,
 }
 
 impl Default for RawBuck {
@@ -176,6 +186,8 @@ impl Default for RawBuck {
         Self {
             file_name: default_file_name(),
             node_toolchain: default_node_toolchain(),
+            package_prefix: None,
+            toolchain_bzl: None,
         }
     }
 }
@@ -254,11 +266,30 @@ impl Config {
             buck: BuckConfig {
                 file_name: raw.buck.file_name,
                 node_toolchain: raw.buck.node_toolchain,
+                package_prefix: raw.buck.package_prefix,
+                toolchain_bzl: raw.buck.toolchain_bzl,
             },
             store: StoreConfig {
                 hoist: raw.store.hoist,
             },
         })
+    }
+
+    /// The path from the Buck cell root to `base_dir`, the directory holding
+    /// `pudu.toml`; empty when they are the same directory.
+    ///
+    /// Every label pudu emits is `//<this>/<third_party_dir>:…`. Files are
+    /// still written relative to `pudu.toml`.
+    ///
+    /// `[buck] package_prefix` wins when it is set, an empty string included.
+    /// Otherwise the cell root is taken to be the nearest directory, from
+    /// `base_dir` upward, that holds a `.buckconfig`; with none in sight the
+    /// prefix is empty, which is what pudu assumed before this option.
+    pub fn package_prefix(&self, base_dir: &Path) -> PathBuf {
+        match &self.buck.package_prefix {
+            Some(explicit) => explicit.clone(),
+            None => detect_package_prefix(base_dir),
+        }
     }
 
     /// Validate the config. Relative paths resolve against `base_dir`, the
@@ -278,6 +309,15 @@ impl Config {
         if let Err(reason) = third_party_dir_label(&self.third_party_dir) {
             errors.push(ConfigError::UnusableThirdPartyDir {
                 path: self.third_party_dir.clone(),
+                reason,
+            });
+        }
+
+        let prefix = self.package_prefix(base_dir);
+        if let Err(reason) = package_prefix_label(&prefix) {
+            errors.push(ConfigError::UnusablePackagePrefix {
+                path: prefix,
+                detected: self.buck.package_prefix.is_none(),
                 reason,
             });
         }
@@ -387,6 +427,14 @@ impl Config {
             });
         }
 
+        if let Some(label) = &self.buck.toolchain_bzl
+            && !is_bzl_label(label)
+        {
+            errors.push(ConfigError::BadToolchainBzl {
+                label: label.clone(),
+            });
+        }
+
         if self.fixups.registry != FixupRegistry::None && self.fixups.registry_rev.is_none() {
             warnings.push(ConfigWarning::UnpinnedFixupRegistry);
         }
@@ -426,6 +474,53 @@ fn check_writable(dir: &Path, base_dir: &Path) -> std::io::Result<()> {
         .prefix(".pudu-write-probe")
         .tempfile_in(target)
         .map(|_| ())
+}
+
+/// The directory of `base_dir` relative to the nearest `.buckconfig` at or
+/// above it; empty when there is none, or when it is in `base_dir` itself.
+///
+/// A relative `base_dir` cannot be walked above its first component, so it
+/// is made absolute first; a failure to do that means no prefix.
+pub(crate) fn detect_package_prefix(base_dir: &Path) -> PathBuf {
+    let Ok(base) = std::path::absolute(base_dir) else {
+        return PathBuf::new();
+    };
+    base.ancestors()
+        .find(|dir| dir.join(".buckconfig").is_file())
+        .and_then(|cell_root| base.strip_prefix(cell_root).ok())
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+}
+
+/// `package_prefix` as the leading part of a label path. Empty is legal and
+/// means none; anything else obeys the rules `third_party_dir` does.
+pub(crate) fn package_prefix_label(prefix: &Path) -> std::result::Result<String, String> {
+    if prefix.as_os_str().is_empty() {
+        return Ok(String::new());
+    }
+    third_party_dir_label(prefix)
+}
+
+/// The path part of every label pudu emits for its own package:
+/// `<package_prefix>/<third_party_dir>`, or `third_party_dir` alone.
+pub(crate) fn package_label(
+    package_prefix: &Path,
+    third_party_dir: &Path,
+) -> std::result::Result<String, LabelError> {
+    let prefix = package_prefix_label(package_prefix).map_err(LabelError::Prefix)?;
+    let dir = third_party_dir_label(third_party_dir).map_err(LabelError::ThirdPartyDir)?;
+    Ok(if prefix.is_empty() {
+        dir
+    } else {
+        format!("{prefix}/{dir}")
+    })
+}
+
+/// Which half of a package label was unusable, with the reason.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LabelError {
+    Prefix(String),
+    ThirdPartyDir(String),
 }
 
 /// `third_party_dir` as a Buck label path, or the reason it cannot be one.
@@ -482,6 +577,11 @@ fn is_buck_label(s: &str) -> bool {
         return false;
     };
     !target.is_empty() && cell_and_path.contains("//")
+}
+
+/// A label a `load()` can name: a Buck label whose target is a `.bzl` file.
+pub(crate) fn is_bzl_label(s: &str) -> bool {
+    is_buck_label(s) && s.ends_with(".bzl") && !s.ends_with(":.bzl")
 }
 
 /// npm package naming rules, restricted to what pudu needs: lowercase, no
@@ -1097,5 +1197,76 @@ registry_rev = "deadbeef"
                 ConfigWarning::UnpinnedFixupRegistry,
             ]
         );
+    }
+
+    // --- package_prefix ----------------------------------------------------
+
+    #[test]
+    fn package_prefix_is_empty_with_no_buckconfig_in_sight() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(detect_package_prefix(d.path()), PathBuf::new());
+    }
+
+    #[test]
+    fn package_prefix_is_the_path_below_the_nearest_buckconfig() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".buckconfig"), "").unwrap();
+        let inner = d.path().join("a/b");
+        std::fs::create_dir_all(inner.join("c")).unwrap();
+        assert_eq!(detect_package_prefix(&inner), PathBuf::from("a/b"));
+
+        // The nearest one wins: a nested cell is its own root.
+        std::fs::write(inner.join(".buckconfig"), "").unwrap();
+        assert_eq!(detect_package_prefix(&inner), PathBuf::new());
+        assert_eq!(detect_package_prefix(&inner.join("c")), PathBuf::from("c"));
+    }
+
+    #[test]
+    fn an_explicit_package_prefix_beats_detection_even_when_empty() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".buckconfig"), "").unwrap();
+        let inner = d.path().join("a");
+        std::fs::create_dir_all(&inner).unwrap();
+
+        assert_eq!(cfg(GOOD).package_prefix(&inner), PathBuf::from("a"));
+        let explicit = format!("{GOOD}package_prefix = \"x/y\"\n");
+        assert_eq!(cfg(&explicit).package_prefix(&inner), PathBuf::from("x/y"));
+        let empty = format!("{GOOD}package_prefix = \"\"\n");
+        assert_eq!(cfg(&empty).package_prefix(&inner), PathBuf::new());
+    }
+
+    #[test]
+    fn an_unusable_package_prefix_is_a_validation_error() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("pnpm-lock.yaml"), "").unwrap();
+        for bad in ["/abs", "../up", "./here", "trailing/"] {
+            let c = cfg(&format!("{GOOD}package_prefix = \"{bad}\"\n"));
+            let (errors, _) = c.validate(d.path());
+            assert!(
+                errors.iter().any(|e| matches!(
+                    e,
+                    ConfigError::UnusablePackagePrefix {
+                        detected: false,
+                        ..
+                    }
+                )),
+                "{bad}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn toolchain_bzl_must_name_a_bzl_file_by_label() {
+        assert!(is_bzl_label("//build/node:toolchains.bzl"));
+        assert!(is_bzl_label("toolchains//:node_dist.bzl"));
+        assert!(is_bzl_label("@root//build:defs.bzl"));
+        for bad in [
+            "toolchains.bzl",
+            ":toolchains.bzl",
+            "//build/node:node",
+            "//a:.bzl",
+        ] {
+            assert!(!is_bzl_label(bad), "{bad}");
+        }
     }
 }

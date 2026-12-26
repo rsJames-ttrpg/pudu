@@ -244,6 +244,26 @@ pub enum ConfigError {
     )]
     UnusableThirdPartyDir { path: PathBuf, reason: String },
 
+    #[error("{} `package_prefix` {path:?} {reason}, so it cannot be part of a Buck label", if *detected { "the detected" } else { "`[buck]`" })]
+    #[diagnostic(
+        code(pudu::config::unusable_package_prefix),
+        help(
+            "set `[buck] package_prefix` in pudu.toml to the path from the Buck cell root to the directory holding pudu.toml — normalized, not absolute, no `.` or `..` component; \"\" when they are the same directory"
+        )
+    )]
+    UnusablePackagePrefix {
+        path: PathBuf,
+        detected: bool,
+        reason: String,
+    },
+
+    #[error("`[buck].toolchain_bzl` value `{label}` is not a label a `load()` can name")]
+    #[diagnostic(
+        code(pudu::config::bad_toolchain_bzl),
+        help("name a `.bzl` file by label, e.g. \"//build/node:toolchains.bzl\"")
+    )]
+    BadToolchainBzl { label: String },
+
     #[error("no platforms configured")]
     #[diagnostic(
         code(pudu::config::no_platforms),
@@ -638,6 +658,15 @@ pub enum BuckError {
     )]
     UnusableThirdPartyDir { path: PathBuf, reason: String },
 
+    #[error("`package_prefix` {path:?} {reason}, so it cannot be part of a Buck label")]
+    #[diagnostic(
+        code(pudu::buckify::unusable_package_prefix),
+        help(
+            "set `[buck] package_prefix` in pudu.toml to the path from the Buck cell root to the directory holding pudu.toml — normalized, not absolute, no `.` or `..` component"
+        )
+    )]
+    UnusablePackagePrefix { path: PathBuf, reason: String },
+
     #[error("two generated targets would both be named `{target}`: {first}, and {second}")]
     #[diagnostic(
         code(pudu::buckify::importer_name_collision),
@@ -694,7 +723,9 @@ impl BuckError {
             BuckError::UnrepresentableBinName { .. } => ExitCode::InputInvalid,
             // The offending value came from pudu.toml, not from the command
             // line, so this is input-invalid too.
-            BuckError::UnusableThirdPartyDir { .. } => ExitCode::InputInvalid,
+            BuckError::UnusableThirdPartyDir { .. } | BuckError::UnusablePackagePrefix { .. } => {
+                ExitCode::InputInvalid
+            }
             // Both names came from pudu's own derivation of workspace
             // directories, but the fix lives in pudu.toml/the workspace
             // layout, not in pudu itself.
@@ -868,6 +899,18 @@ pub enum InitWarning {
         init_root: PathBuf,
         lockfile_dir: PathBuf,
     },
+
+    #[error(
+        "{cell_root} holds a .buckconfig, so it is taken as the Buck cell root; labels get the prefix `{prefix}`"
+    )]
+    #[diagnostic(
+        severity(Warning),
+        code(pudu::init::cell_root_detected),
+        help(
+            "recorded as `[buck] package_prefix` in pudu.toml; edit it there if the cell root is somewhere else"
+        )
+    )]
+    CellRootDetected { cell_root: PathBuf, prefix: String },
 
     #[error("{path} exists; leaving it alone")]
     #[diagnostic(

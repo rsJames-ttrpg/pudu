@@ -346,6 +346,8 @@ mod tests {
             buck: BuckConfig {
                 file_name: "BUCK".to_string(),
                 node_toolchain: "toolchains//:node".to_string(),
+                package_prefix: None,
+                toolchain_bzl: None,
             },
             store: StoreConfig { hoist: true },
         }
