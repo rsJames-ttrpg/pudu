@@ -104,6 +104,9 @@ allow_local_overrides = true
 [scripts]
 allow = []                                    # lifecycle-script allowlist; empty = block all
 
+[store]
+hoist = true                                  # emit pnpm's .pnpm/node_modules (default)
+
 [buck]
 file_name = "BUCK"
 ```
@@ -358,7 +361,7 @@ Because pudu generates both `config/BUCK` and `pudu.bzl`, the select keys are re
 Two principles, inherited from muntjac:
 
 1. **One semver-stable alias per package.** Users write `//third-party/js:express`, not `express-4.19.2`.
-2. **Selects at the alias level, not inside package rules.** Each (instance × platform) gets its own concrete target. No internal `select()`.
+2. **Selects at the alias level, not inside package rules.** Package targets carry no `select()`; platform variance lives in one tree per platform and an alias over them (below).
 
 ### Generated `BUCK` (illustrative)
 
@@ -368,63 +371,45 @@ Two principles, inherited from muntjac:
 ## Do not edit by hand.
 ##
 
-load("//third-party/js:pudu.bzl", "npm_package")
+load("//third-party/js:pudu.bzl", "node_modules_tree", "npm_package")
 
 npm_package(
-    name    = "esbuild@0.23.0",
-    url     = "https://registry.npmjs.org/esbuild/-/esbuild-0.23.0.tgz",
-    sha256  = "a5b1e5a2...",
-    size    = 89341,
-    root    = "package",              # from packages.toml; `@types/*` differ
-    bin     = {"esbuild": "bin/esbuild"},
+    name   = "esbuild@0.23.0",
+    url    = "https://registry.npmjs.org/esbuild/-/esbuild-0.23.0.tgz",
+    sha256 = "1ba7823555e8960f2f2fac0b6656840f8de88c2237c00cb666229a887dc81fa7",
+    size   = 30531,
+    bin    = {"esbuild": "bin/esbuild"},
+)
+
+# ... one node_modules_tree per distinct platform tree, then the public name:
+alias(
+    name = "root_node_modules",
+    actual = select({
+        "//third-party/js/config:linux-arm64": ":root_node_modules--linux-arm64",
+        "//third-party/js/config:linux-x64": ":root_node_modules--linux-x64",
+    }),
     visibility = ["PUBLIC"],
 )
 ```
 
 ### Generated `pudu.bzl`
 
-Four macros. `npm_package` emits an `http_archive` per package@version and an alias selecting the right per-platform variant:
+Five macros and rules: `npm_package`, `node_modules_tree`, `node_binary`, `node_test` and `node_run`.
+
+`npm_package` is a download plus an extraction. It is **not** an `http_archive`: the prelude's fixed `tar` command trusts the modes recorded in the archive (`pngjs@7.0.0` records its directories without an execute bit, and the prelude's `tar` either fails on it or leaves the result unreadable), and its `strip_prefix` is interpolated unquoted into a shell while an archive's top-level name is third-party text (`@types/node` unpacks to `node v22.20`). So the tarball is fetched by `http_file`, which checks `sha256` and `size_bytes`, and an embedded `extract.cjs`, run by the node toolchain, unpacks it the way pnpm does: regular files only, the first path component dropped by position whatever it is called, modes normalised.
 
 ```python
-def npm_package(name, url, sha256, size, root, bin = {}, visibility = None):
-    http_archive(
-        name = name,
-        urls = [url],
-        sha256 = sha256,
-        size_bytes = size,
-        type = "tar.gz",
-        sub_targets = {"root": [root], **{p: [p] for p in bin.values()}},
-        visibility = visibility or ["PUBLIC"],
-    )
+def npm_package(name, url, sha256, size, bin = {}, visibility = None):
+    http_file(name = name + ".tgz", urls = [url], sha256 = sha256, size_bytes = size)
+    _npm_package_dir(name = name, archive = ":" + name + ".tgz", bin = bin, ...)
 ```
 
-`root` cannot be passed as `strip_prefix`. The prelude joins the tar command
-with spaces and writes it into a `/bin/sh` script without quoting, so
-`node v22.20` reaches tar as two arguments and the build fails with
-`tar: node: Not found in archive`. Since `root` comes from a package's own
-tarball, that is also unquoted third-party text reaching a shell. The
-archive is left un-stripped and the root is exposed as the `[root]`
-sub-target, which is a pure artifact projection.
-
-`root` is still **not** a constant, and recording it still matters even though
-it no longer feeds `strip_prefix`: an earlier revision of this file hard-coded
-`"package"` with the comment "npm tarballs universally nest under package/".
-That is false: DefinitelyTyped's types-publisher nests each `@types/*`
-package under its own display name, so `@types/estree` unpacks to `estree/`
-and `@types/node@22.20.x` to `node v22.20/`. The 400-package fixture has 18
-such entries, and it is exactly those entries — a root containing a space —
-that ruled out `strip_prefix` in the first place.
-
-The value comes from the `root` field S3 records for every package in
-`packages.toml` (S3 design §6), computed once from the archive itself at vendor
-time. This pass must read it from the package table and must not re-derive it —
-`packages.toml` is the whole offline input here, and deriving the root would mean
-re-downloading every tarball.
+The output of `<name>` is a directory that **is the package root**. There is no `[root]` sub-target; the only sub-targets are `[bin/<name>]`, projections of a declared bin out of that directory. The `root` field `packages.toml` records is no longer read by the emitter (removing it from the table is a format bump with no payoff; filed as debt).
 
 A package target carries **no dependency attribute and no `select()`**. Dependency
 edges are not wired target-to-target at all: pudu consumes the instance graph at
 emit time and expresses the entire dependency structure as *paths in the store
-layout* (below). A package is just its extracted tarball. That is what makes the
+layout* (below). A package is just its extracted tarball. Package targets are keyed on `name@version`; a tree's `copies` map a store path **per instance** (`.pnpm/<mangled snapshot key>/node_modules/<name>`) to that package's one archive. That is what makes the
 peer-instance explosion cheap — instances differ only in where they appear in a
 tree, never in the artifact they point at.
 
@@ -449,7 +434,7 @@ action:
 node_modules_tree = rule(
     impl = _node_modules_tree_impl,
     attrs = {
-        # store path -> the package target whose [root] is materialized there
+        # store path -> the package target whose directory is materialized there
         "copies": attrs.dict(attrs.string(), attrs.dep(), default = {}),
         # store path -> a tree-relative symlink target
         "links": attrs.dict(attrs.string(), attrs.string(), default = {}),
@@ -481,12 +466,17 @@ hidden input and a pruned-away target all yield a dangling symlink, and a
 dangling symlink **builds clean** — which is why the CI gate is `buck2 run`,
 not `buck2 build`. See the S5 design §1.3 and §3.1.
 
-Platform variance still lives here and nowhere else, since pruning changes
-*which* store paths exist, and it still resolves at the alias level: one
-`node_modules_tree` per platform plus an alias `select()`ing between them, so
-nothing depends on `select()` working inside a dict-valued attribute. S5
-shipped the single-platform slice; the per-platform arms and the alias land in
-S5.5.
+Platform variance lives here and nowhere else, since pruning changes *which* store paths exist, and it resolves at the alias level so nothing depends on `select()` working inside a dict-valued attribute. For each importer `buckify` builds one tree per configured platform from that platform's pruned view, and platforms whose trees come out identical share a target. If every platform yields the same tree (a pure-JS project) the tree is emitted directly under the public name `<importer>_node_modules`, with no alias and no `select()`. Otherwise each distinct tree is a concrete `<importer>_node_modules--<platform>` target, named after the first platform (in key order) that produces it, and the public name is an `alias` whose `actual` is a `select()` from each platform's `config/` `config_setting` to its tree. There is **no default arm**: a build whose target platform matches none of the configured platforms fails in buck2's own words rather than receiving some other platform's tree.
+
+Buck2's default target platform carries the host's `os` and `cpu`, so ordinary host builds need no flag. It carries no libc (`abi`) constraint: where the platforms in `pudu.toml` declare `libc` and the trees differ, the build needs a target platform that carries the matching abi constraint (`--target-platforms`, or a `configured_alias`).
+
+Each importer also gets `<importer>_node_modules_prod`, built the same way from the production and optional roots only, which is what a `pnpm install --prod` produces; hoisting is planned over that smaller root set. The full tree keeps all three root kinds. Two platforms whose emitted constraint labels are identical would be two `select()` arms buck2 cannot choose between, so config validation rejects them, for `config check` and `buckify` alike. `emit` renders an `npm_package` only for packages some tree places; `packages.toml` still holds everything `vendor` fetched, so the count `buckify` prints (rows of the table) can exceed the `npm_package` targets in `BUCK`.
+
+### Hoisting
+
+pnpm resolves an undeclared import from inside a package (`@vite-pwa/sveltekit` importing `workbox-build`) through `node_modules/.pnpm/node_modules/`, which holds a link per hoisted name. Pudu emits the same directory. `hoist_plan` in `src/buck/store.rs` is a port of pnpm 10.21.0's `getHoistedDependencies` and its graph walker, a pure function of the lockfile and the platform's installed set: walk breadth-first from the importers' direct dependencies, sort the walked nodes by depth and then by package directory, and let each node's children claim their lowercased alias if no one has, with the root importer's own names pre-claimed so direct dependencies are never hoisted. A package the platform skips claims nothing, so the runner-up gets the alias. The links are named by alias and point at the target's real store directory, and hoisted bins are linked at `.pnpm/node_modules/.bin/`.
+
+pnpm's code is not reused in the product (it would put a Node process inside `pudu buckify`); it is the **test oracle**. `tests/fixtures/lock/real/oracle/capture.sh` records the real `.pnpm/node_modules` listing for every captured platform, full and `--prod`, and a test asserts the plan reproduces each exactly. Several ordering rules the oracle cannot tell apart are pinned by unit tests instead. It is switched by `[store] hoist` in `pudu.toml`, default on. Pnpm hoists once across a workspace; pudu plans per importer, which is identical for a single importer and not yet checked against pnpm for the others (TD-S5.5-01). `public-hoist-pattern` is not modelled.
 
 `node_binary` and `node_test` are thin rules over that tree: a second action
 builds an app directory of copied first-party sources plus a single
@@ -496,6 +486,22 @@ through a symlink that leaves the app output — an edge buck2 does not track
 structurally — so both rules must carry the tree in `RunInfo`'s hidden set
 and in `DefaultInfo`'s `other_outputs` or it is never materialized. `node_test`
 additionally reports itself through `ExternalRunnerTestInfo`.
+
+### `node_run`
+
+Build steps (a bundler, a type checker) run through `node_run`, not a hand-written `genrule`. A genrule that symlinks the tree in consumes it in the *target* configuration, so a build for arm64 hands the bundler arm64 native binaries it cannot run, and it lets the tool write into a cached, hardlinked artifact.
+
+```python
+node_run(
+    name = "bundle",
+    srcs = ["src/index.js", "package.json"],
+    node_modules = "//third-party/js:root_node_modules",
+    steps = [["esbuild", "src/index.js", "--bundle", "--outfile=out/bundle.js"]],
+    out = "out",
+)
+```
+
+`node_modules` is an `attrs.exec_dep`: the tree's alias resolves for the machine running the action, so under a `configured_alias` to arm64 the step still runs the build machine's tools. This relies on the project's execution platform being the build machine's (`[build] execution_platforms = prelude//platforms:default` in `.buckconfig`). The steps run in order in one action inside a scratch directory holding `srcs` at their package-relative paths and a `node_modules` that is a real directory of links to the tree's top-level entries; each step names a bin in `.bin` and is run by the toolchain's Node on that bin's script with no shell. `out` is copied from the scratch directory to the action's output. A tool that writes to the top level of `node_modules` (`.cache`, `.vite-temp`) writes into scratch, but one that writes inside a package directory still reaches the shared tree (TD-S5.5-06). `node_binary` and `node_test` keep a single `node_modules` symlink.
 
 ### Toolchain
 
@@ -676,7 +682,7 @@ v1 fixtures:
 - **~~Lockfile v9 field inventory needs verification.~~ Resolved 2026-08-31.** The [v9 field survey](../research/2026-08-31-pnpm-lock-v9-field-survey.md) confirms `requiresBuild` is absent from all 18 v9 lockfiles examined, so §4's mandatory vendor pass stands. `hasBin` did survive into v9 as a bare boolean — not a bin map, but a useful cross-check against the vendor pass.
 - **pnpm lockfile format churn.** v9 has been stable across pnpm 9 and 10, but pnpm moves fast. Mitigation: reject unknown `lockfileVersion` loudly rather than parsing optimistically; CI tests against the min-supported and latest pnpm.
 - **Dependency cycles are universal, and constrain how the store may be split.** Every real lockfile surveyed contains cycles (`@babel/core` ↔ `@babel/helper-module-transforms`, `eslint` ↔ `@eslint-community/eslint-utils`). They are harmless here because the store is one `node_modules_tree` action whose cycle lives in symlink data, not in the Buck target graph. But S4 must not decompose the store into one target per package depending on its dependencies' targets — that reintroduces the cycle as a Buck target cycle. A split for scale must follow tarball-extraction lines, which are acyclic.
-- **Store scale.** A large workspace's store graph could produce a manifest with tens of thousands of entries in one action. Retargeted S4 → S5 with `node_modules_tree`, and now to **S5.5**: S5 shipped the rule on a single-platform fixture, which is too small to measure. The `filegroup`-specific framing is obsolete — `symlinked_dir` is not involved — but the question is not: it is now whether one Node process hardlinking tens of thousands of entries, and buck2 hashing that output, stay comfortable. Measure when S5.5's per-platform trees land; if it degrades, the fallback is a split along tarball-extraction lines, which are acyclic.
+- **~~Store scale.~~ Resolved in S5.5.** Measured on a real SvelteKit frontend: one tree of 752 packages, 403 MB, about 35,800 files and 2,500 symlinks, and the tree plus the Vite build took about 17 seconds warm. The one-action tree is comfortable and the split-along-extraction-lines fallback is not needed. A cold build that downloads every tarball was not timed in that measurement.
 - **`.bin` sub-target extraction — resolved, confirmed.** `http_archive`'s `sub_targets` in dict form works for referencing a single file inside the extracted archive: `//third-party/js:pkg[bin/foo]` resolves. No genrule fallback is needed.
 - **Node's symlink realpath behaviour — resolved, refuted.** The design assumed Node resolves through a `filegroup(copy = False)` store layout unmodified, because "the layout is pnpm's." It does not: `symlinked_dir` makes every store leaf a symlink, Node realpaths `node_modules` symlinks to their targets by default, and sibling lookup escapes the tree. See the S4 design, §1.4, for the evidence.
 - **~~Bundled dependencies.~~ Resolved 2026-08-31.** pnpm already omits bundled names from the snapshot graph — the bundled package's snapshot carries no `dependencies` at all — so they never become edges and there is no double-install risk. Pudu parses the field and ignores it.
@@ -689,7 +695,7 @@ v1 fixtures:
 
 Captured, not committed:
 
-- **Vendor mode.** Commit tarballs under `third-party/js/vendor/`; swap `http_archive(urls=…)` for a local source ref. Air-gapped builds. The `packages.toml` package table already carries everything needed.
+- **Vendor mode.** Commit tarballs under `third-party/js/vendor/`; swap the `http_file(urls=…)` download for a local source ref. Air-gapped builds. The `packages.toml` package table already carries everything needed.
 - **`audit` and `unused`.** OSV cross-check against the GitHub Advisory Database; report vendored tarballs no importer references.
 - **Lifecycle-script execution.** Run allowlisted scripts inside a sandboxed Buck rule. Schema hooks already in place (§9 `[scripts]`).
 - **Multi-lockfile trees.** muntjac's `[tree.<name>]` model, for repos with genuinely separate lockfiles.

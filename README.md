@@ -14,15 +14,17 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 ## Status
 
-**S0–S4 have shipped: pudu emits BUCK for the package layer, single-platform.**
+**S0–S5 have shipped, and S5.5 is in progress: pudu emits BUCK for the package layer and the `node_modules` store, for several platforms, and builds against real projects.**
 
 - **S0 — scaffolding.** `pudu init` detects a pnpm workspace, derives a platform matrix from `supportedArchitectures`, and writes `pudu.toml`, a `third-party/js/` skeleton, and a marker-delimited Node toolchain into `toolchains/BUCK`. `pudu config check` validates `pudu.toml`, in human or JSON output.
 - **S1 — lockfile.** `pnpm-lock.yaml` v9 is parsed in full and turned into the instance graph, one node per snapshot key, with peer-dependency instances kept distinct.
 - **S2 — platforms.** Every node is pruned per configured platform using npm's `os` / `cpu` / `libc` fields, reproducing pnpm's own matching rules.
 - **S3 — vendor.** `pudu vendor` downloads the tarball for every package surviving on at least one configured platform, verifies each against the sha512 `pnpm-lock.yaml` records, inspects the archive for its bin map and install-script triggers, and writes a committed, deterministic `<third_party_dir>/packages.toml`. `pudu vendor --check` is an offline CI gate that exits 5 when the package table is stale.
-- **S4 — first BUCK emitter.** `pudu buckify` reads `packages.toml` and writes `BUCK` (one `npm_package` per entry), `pudu.bzl` (the macro and its `http_archive` + `[root]`/`[bin/*]` sub-targets), and `config/BUCK`. `pudu buckify --check` is an offline CI gate that exits 5 naming the first file that has drifted. The store layout — `node_modules_tree`, multi-platform `select()`, and `node_binary` — is S5.
+- **S4 — first BUCK emitter.** `pudu buckify` reads `packages.toml` and writes `BUCK` (one `npm_package` per package), `pudu.bzl`, and `config/BUCK`. `pudu buckify --check` is an offline CI gate that exits 5 naming the first file that has drifted.
+- **S5 — store layout.** One pnpm-shaped `node_modules_tree` per importer, built by a rule pudu writes, plus `node_binary` and `node_test` so `buck2 run` starts Node through it.
+- **S5.5 — real projects, and arm64.** Peer-dependency instances build; packages are unpacked by pudu rather than the prelude's `http_archive`; pnpm's hoisted `.pnpm/node_modules` is reproduced; each importer gets one tree per platform behind a `select()` plus a production-only tree; `node_run` runs build steps against the build machine's tree, so an arm64 image can be built from an x86_64 machine.
 
-**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. S5 (multi-platform emission and the store layout) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. S5.6 (workspace `link:` dependencies between importers, musl, macOS e2e) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Quickstart
 
@@ -35,7 +37,7 @@ pudu buckify              # emit BUCK + pudu.bzl + config/BUCK
 buck2 build //third-party/js/...
 ```
 
-Re-run `pudu vendor && pudu buckify` whenever `pnpm-lock.yaml` changes. `buck2 run //packages/server:server` needs S5's `node_binary`.
+Re-run `pudu vendor && pudu buckify` whenever `pnpm-lock.yaml` changes. `pudu buckify` prints the number of packages in `packages.toml`; `BUCK` can hold fewer `npm_package` targets, because a package no tree places (for example one pruned on every configured platform) gets no target.
 
 ## How it works
 
@@ -49,20 +51,104 @@ pudu never runs pnpm. pnpm has already done the hard part — resolution, peer-d
 
 ### Why `pudu vendor` is mandatory
 
-npm records integrity as `sha512-<base64>`. Buck2's `http_archive` accepts `sha1` and `sha256` only. There's no path from one to the other, so pudu does a download pass and records a Buck-usable `sha256` — after verifying the lockfile's `sha512`, so the trust chain holds. That same pass picks up three other things the lockfile doesn't carry: the resolved tarball URL, the package's `bin` map, and whether it declares an install script.
+npm records integrity as `sha512-<base64>`. Buck2's `http_file` accepts `sha1` and `sha256` only. There's no path from one to the other, so pudu does a download pass and records a Buck-usable `sha256` — after verifying the lockfile's `sha512`, so the trust chain holds. That same pass picks up three other things the lockfile doesn't carry: the resolved tarball URL, the package's `bin` map, and whether it declares an install script.
 
 The result is committed and reviewable: the exact hash your build consumes is visible in a diff.
 
 ### node_modules
 
-pudu generates the pnpm virtual-store layout directly, as a `filegroup(copy = False)` whose `srcs` dict maps every path in the store to its package artifact:
+pudu generates the pnpm virtual-store layout directly, as a `node_modules_tree` rule (one per importer) that takes two dicts: `copies`, which places each package's directory at its store path, and `links`, the relative symlinks between them:
 
 ```python
-"node_modules/express": "//third-party/js:express@4.19.2",
-"node_modules/.pnpm/express@4.19.2/node_modules/accepts": "//third-party/js:accepts@1.3.8",
+node_modules_tree(
+    name = "root_node_modules",
+    copies = {
+        ".pnpm/ms@2.1.2/node_modules/ms": "//third-party/js:ms@2.1.2",
+    },
+    links = {
+        "ms": ".pnpm/ms@2.1.2/node_modules/ms",
+    },
+    visibility = ["PUBLIC"],
+)
 ```
 
-Node's resolution algorithm then works unmodified, because the layout *is* pnpm's.
+Node's resolution algorithm then works unmodified, because the layout *is* pnpm's, including its hoisted `.pnpm/node_modules` directory, which is what lets a package import a dependency it never declared, as under pnpm. Hoisting follows pnpm's default rules and is on unless `[store] hoist = false`.
+
+Each importer's public name is `<importer>_node_modules` (`root_node_modules` for the workspace root, `packages_app_node_modules` for `packages/app`), and a second target, `<importer>_node_modules_prod`, holds only what `pnpm install --prod` would install. When every platform's tree is identical (a pure-JS project) each public name is one plain target. Otherwise it is an `alias` over per-platform trees chosen by `select()` with **no default arm**: a build whose target platform matches none of the platforms in `pudu.toml` fails rather than getting another platform's tree.
+
+Packages are fetched by `http_file` and unpacked by a small Node script pudu ships, which writes regular files only and normalises modes the way pnpm does. The prelude's `http_archive` is not used, and there is no `[root]` sub-target: a package's output is its root, and `//third-party/js:esbuild@0.23.0[bin/esbuild]` projects a declared bin.
+
+### Running your code
+
+`node_binary` and `node_test` run first-party code against a tree (`buck2 run //packages/app:main`):
+
+```python
+load("//third-party/js:pudu.bzl", "node_binary")
+
+node_binary(
+    name = "main",
+    main = "src/index.js",
+    srcs = ["src/index.js", "src/greet.js"],
+    node_modules = "//third-party/js:packages_app_node_modules",
+    visibility = ["PUBLIC"],
+)
+```
+
+### Build steps with `node_run`
+
+A bundler or type checker is a build step, not a program to run. Use `node_run`, which runs bins from the tree inside a scratch directory and returns the directory you name as `out`. This is the `BUCK` of `tests/fixtures/buck/02-platform-optional`, where esbuild is a dev dependency:
+
+```python
+load("//third-party/js:pudu.bzl", "node_run")
+
+node_run(
+    name = "bundle",
+    srcs = ["src/index.js", "package.json"],
+    node_modules = "//third-party/js:root_node_modules",
+    steps = [["esbuild", "src/index.js", "--bundle", "--outfile=out/bundle.js"]],
+    out = "out",
+)
+```
+
+- Each step is a list: the first element names a bin in the tree's `.bin`, the rest are its arguments. Steps run in order in one action, under the toolchain's Node and with no shell, and a non-zero exit fails the build. A bin that is not a Node script is not supported. `env` adds environment variables.
+- `node_modules` is an *execution* dependency, so the tools come from the tree for the machine running the build, whatever platform the result is configured for (see the next section). This relies on the project's execution platform being the build machine's: `.buckconfig` needs `[build] execution_platforms = prelude//platforms:default`, as the fixtures have.
+- The steps see a `node_modules` that is a directory of links into the tree. A tool that writes to the top level of `node_modules` (`node_modules/.cache`, `node_modules/.vite-temp`) writes into scratch, and the cached tree stays untouched. A tool that writes *inside a package directory* still reaches the tree.
+- `node_run` does not put the tree's `.bin` or the toolchain's Node on `PATH`; a step reaches other tools only through its own first element.
+
+### Building for another architecture
+
+A tree is chosen by the target platform, and a build step has to run on the build machine, so an arm64 build on an x86_64 machine needs both at once. Declare a platform target over the same prelude constraints pudu selects on, and point a `configured_alias` at it. From `tests/fixtures/buck/02-platform-optional`:
+
+```python
+# platforms/BUCK
+platform(
+    name = "linux-arm64",
+    constraint_values = [
+        "prelude//cpu/constraints:arm64",
+        "prelude//os/constraints:linux",
+    ],
+    visibility = ["PUBLIC"],
+)
+```
+
+```python
+# BUCK
+configured_alias(
+    name = "bundle-arm64",
+    actual = ":bundle",
+    platform = "//platforms:linux-arm64",
+)
+
+configured_alias(
+    name = "prod-tree-arm64",
+    actual = "//third-party/js:root_node_modules_prod",
+    platform = "//platforms:linux-arm64",
+)
+```
+
+`buck2 build //:prod-tree-arm64` builds the arm64 production tree on any host; `//:bundle-arm64` runs the x86_64 esbuild on an x86_64 machine to produce the same JavaScript. For ordinary host builds no flag is needed: Buck2's default target platform carries the host's `os` and `cpu`, which is what each tree's `select()` tests.
+
+The default platform carries no libc (`abi`) constraint. If the platforms in `pudu.toml` declare `libc` and their trees differ, the build needs a target platform that also carries the matching `prelude//abi/constraints:...` value (pass `--target-platforms`, or use a `configured_alias` as above). Two platforms in `pudu.toml` that pudu cannot tell apart in `select()` are rejected by `pudu config check`.
 
 ### Platforms
 
@@ -76,7 +162,7 @@ npm's three platform fields map 1:1 onto constraint settings that already ship i
 
 So pudu selects on the prelude's own constraints and generates the `config_setting` targets that combine them — no invented constraint universe, no wiring file, nothing to paste into your root `PACKAGE`.
 
-Because `prelude//platforms:default` already sets `os` and `cpu` from the host, a glibc-only configuration needs **zero setup**. The `abi` constraint is emitted only when it's actually discriminating — when you've configured two platforms differing solely by libc, i.e. you actually want Alpine.
+Because `prelude//platforms:default` already sets `os` and `cpu` from the host, a glibc-only configuration needs **zero setup** for host builds. The `abi` constraint is emitted only when it's actually discriminating — when you've configured two platforms differing solely by libc, i.e. you actually want Alpine.
 
 ## Configuration
 
@@ -103,6 +189,9 @@ allow_local_overrides = true
 
 [scripts]
 allow = []      # lifecycle-script allowlist; empty = block all
+
+[store]
+hoist = true    # pnpm's .pnpm/node_modules; false emits no hoisted directory
 ```
 
 ## Lifecycle scripts
@@ -113,7 +202,7 @@ In practice this costs little: esbuild, `@swc/core`, sharp, rollup, lightningcss
 
 ## Scope
 
-**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc and musl), macOS arm64, workspaces, peer-dependency instances, scoped registries.
+**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc; musl is partial until S5.6), macOS arm64 (macOS CI is S5.6), workspaces (one tree per importer; `link:` dependencies between importers are S5.6), peer-dependency instances, scoped registries.
 
 **Not in v1:** Windows; npm/yarn/bun lockfiles; running lifecycle scripts; bundling, TypeScript compilation, or test-runner rules (pudu emits dependency targets, it is not `rules_js`); Bazel output.
 
