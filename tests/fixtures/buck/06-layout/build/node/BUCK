@@ -1,0 +1,9 @@
+load(":toolchains.bzl", "custom_node_toolchain")
+
+# The Node every generated rule runs under (`[buck] node_toolchain`). The
+# wrapper marks the process, so the app can show it ran under this toolchain.
+custom_node_toolchain(
+    name = "custom",
+    node = "node-wrapper.sh",
+    visibility = ["PUBLIC"],
+)
