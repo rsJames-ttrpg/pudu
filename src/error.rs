@@ -800,15 +800,15 @@ pub enum BuckError {
     MissingWorkspaceTarget { importer: String },
 
     #[error(
-        "workspace package `{importer}` lies outside the lockfile's directory, so pudu cannot derive its Buck target"
+        "cannot derive a Buck target for workspace package `{importer}`: `{path}` is not a path inside the cell"
     )]
     #[diagnostic(
         code(pudu::buckify::workspace_package_outside_cell),
         help(
-            "the default label is `//<package_prefix>/<lockfile directory>/<importer>:<package_target>`, and a `..` in the importer cannot be part of a Buck label. Name this package's target in pudu.toml under `[workspace.targets]`."
+            "the default label is `//<package_prefix>/<lockfile directory>/<importer>:<package_target>`, with the path normalized. Here that path is absolute or climbs above the cell root. Correct `lockfile_path` or `[buck] package_prefix` in pudu.toml, or name this package's target under `[workspace.targets]`."
         )
     )]
-    WorkspacePackageOutsideCell { importer: String },
+    WorkspacePackageOutsideCell { importer: String, path: String },
 
     #[error("cannot write {path}")]
     #[diagnostic(code(pudu::buckify::write_failed))]

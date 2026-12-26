@@ -317,9 +317,10 @@ impl Config {
     ///
     /// A `[workspace.targets]` entry is returned verbatim. Otherwise it is
     /// `//<package_prefix>/<lockfile dir>/<importer>:<package_target>`, with
-    /// empty components dropped; the root importer `.` adds nothing. An
-    /// importer with a `..` component (one outside the lockfile's directory)
-    /// has no default: [`LabelError::ImporterOutside`].
+    /// the path normalized as a whole: `tools/pudu` + `../..` +
+    /// `packages/lib` is `//packages/lib`, and the root importer `.` adds
+    /// nothing. A path that is absolute, or that climbs above the cell root
+    /// at any point, has no default: [`LabelError::WorkspaceOutsideCell`].
     pub(crate) fn workspace_target(
         &self,
         package_prefix: &Path,
@@ -328,25 +329,46 @@ impl Config {
         if let Some(label) = self.workspace.targets.get(importer) {
             return Ok(label.clone());
         }
-        if Path::new(importer)
-            .components()
-            .any(|c| c == Component::ParentDir)
-        {
-            return Err(LabelError::ImporterOutside(importer.to_string()));
-        }
         let prefix = package_prefix_label(package_prefix).map_err(LabelError::Prefix)?;
         let lockfile_dir = self.lockfile_path.parent().unwrap_or(Path::new(""));
-        let importer_dir = if importer == "." { "" } else { importer };
-        let joined = Path::new(&prefix).join(lockfile_dir).join(importer_dir);
-        let path = joined
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(part) => Some(part.to_string_lossy()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/");
-        Ok(format!("//{path}:{}", self.workspace.package_target))
+        let parts = [Path::new(&prefix), lockfile_dir, Path::new(importer)];
+
+        let mut normalized: Vec<String> = Vec::new();
+        let mut inside = true;
+        for component in parts.iter().flat_map(|part| part.components()) {
+            match component {
+                Component::Normal(name) => normalized.push(name.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                Component::ParentDir => inside &= normalized.pop().is_some(),
+                Component::RootDir | Component::Prefix(_) => inside = false,
+            }
+        }
+        if !inside {
+            // As written, for the message: the three parts, an absolute one
+            // displacing what precedes it.
+            let mut path = String::new();
+            for part in parts.iter().map(|p| p.to_string_lossy()) {
+                if part.is_empty() || part == "." {
+                    continue;
+                }
+                if part.starts_with('/') {
+                    path.clear();
+                }
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(&part);
+            }
+            return Err(LabelError::WorkspaceOutsideCell {
+                importer: importer.to_string(),
+                path,
+            });
+        }
+        Ok(format!(
+            "//{}:{}",
+            normalized.join("/"),
+            self.workspace.package_target
+        ))
     }
 
     /// The path from the Buck cell root to `base_dir`, the directory holding
@@ -609,9 +631,13 @@ pub(crate) fn package_label(
 pub(crate) enum LabelError {
     Prefix(String),
     ThirdPartyDir(String),
-    /// A workspace importer key with a `..` component, which no default
-    /// label can express.
-    ImporterOutside(String),
+    /// A workspace package whose default label path, `<package_prefix>/
+    /// <lockfile dir>/<importer>` as written in `path`, is absolute or
+    /// climbs above the cell root.
+    WorkspaceOutsideCell {
+        importer: String,
+        path: String,
+    },
 }
 
 /// `third_party_dir` as a Buck label path, or the reason it cannot be one.
@@ -1397,18 +1423,90 @@ registry_rev = "deadbeef"
         );
     }
 
+    fn cfg_with_lockfile(lockfile_path: &str) -> Config {
+        cfg(&format!(
+            "lockfile_path=\"{lockfile_path}\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n"
+        ))
+    }
+
     #[test]
-    fn an_importer_outside_the_lockfile_directory_has_no_default_label() {
+    fn a_lockfile_directory_that_climbs_is_normalized_into_the_label() {
+        // `pudu.toml` in `tools/pudu/`, the lockfile at the cell root.
+        let c = cfg_with_lockfile("../../pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new("tools/pudu"), "packages/lib")
+                .unwrap(),
+            "//packages/lib:pkg"
+        );
+        assert_eq!(
+            c.workspace_target(Path::new("tools/pudu"), ".").unwrap(),
+            "//:pkg"
+        );
+    }
+
+    #[test]
+    fn an_importer_above_the_lockfile_directory_is_normalized_into_the_label() {
+        let c = cfg_with_lockfile("js/pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "../lib").unwrap(),
+            "//lib:pkg"
+        );
+        assert_eq!(
+            c.workspace_target(Path::new("apps/web"), "../../shared")
+                .unwrap(),
+            "//apps/shared:pkg"
+        );
+    }
+
+    #[test]
+    fn a_workspace_path_that_leaves_the_cell_has_no_default_label() {
+        let outside = |importer: &str, path: &str| {
+            Err(LabelError::WorkspaceOutsideCell {
+                importer: importer.to_string(),
+                path: path.to_string(),
+            })
+        };
         let c = workspace_cfg("");
         assert_eq!(
             c.workspace_target(Path::new(""), "../shared"),
-            Err(LabelError::ImporterOutside("../shared".to_string()))
+            outside("../shared", "../shared")
+        );
+        // The lockfile's directory can leave the cell too, with or without
+        // a prefix to climb through.
+        let c = cfg_with_lockfile("../x/pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "packages/lib"),
+            outside("packages/lib", "../x/packages/lib")
+        );
+        let c = cfg_with_lockfile("../../../pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new("tools/pudu"), "packages/lib"),
+            outside("packages/lib", "tools/pudu/../../../packages/lib")
+        );
+        // Climbing out and back in is still out: the cell root's own name
+        // is not pudu's to guess.
+        let c = cfg_with_lockfile("js/pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "../../js/lib"),
+            outside("../../js/lib", "js/../../js/lib")
         );
         // An explicit target needs no derivation, so it still stands.
         let c = workspace_cfg("[workspace.targets]\n\"../shared\" = \"//shared:pkg\"\n");
         assert_eq!(
             c.workspace_target(Path::new(""), "../shared").unwrap(),
             "//shared:pkg"
+        );
+    }
+
+    #[test]
+    fn an_absolute_lockfile_path_has_no_default_workspace_label() {
+        let c = cfg_with_lockfile("/abs/repo/pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "packages/lib"),
+            Err(LabelError::WorkspaceOutsideCell {
+                importer: "packages/lib".to_string(),
+                path: "/abs/repo/packages/lib".to_string(),
+            })
         );
     }
 

@@ -201,7 +201,7 @@ genrule(
 )
 ```
 
-The two `[workspace]` keys in `pudu.toml` are optional. `package_target` renames the target for every package. `[workspace.targets]` names a full label for one importer, which a package with a different layout needs, and is required for one whose path contains `..`:
+The two `[workspace]` keys in `pudu.toml` are optional. `package_target` renames the target for every package. `[workspace.targets]` names a full label for one importer, which a package with a different layout needs. The default label's path is normalized, so a `..` in `lockfile_path` or in an importer's path is resolved (`pudu.toml` in `tools/pudu/` with `lockfile_path = "../../pnpm-lock.yaml"` still gives `//packages/lib:pkg`). A package whose path is absolute or climbs above the cell root has no default label: `buckify` fails with `pudu::buckify::workspace_package_outside_cell` unless `[workspace.targets]` names its target:
 
 ```toml
 [workspace]
