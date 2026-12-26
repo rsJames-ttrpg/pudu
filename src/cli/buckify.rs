@@ -88,6 +88,11 @@ pub fn run(check: bool) -> Result<()> {
         }
     }
 
+    // Workspace packages' manifests and Buck targets are not read yet; with
+    // both empty, a tree that places a workspace package is an error.
+    let manifests = BTreeMap::new();
+    let workspace_targets = BTreeMap::new();
+
     // Two trees per importer (design §6.2): every root kind, and the
     // production-only one that leaves out dev dependencies. Each is built
     // once per platform from that platform's own surviving set (design
@@ -108,6 +113,7 @@ pub fn run(check: bool) -> Result<()> {
                             nodes: &view.nodes,
                             kinds,
                             hoist: config.store.hoist,
+                            manifests: &manifests,
                         };
                         (platform.clone(), buck::store::build(&graph, entries, &spec))
                     })
@@ -140,6 +146,7 @@ pub fn run(check: bool) -> Result<()> {
             third_party_dir: &config.third_party_dir,
             node_toolchain: &config.buck.node_toolchain,
             toolchain_bzl: config.buck.toolchain_bzl.as_deref(),
+            workspace_targets: &workspace_targets,
         },
     )?;
 
