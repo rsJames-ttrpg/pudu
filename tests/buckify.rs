@@ -795,6 +795,43 @@ fn the_peer_instances_fixture_emits_stable_output() {
 }
 
 #[test]
+fn the_workspace_fixture_emits_stable_output() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/05-workspace");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+
+    common::pudu(tmp.path()).arg("buckify").assert().success();
+
+    let tp = tmp.path().join("third-party/js");
+    let buck = std::fs::read_to_string(tp.join("BUCK")).unwrap();
+
+    // Each workspace package is copied from its own importer's `pkg` target:
+    // one assembled from sources, one a build result.
+    for (dir, label) in [
+        (
+            ".pnpm/lib@file+packages+lib/node_modules/lib",
+            "//packages/lib:pkg",
+        ),
+        (
+            ".pnpm/ws-util@file+packages+util/node_modules/ws-util",
+            "//packages/util:pkg",
+        ),
+    ] {
+        assert!(
+            buck.contains(&format!("\"{dir}\": \"{label}\",")),
+            "{dir} is not copied from {label}: {buck}"
+        );
+    }
+
+    insta::assert_snapshot!("workspace_BUCK", buck);
+    insta::assert_snapshot!(
+        "workspace_config_BUCK",
+        std::fs::read_to_string(tp.join("config/BUCK")).unwrap()
+    );
+}
+
+#[test]
 fn the_platform_optional_fixture_emits_stable_output() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/buck/02-platform-optional");

@@ -1,0 +1,8 @@
+load("//third-party/js:pudu.bzl", "workspace_package")
+
+# The package assembled from its sources, at their package-relative paths.
+workspace_package(
+    name = "pkg",
+    srcs = ["package.json", "index.js", "bin/hello.js"],
+    visibility = ["PUBLIC"],
+)

@@ -662,6 +662,16 @@ fn the_platform_optional_fixtures_toolchains_buck_contains_inits_managed_block()
     assert_fixture_matches_init("02-platform-optional", Toolchain::BuckBlock);
 }
 
+#[test]
+fn the_workspace_fixtures_toolchains_bzl_matches_what_init_writes() {
+    assert_fixture_matches_init("05-workspace", Toolchain::Bzl);
+}
+
+#[test]
+fn the_workspace_fixtures_toolchains_buck_contains_inits_managed_block() {
+    assert_fixture_matches_init("05-workspace", Toolchain::BuckBlock);
+}
+
 #[cfg(test)]
 mod resolve_tests {
     use super::resolve;
