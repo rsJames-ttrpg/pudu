@@ -338,3 +338,60 @@ jobs:
           test -f "$out/bundle.js"
           test "$(node "$out/bundle.js")" = 172800000
         working-directory: ${{ env.FIXTURE }}
+
+  buck2-build-macos:
+    name: buck2 build and run on macOS arm64 (02-platform-optional, native)
+    runs-on: macos-latest
+    env:
+      FIXTURE: tests/fixtures/buck/02-platform-optional
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: install buck2 (pinned release)
+        # The same pin as the Linux jobs, so they cannot drift apart.
+        run: |
+          command -v zstd || brew install zstd
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o buck2.zst https://github.com/facebook/buck2/releases/download/2026-08-22/buck2-aarch64-apple-darwin.zst
+          zstd -d buck2.zst -o "$HOME/.local/bin/buck2"
+          chmod +x "$HOME/.local/bin/buck2"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: vendor the prelude at the matching pin
+        run: |
+          git clone --depth 1 --branch 2026-08-22 --filter=blob:none --sparse \
+            https://github.com/facebook/buck2.git /tmp/buck2src
+          git -C /tmp/buck2src sparse-checkout set prelude
+          cp -r /tmp/buck2src/prelude "$FIXTURE/prelude"
+      - name: pudu buckify
+        run: cargo run -- -C "$FIXTURE" buckify
+      - name: pudu buckify --check
+        run: cargo run -- -C "$FIXTURE" buckify --check
+      - name: buck2 build
+        run: buck2 build //third-party/js/...
+        working-directory: ${{ env.FIXTURE }}
+      - name: the native tree holds the darwin-arm64 esbuild and nothing for Linux
+        # No --target-platforms: the prelude's default platform on this host
+        # is prelude//os:macos with prelude//cpu:arm64, which matches the
+        # darwin-arm64 arm of the tree's select().
+        run: |
+          out=$(buck2 build //third-party/js:root_node_modules --show-full-output)
+          out=${out#* }
+          bin="$out/.pnpm/@esbuild+darwin-arm64@0.23.0/node_modules/@esbuild/darwin-arm64/bin/esbuild"
+          test -f "$bin"
+          file -L "$bin" | grep -q arm64
+          test -f "$out/.pnpm/esbuild@0.23.0/node_modules/@esbuild/darwin-arm64/package.json"
+          if find "$out" -name '*linux*' | grep .; then
+            echo "the macOS tree holds Linux entries"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: the bundle builds natively with the darwin-arm64 esbuild
+        run: |
+          out=$(buck2 build //:bundle --show-full-output)
+          out=${out#* }
+          test -f "$out/bundle.js"
+          test "$(node "$out/bundle.js")" = 172800000
+        working-directory: ${{ env.FIXTURE }}

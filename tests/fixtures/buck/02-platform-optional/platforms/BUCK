@@ -1,7 +1,8 @@
-# The two target platforms pudu.toml declares, over exactly the constraint
-# values third-party/js/config/BUCK tests for. The node_modules trees select
-# between per-platform arms with no default, so a tree builds only under a
-# platform that matches one arm.
+# The two Linux target platforms pudu.toml declares, over exactly the
+# constraint values third-party/js/config/BUCK tests for. darwin-arm64 needs
+# none here: CI builds it only natively, on a macOS host, under the prelude's
+# default platform. The node_modules trees select between per-platform arms
+# with no default, so a tree builds only under a platform that matches one arm.
 platform(
     name = "linux-arm64",
     constraint_values = [
