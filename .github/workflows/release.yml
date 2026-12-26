@@ -48,6 +48,7 @@ jobs:
         with:
           # The whole history, so a tag can be checked against origin/main.
           fetch-depth: 0
+          persist-credentials: false
       - name: decide what this run releases
         id: plan
         env:
@@ -87,17 +88,29 @@ jobs:
       - name: empty the release and move main-latest to this commit
         run: |
           notes="The newest build of main, from commit $SHA."
+          release_exists=false
           if gh release view main-latest >/dev/null 2>&1; then
+            release_exists=true
             gh release view main-latest --json assets --jq '.assets[].name' |
               while read -r asset; do
-                gh release delete-asset main-latest "$asset" --yes
+                gh release delete-asset main-latest "$asset" --yes </dev/null
               done
+          fi
+          # Point the tag at this commit before touching the release, whether
+          # or not either one survived from an earlier run: `gh release
+          # create --target` ignores the target when the tag already exists.
+          if gh api "repos/$GH_REPO/git/ref/tags/main-latest" >/dev/null 2>&1; then
             gh api --method PATCH "repos/$GH_REPO/git/refs/tags/main-latest" \
-              -f sha="$SHA" -F force=true
+              -f sha="$SHA" -F force=true >/dev/null
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f ref=refs/tags/main-latest -f sha="$SHA" >/dev/null
+          fi
+          if [[ "$release_exists" == true ]]; then
             gh release edit main-latest --notes "$notes"
           else
-            gh release create main-latest --prerelease --title main \
-              --target "$SHA" --notes "$notes"
+            gh release create main-latest --verify-tag --prerelease --title main \
+              --notes "$notes"
           fi
           left=$(gh release view main-latest --json assets --jq '.assets | length')
           if [[ "$left" != 0 ]]; then
@@ -142,6 +155,11 @@ jobs:
       ARCHIVE: pudu-${{ matrix.target }}.tar.gz
     steps:
       - uses: actions/checkout@v4
+        with:
+          # This job holds contents: write. Keep the token out of .git/config,
+          # where any dependency's build script could read it; the rolling
+          # upload passes it to gh through GH_TOKEN instead.
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}

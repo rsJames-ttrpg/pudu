@@ -38,16 +38,16 @@ Prebuilt binaries are on the [releases page](https://github.com/rsJames-ttrpg/pu
 | `aarch64-unknown-linux-musl` | Linux arm64, statically linked |
 | `aarch64-apple-darwin` | macOS on Apple silicon |
 
-The Linux binaries are static, so they run in any container, distroless included. An archive's name carries no version, so download URLs differ only in the tag. A version tag `vX.Y.Z` is an immutable release; `main-latest` is a pre-release rebuilt from every push to `main`, and its binary reports `<version>+main.<commit>` from `pudu --version`.
+The Linux binaries are static, so they run in any container, distroless included. An archive's name carries no version, so download URLs differ only in the tag. A version tag `vX.Y.Z` is an immutable release. `main-latest` is a pre-release rebuilt on every push to `main`, and its binary reports `<version>+main.<commit>` from `pudu --version`. Its files are briefly absent while a new build runs, so pin a version tag for anything that must not fail.
 
-A pinned version:
+A pinned version (set `tag` to the version you want from the releases page):
 
 ```sh
 tag=v0.1.0
 target=x86_64-unknown-linux-musl
 curl -fsSLO "https://github.com/rsJames-ttrpg/pudu/releases/download/$tag/pudu-$target.tar.gz"
 curl -fsSLO "https://github.com/rsJames-ttrpg/pudu/releases/download/$tag/SHA256SUMS"
-sha256sum --check --ignore-missing SHA256SUMS
+grep "pudu-$target.tar.gz" SHA256SUMS | sha256sum -c
 tar -xzf "pudu-$target.tar.gz" pudu
 ./pudu --version
 ```
@@ -58,16 +58,18 @@ The newest build of `main`:
 target=x86_64-unknown-linux-musl
 curl -fsSLO "https://github.com/rsJames-ttrpg/pudu/releases/download/main-latest/pudu-$target.tar.gz"
 curl -fsSLO "https://github.com/rsJames-ttrpg/pudu/releases/download/main-latest/SHA256SUMS"
-sha256sum --check --ignore-missing SHA256SUMS
+grep "pudu-$target.tar.gz" SHA256SUMS | sha256sum -c
 tar -xzf "pudu-$target.tar.gz" pudu
 ```
 
-`SHA256SUMS` holds one `sha256sum` line per archive, so a script or a Buck `http_archive` can pin an archive by its hash. On macOS, check an archive with `grep "pudu-$target.tar.gz" SHA256SUMS | shasum -a 256 --check`.
+Then move `pudu` to a directory on your `PATH`, such as `/usr/local/bin`.
+
+`SHA256SUMS` holds one `sha256sum` line per archive, so a script or a Buck `http_archive` can pin an archive by its hash. On macOS, which has no `sha256sum`, use `shasum -a 256 -c` in its place.
 
 From source (needs a Rust toolchain, 1.88 or newer):
 
 ```sh
-cargo install --git https://github.com/rsJames-ttrpg/pudu
+cargo install --locked --git https://github.com/rsJames-ttrpg/pudu
 ```
 
 ## Quickstart

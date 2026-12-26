@@ -89,8 +89,7 @@ One workflow, `.github/workflows/release.yml`.
 **macOS runners**
 
 - GitHub cancels a job no runner picks up after about 15 minutes, and that is
-  not something a workflow can lengthen (I said earlier it could be; I don't
-  believe so). The mitigations are the per-target upload for rolling builds
+  not something a workflow can lengthen. The mitigations are the per-target upload for rolling builds
   above, and re-running the failed job for a version tag.
 
 **Docs**
