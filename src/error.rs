@@ -270,6 +270,20 @@ pub enum ConfigError {
         help("add at least one `[platforms.<name>]` table")
     )]
     NoPlatforms,
+
+    #[error("`[workspace.targets]` value `{label}` for importer `{importer}` is not a Buck label")]
+    #[diagnostic(
+        code(pudu::config::bad_workspace_target),
+        help("name the target by full label, e.g. \"//packages/lib:pkg\"")
+    )]
+    BadWorkspaceTarget { importer: String, label: String },
+
+    #[error("`[workspace].package_target` value {name:?} cannot be a target name")]
+    #[diagnostic(
+        code(pudu::config::bad_workspace_package_target),
+        help("use a plain target name such as \"pkg\": not empty, with no `/`, `:` or whitespace")
+    )]
+    BadWorkspacePackageTarget { name: String },
 }
 
 /// Non-fatal findings from [`crate::config::Config::validate`].
@@ -295,6 +309,30 @@ pub enum ConfigWarning {
         help("set `[fixups].registry_rev` so fixups resolve reproducibly")
     )]
     UnpinnedFixupRegistry,
+}
+
+// --- Workspace errors ------------------------------------------------------
+
+/// Failures reading a workspace package's `package.json`.
+#[derive(Debug, Error, Diagnostic)]
+pub enum WorkspaceError {
+    #[error("cannot read workspace package manifest {}", path.display())]
+    #[diagnostic(
+        code(pudu::workspace::manifest_unreadable),
+        help("every importer in the lockfile needs a `package.json` in its directory")
+    )]
+    ManifestUnreadable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("workspace package manifest {} is invalid: {reason}", path.display())]
+    #[diagnostic(
+        code(pudu::workspace::manifest_invalid),
+        help("a workspace package's `package.json` must be a JSON object with a `name`")
+    )]
+    ManifestInvalid { path: PathBuf, reason: String },
 }
 
 // --- Lockfile errors -------------------------------------------------------
@@ -1080,6 +1118,7 @@ typed_errors! {
     DeriveError => |_| ExitCode::InputInvalid,
     LockError => |_| ExitCode::InputInvalid,
     VendorError => VendorError::exit_code,
+    WorkspaceError => |_| ExitCode::InputInvalid,
 }
 
 /// The exit code an `anyhow` error from the CLI boundary maps to.
@@ -1332,6 +1371,15 @@ mod tests {
                 VendorError::NetworkDisabled {
                     key: "left-pad@1.3.0".to_string(),
                     url: "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz".to_string(),
+                }
+                .into(),
+                ExitCode::InputInvalid,
+            ),
+            (
+                "WorkspaceError",
+                WorkspaceError::ManifestInvalid {
+                    path: "packages/lib/package.json".into(),
+                    reason: "no `name`".into(),
                 }
                 .into(),
                 ExitCode::InputInvalid,
