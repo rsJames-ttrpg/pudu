@@ -14,7 +14,7 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 ## Status
 
-**S0–S5 have shipped, and S5.5 is in progress: pudu emits BUCK for the package layer and the `node_modules` store, for several platforms, and builds against real projects.**
+**S0–S5.5 have shipped: pudu emits BUCK for the package layer and the `node_modules` store, for several platforms, and builds against real projects.**
 
 - **S0 — scaffolding.** `pudu init` detects a pnpm workspace, derives a platform matrix from `supportedArchitectures`, and writes `pudu.toml`, a `third-party/js/` skeleton, and a marker-delimited Node toolchain into `toolchains/BUCK`. `pudu config check` validates `pudu.toml`, in human or JSON output.
 - **S1 — lockfile.** `pnpm-lock.yaml` v9 is parsed in full and turned into the instance graph, one node per snapshot key, with peer-dependency instances kept distinct.

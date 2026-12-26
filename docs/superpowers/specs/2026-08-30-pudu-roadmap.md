@@ -178,6 +178,18 @@ Debt filed: TD-S5-01 … TD-S5-07 in [`../TECH_DEBT.md`](../TECH_DEBT.md).
 
 **Touches:** `src/buck/store.rs`, `src/buck/bzl.rs`, `src/buck/emit.rs`, `src/cli/buckify.rs`, `src/config.rs`, `tests/buckify_tree.rs`, CI e2e workflow.
 
+**Shipped 2026-12-26:** The acceptance run (spec §9.3) was local, against two real projects, a browser extension and a SvelteKit frontend, on an x86_64 machine. Both build under Buck with no generated file edited, and `pudu buckify --check` and `pudu vendor --check` still pass afterwards. What it found:
+
+- **The browser extension's output is byte-identical to the project's own pnpm build:** 17 files, 912,365 bytes, no file on one side only, before and after a `buck2 clean`. Its arm64 cross-build output is byte-identical to the host build's, and its arm64 tree holds the arm64 native packages where the host tree holds the x64 ones.
+- **The frontend's hoisted directory equals a real pnpm install's, pair for pair, in both directions:** 642 package links and 38 bin links, for the full install and for `--prod` (where neither side makes one). The top level matches too, at 56 package links and 14 bins. The only entries on one side are pnpm's own bookkeeping files. The files inside the store are identical as well: 35,794 on each side, apart from `lock.yaml` and 171 per-package shell shims pnpm writes and pudu does not.
+- **The cross-build holds.** From x86_64, the frontend's arm64 tree, arm64 production tree and arm64 `node_run` output all build. The arm64 tree's native binaries are aarch64 by `file -L`, and the `node_run` step in that same build ran against the `linux-x64-gnu` tree in the execution configuration (`cquery`), as it could not have with aarch64 tools. The arm64 and host outputs have the same 851 files; their bytes differ only in content hashes, because the project's own build stamps a timestamp into its version file.
+- **Store scale is measured:** the frontend's tree is 403 MB by `du` (311 MB apparent), with 35,794 files, 2,517 symlinks and 752 store directories; the arm64 tree is 398 MB with the same file count. The extension's is 98 MB, 6,473 files, 563 symlinks. A cold tree build, after `buck2 clean`, took 3.26 s (2.82 s and 2.87 s on repeats): 752 commands and 78 MiB downloaded by Buck. **That was measured on a RAM-backed scratch directory over a fast network**, so it is a floor, not what a disk-backed `buck-out` will show. Buck downloads each tarball itself and does not use pudu's vendor cache. A no-op rebuild took 0.014 s. The frontend's `node_run` action took 29.0 s on the first run and 15.7 s on later ones (the same build under pnpm takes 15.7 s); the extension's took 1.04 s, with its tree action at 0.14 s. The one-action tree is comfortable; the split fallback is not needed.
+- **The production tree matches too.** The frontend's holds only its one production dependency (109 files, 1 symlink, 544 KB) and equals `pnpm install --prod`.
+- **One defect, found by the run and fixed:** an importer with only `devDependencies` gets a `_prod` tree with nothing in it, and `build_tree.cjs` created no output for an empty manifest, so Buck failed the action with `MissingOutputs` and no reason on the console. The script now creates the output directory first. The regression is covered by a script test only, not in CI under Buck (TD-S5.5-11).
+- **Costs the run made visible, filed rather than fixed:** a tree built directly and again through `node_run` is built twice, with every tarball downloaded twice, because the execution-configured tree is a separate configured target (TD-S5.5-12); Buck's own downloads ignore pudu's vendor cache (TD-S5.5-13); and tree-build failures give no reason on the console (TD-S5.5-14).
+
+Debt filed: TD-S5.5-01 … TD-S5.5-14 in [`../TECH_DEBT.md`](../TECH_DEBT.md).
+
 ---
 
 ### S5.6 — Workspaces, musl, and the remaining platforms
@@ -189,7 +201,7 @@ Debt filed: TD-S5-01 … TD-S5-07 in [`../TECH_DEBT.md`](../TECH_DEBT.md).
 - `04-musl`: a platform pair differing only by libc, emitting the abi constraint on both.
 - macOS arm64 e2e in CI.
 - The remote-execution round trip of an output holding symlinks and hardlinks (TD-S5-01).
-- Smaller S5.5 follow-ups (TD-S5.5-02, -04, -06, -08, -09, -10): `node_run` putting the tree's `.bin` and the toolchain's Node on `PATH`, protecting the whole tree from writes and running a non-Node bin; `node_binary` and `node_test` getting the same writable `node_modules`; the hoisting oracle gaining a workspace that pins the ordering rules it cannot distinguish today (TD-S5.5-08); and the first local check of the native arm64 job.
+- Smaller S5.5 follow-ups (TD-S5.5-02, -04, -06, -08, -09, -10, -11, -12, -13, -14): `node_run` putting the tree's `.bin` and the toolchain's Node on `PATH`, protecting the whole tree from writes and running a non-Node bin; `node_binary` and `node_test` getting the same writable `node_modules`; the hoisting oracle gaining a workspace that pins the ordering rules it cannot distinguish today (TD-S5.5-08); and the first local check of the native arm64 job. The acceptance run adds a CI fixture for the empty-tree case (TD-S5.5-11), building the host tree once instead of twice (TD-S5.5-12), Buck using pudu's vendor cache (TD-S5.5-13), and tree-build failures that say why (TD-S5.5-14).
 
 **Exit criteria:**
 - `05-workspace` emits one tree per importer, including a `link:` dependency between importers, and `buck2 run` resolves through it.
@@ -337,7 +349,7 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S3.5 | [2026-09-01-pudu-s3.5-package-table-design.md](./2026-09-01-pudu-s3.5-package-table-design.md) | [2026-09-01-pudu-s3.5-package-table.md](../plans/2026-09-01-pudu-s3.5-package-table.md) | ✅ shipped |
 | S4 | [2026-09-01-pudu-s4-buck-emitter-design.md](./2026-09-01-pudu-s4-buck-emitter-design.md) | [2026-09-01-pudu-s4-buck-emitter.md](../plans/2026-09-01-pudu-s4-buck-emitter.md) | ✅ shipped |
 | S5 | [2026-09-10-pudu-s5-store-layout-design.md](./2026-09-10-pudu-s5-store-layout-design.md) | [2026-09-11-pudu-s5-store-layout.md](../plans/2026-09-11-pudu-s5-store-layout.md) | ✅ shipped (14 commits, 447 tests) |
-| S5.5 | [2026-12-25-pudu-s5.5-real-projects-arm64-design.md](./2026-12-25-pudu-s5.5-real-projects-arm64-design.md) | [2026-12-25-pudu-s5.5-real-projects-arm64.md](../plans/2026-12-25-pudu-s5.5-real-projects-arm64.md) | 🟡 in progress |
+| S5.5 | [2026-12-25-pudu-s5.5-real-projects-arm64-design.md](./2026-12-25-pudu-s5.5-real-projects-arm64-design.md) | [2026-12-25-pudu-s5.5-real-projects-arm64.md](../plans/2026-12-25-pudu-s5.5-real-projects-arm64.md) | ✅ shipped |
 | S5.6–S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
