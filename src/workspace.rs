@@ -131,6 +131,11 @@ pub struct Folded {
 /// root for links to `importer`'s copy instead. Only `importer`'s own roots
 /// are retargeted; the graph's other importers are left as they are.
 ///
+/// When the graph already has a node under the key fold would synthesize and
+/// that node is the same workspace package (a lockfile mixing the forms,
+/// where an injected snapshot depends on it), that node is used as pnpm
+/// recorded it: the link targets it and nothing is added for it.
+///
 /// Fails when the tree would hold two versions of one peer
 /// ([`WorkspaceError::PeerDisagreement`]), when a reached workspace package
 /// has no entry in `manifests`, or when a synthetic node would take a key or
@@ -249,6 +254,20 @@ impl<'g> Folder<'g> {
                     importer: package.to_string(),
                 })?;
         let key = format!("{}@file:{package}", manifest.name);
+        // A lockfile can mix the forms: with pnpm's default
+        // `dedupeInjectedDeps`, an injected snapshot can depend on
+        // `<name>@file:<package>` while another importer links the same
+        // package. That node is the one fold would synthesize, written by
+        // pnpm: reuse it, edges and all, rather than add a second.
+        if self
+            .graph
+            .nodes
+            .get(&key)
+            .is_some_and(|n| n.workspace.as_deref() == Some(package))
+        {
+            self.keys.insert(package, key.clone());
+            return Ok(key);
+        }
         let target = target_name(&key);
         let other = if self.graph.nodes.contains_key(&key) {
             Some(key.clone())
@@ -1022,6 +1041,67 @@ snapshots:
         assert!(
             matches!(&err, WorkspaceError::StoreCollision { importer, key, .. }
                 if importer == "packages/lib" && key == LIB),
+            "{err:?}"
+        );
+    }
+
+    /// The link-form app → lib graph, plus a node with lib's synthetic key
+    /// (as an injected snapshot elsewhere would give it) whose `workspace`
+    /// is `owner`, and ms's edges standing in for pnpm's.
+    fn graph_with_existing_lib(owner: &str) -> Graph {
+        let mut g = graph(
+            r#"
+  packages/app:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: link:../lib}
+  packages/lib:
+    dependencies:
+      ms: {specifier: 2.1.2, version: 2.1.2}
+"#,
+        );
+        let mut node = g.nodes["loose-envify@1.4.0"].clone();
+        node.name = "lib".to_string();
+        node.version = "file:packages/lib".to_string();
+        node.target_name = target_name(LIB);
+        node.workspace = Some(owner.to_string());
+        g.nodes.insert(LIB.to_string(), node);
+        g
+    }
+
+    #[test]
+    fn a_node_pnpm_already_recorded_for_the_package_is_reused() {
+        // Mixed forms: an injected snapshot depends on `lib@file:packages/lib`
+        // while this importer links lib.
+        let g = graph_with_existing_lib("packages/lib");
+        let f = fold(
+            &g,
+            "packages/app",
+            &manifests(&[("packages/lib", manifest("lib", &[]))]),
+        )
+        .expect("folds");
+        assert!(f.added.is_empty(), "{:?}", f.added);
+        assert_eq!(root_target(&f.graph, "packages/app", "lib"), Some(LIB));
+        // pnpm's edges stand: the recorded node is not replaced by one
+        // built from lib's importer entry.
+        assert_eq!(f.graph.nodes[LIB], g.nodes[LIB]);
+        assert_eq!(
+            f.graph.nodes[LIB].edges,
+            vec![edge("js-tokens", "js-tokens@4.0.0")]
+        );
+    }
+
+    #[test]
+    fn a_node_with_the_packages_key_but_another_workspace_is_still_a_collision() {
+        let g = graph_with_existing_lib("packages/other");
+        let err = fold(
+            &g,
+            "packages/app",
+            &manifests(&[("packages/lib", manifest("lib", &[]))]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, WorkspaceError::StoreCollision { importer, key, other }
+                if importer == "packages/lib" && key == LIB && other == LIB),
             "{err:?}"
         );
     }
