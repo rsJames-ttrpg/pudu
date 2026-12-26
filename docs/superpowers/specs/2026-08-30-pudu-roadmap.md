@@ -153,22 +153,63 @@ Debt filed: TD-S5-01 … TD-S5-07 in [`../TECH_DEBT.md`](../TECH_DEBT.md).
 
 ---
 
-### S5.5 — Multi-platform ("esbuild day one")
+### S5.5 — Real projects build, and build for arm64
 
-**Scope:** Per-platform emission of the store, and the alias-with-`select()` over `config/` labels. The semver-stable bare alias (`//third-party/js:express`). The `02-platform-optional`, `03-peer-instances`, `04-musl` and `05-workspace` fixtures. macOS arm64 e2e in CI. The store-scale measurement owed since S4.
+**Scope:** Replaces the original "multi-platform (esbuild day one)" scope, which was defined by four synthetic fixtures. The stage is defined instead by the first two real projects pointed at pudu, a browser extension and a SvelteKit frontend, neither of which built. Stage spec: [S5.5](2026-12-25-pudu-s5.5-real-projects-arm64-design.md).
 
-`link:` roots between importers arrive here too — `Root::target` is `None` for those today, which is TD-S1-04 — as does TD-S2-06's ambiguous `select()`, which cannot arise until there are per-platform arms to be ambiguous between.
+- **Peer instances build.** A tree instance's source is its package's archive (`name@version`), not a per-instance target that does not exist. `buckify` fails with a pudu error, not buck2's "Unknown target", if a tree names a package the table lacks.
+- **Packages are extracted by pudu, with Node.** `npm_package` is a `http_file` download plus an extractor modelled on pnpm's: regular files only, first path component dropped by position, modes normalised. The prelude's `http_archive` and the `[root]` sub-target are gone. Every script pudu writes into an action is a `.cjs`, so a project with `"type": "module"` builds.
+- **pnpm's hoisted directory.** `.pnpm/node_modules` is planned by a port of pnpm 10.21.0's hoisting and checked against a captured oracle for every platform, full and `--prod`. Switched by `[store] hoist` (default on).
+- **Per-platform trees.** One tree per platform, identical trees shared; the public `<importer>_node_modules` is an `alias` over `select()` with no default arm, or a single target when every platform's tree is the same. A production-only `<importer>_node_modules_prod` per importer. Two platforms with identical constraint labels are rejected (TD-S2-06); packages no tree places are not emitted (TD-S2-01).
+- **`node_run`.** A rule for build steps (a bundler, a type checker) that takes its tree as an execution dependency, so an arm64 build on an x86_64 machine still runs the x86_64 tools, and that runs them in scratch with a `node_modules` of links so top-level writes do not reach the cached tree.
+- **Fixtures:** `02-platform-optional` and `03-peer-instances`. A native arm64 CI job runs `02`.
 
 **Exit criteria:**
-- `02-platform-optional` buckifies; CI runs `buck2 run //packages/app:main` on Linux x86_64 and macOS arm64, and the output proves the correct `@esbuild/*` was selected.
-- `03-peer-instances` produces distinct targets for distinct peer resolutions, both buildable.
+- `pudu buckify` on a lockfile with peer instances emits no reference to a target it does not define; `03-peer-instances` runs under `buck2 run`.
+- A project with `"type": "module"` builds; `pngjs@7.0.0` extracts.
+- A package's undeclared import of a hoisted dependency resolves, and the hoist plan matches pnpm's on the oracle fixture for full and `--prod` installs on every captured platform.
+- A build configured for arm64 on an x86_64 machine selects the arm64 tree, and a `node_run` step in that same build runs the x86_64 tools.
+- The production tree contains no dev-only package.
+- A config with two indistinguishable platforms is rejected by `pudu config check`.
+- Both real projects build under Buck with no hand edits to generated files, and the frontend's `node_run` output and production tree build through a `configured_alias` to linux-arm64 from x86_64 (run locally against the two projects, not in CI).
+- A store-scale measurement is recorded (spec §1.3).
+
+**Demo:** On an x86_64 machine, `buck2 build //:bundle-arm64` in `02-platform-optional` bundles the app with the x86_64 esbuild, while `buck2 build //:tree-arm64` builds a tree holding `@esbuild/linux-arm64` and no x86_64 package.
+
+**Touches:** `src/buck/store.rs`, `src/buck/bzl.rs`, `src/buck/emit.rs`, `src/cli/buckify.rs`, `src/config.rs`, `tests/buckify_tree.rs`, CI e2e workflow.
+
+**Shipped 2026-12-26:** The acceptance run (spec §9.3) was local, against two real projects, a browser extension and a SvelteKit frontend, on an x86_64 machine. Both build under Buck with no generated file edited, and `pudu buckify --check` and `pudu vendor --check` still pass afterwards. What it found:
+
+- **The browser extension's output is byte-identical to the project's own pnpm build:** 17 files, 912,365 bytes, no file on one side only, before and after a `buck2 clean`. Its arm64 cross-build output is byte-identical to the host build's, and its arm64 tree holds the arm64 native packages where the host tree holds the x64 ones.
+- **The frontend's hoisted directory equals a real pnpm install's, pair for pair, in both directions:** 642 package links and 38 bin links, for the full install and for `--prod` (where neither side makes a hoisted directory). The top level matches too, at 56 package links and 14 bins. The only entries on one side are pnpm's own bookkeeping files. The files inside the store are identical as well: 35,794 on each side, apart from `lock.yaml` and 171 per-package shell shims pnpm writes and pudu does not.
+- **The cross-build holds.** From x86_64, the frontend's arm64 tree, arm64 production tree and arm64 `node_run` output all build. The arm64 tree's native binaries are aarch64 by `file -L`, and the `node_run` step in that same build ran against the `linux-x64-gnu` tree in the execution configuration (`cquery`), as it could not have with aarch64 tools. The arm64 and host outputs have the same 851 files; their bytes differ only in content hashes, because the project's own build stamps a timestamp into its version file.
+- **Store scale is measured:** the frontend's tree is 403 MB by `du` (311 MB apparent), with 35,794 files, 2,517 symlinks and 752 store directories; the arm64 tree is 398 MB with the same file count. The extension's is 98 MB, 6,473 files, 563 symlinks. A cold tree build, after `buck2 clean`, took 3.26 s (2.82 s and 2.87 s on repeats): 752 commands and 78 MiB downloaded by Buck. **That was measured on a RAM-backed scratch directory over a fast network**, so a disk-backed `buck-out` may be slower. Buck downloads each tarball itself and does not use pudu's vendor cache. A no-op rebuild took 0.014 s. The frontend's `node_run` action took 29.0 s on the first run and 15.7 s on later ones (the same build under pnpm takes 15.7 s); the extension's took 1.04 s, with its tree action at 0.14 s. The one-action tree is comfortable; the split fallback is not needed.
+- **The production tree matches too.** The frontend's holds only its one production dependency (109 files, 1 symlink, 544 KB) and equals `pnpm install --prod`.
+- **One defect, found by the run and fixed:** an importer with only `devDependencies` gets a `_prod` tree with nothing in it, and `build_tree.cjs` created no output for an empty manifest, so Buck failed the action with `MissingOutputs` and no reason on the console. The script now creates the output directory first. The regression is covered by a script test only, not in CI under Buck (TD-S5.5-11).
+- **Costs the run made visible, filed rather than fixed:** a tree built directly and again through `node_run` is built twice, with every tarball downloaded twice, because the execution-configured tree is a separate configured target (TD-S5.5-12); Buck's own downloads ignore pudu's vendor cache (TD-S5.5-13); and tree-build failures give no reason on the console (TD-S5.5-14).
+
+Debt filed: TD-S5.5-01 … TD-S5.5-14 in [`../TECH_DEBT.md`](../TECH_DEBT.md).
+
+---
+
+### S5.6 — Workspaces, musl, and the remaining platforms
+
+**Scope:** What S5.5 left out because neither real project needed it.
+
+- `05-workspace`: one `node_modules_tree` per importer over a shared store, including a `link:` dependency between importers. `Root::target` is `None` for `link:` roots today (TD-S1-04), and a `file:` tarball specifier is mistaken for an importer link.
+- Per-importer hoisting checked against pnpm's workspace-wide hoist (a filed S5.5 row).
+- `04-musl`: a platform pair differing only by libc, emitting the abi constraint on both.
+- macOS arm64 e2e in CI.
+- The remote-execution round trip of an output holding symlinks and hardlinks (TD-S5-01).
+- Smaller S5.5 follow-ups (TD-S5.5-02, -04, -06, -08, -09, -10, -11, -12, -13, -14, -15, -16, -17): `node_run` putting the tree's `.bin` and the toolchain's Node on `PATH`, protecting the whole tree from writes and running a non-Node bin; `node_binary` and `node_test` getting the same writable `node_modules`; the hoisting oracle gaining a workspace that pins the ordering rules it cannot distinguish today (TD-S5.5-08); and re-checking the CI buck2 jobs when the buck2 pin is bumped (TD-S5.5-10). The acceptance run adds these follow-ups: a CI fixture for the empty-tree case (TD-S5.5-11), building the host tree once instead of twice (TD-S5.5-12), Buck using pudu's vendor cache (TD-S5.5-13), and tree-build failures that say why (TD-S5.5-14). The final review adds: an execution platform for `node_run` when trees are split by libc, which `04-musl` should exercise (TD-S5.5-15); a package depending on another version of itself under its own name, which fails the tree build with `EEXIST` (TD-S5.5-16); and a test, not only the acceptance run, for which package wins a hoisted `.bin` name (TD-S5.5-17).
+
+**Exit criteria:**
+- `05-workspace` emits one tree per importer, including a `link:` dependency between importers, and `buck2 run` resolves through it.
 - `04-musl` emits the abi constraint on both platforms and buckifies.
-- `05-workspace` emits one `node_modules_tree` per importer over a shared store, including a `link:` dependency between importers.
-- A store-scale measurement is recorded; if the single-action tree degrades, the split-along-extraction-lines fallback is specced as a follow-up.
+- CI runs `buck2 run` on macOS arm64.
+- Multi-importer hoisting is compared with a real pnpm workspace install.
 
-**Demo:** `buck2 run //packages/server:server` starts an express server whose TypeScript was compiled by tsc and whose esbuild resolved to the host's platform package.
-
-**Touches:** `src/buck/emit.rs`, `src/buck/store.rs`, `src/platform.rs`, CI e2e workflow.
+**Touches:** `src/lock/`, `src/buck/store.rs`, `src/buck/emit.rs`, CI e2e workflow.
 
 ---
 
@@ -239,7 +280,7 @@ Split into two sub-stages, following muntjac's S7a/S7b precedent — layering is
 
 Deferred deliberately; sequenced after real-world feedback.
 
-- **S10 — Vendor mode.** Commit tarballs; swap `http_archive` for local source refs. `packages.toml` already carries what's needed.
+- **S10 — Vendor mode.** Commit tarballs; swap the `http_file` download for local source refs. `packages.toml` already carries what's needed.
 - **S11 — Audit + unused.** OSV cross-check against the GitHub Advisory Database; report vendored tarballs no importer references. Depends on S10.
 - **S12 — Multi-lockfile trees.** muntjac's `[tree.<name>]` model, for repos with genuinely separate lockfiles.
 - **S13 — Lifecycle-script execution.** Run allowlisted scripts in a sandboxed Buck rule.
@@ -267,7 +308,10 @@ Deferred deliberately; sequenced after real-world feedback.
             S5 (store layout + buck2 run)
                            │
                            ▼
-        S5.5 (multi-platform, "esbuild day one")
+     S5.5 (real projects build, arm64 cross-build)
+                           │
+                           ▼
+        S5.6 (workspaces, musl, macOS e2e, RE round trip)
                            │
                            ▼
                    S6 (script gate)
@@ -305,7 +349,8 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S3.5 | [2026-09-01-pudu-s3.5-package-table-design.md](./2026-09-01-pudu-s3.5-package-table-design.md) | [2026-09-01-pudu-s3.5-package-table.md](../plans/2026-09-01-pudu-s3.5-package-table.md) | ✅ shipped |
 | S4 | [2026-09-01-pudu-s4-buck-emitter-design.md](./2026-09-01-pudu-s4-buck-emitter-design.md) | [2026-09-01-pudu-s4-buck-emitter.md](../plans/2026-09-01-pudu-s4-buck-emitter.md) | ✅ shipped |
 | S5 | [2026-09-10-pudu-s5-store-layout-design.md](./2026-09-10-pudu-s5-store-layout-design.md) | [2026-09-11-pudu-s5-store-layout.md](../plans/2026-09-11-pudu-s5-store-layout.md) | ✅ shipped (14 commits, 447 tests) |
-| S5.5–S9 | (not yet written) | (not yet written) | ⬜ planned |
+| S5.5 | [2026-12-25-pudu-s5.5-real-projects-arm64-design.md](./2026-12-25-pudu-s5.5-real-projects-arm64-design.md) | [2026-12-25-pudu-s5.5-real-projects-arm64.md](../plans/2026-12-25-pudu-s5.5-real-projects-arm64.md) | ✅ shipped |
+| S5.6–S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
 
