@@ -132,11 +132,15 @@ impl Generated {
 /// root, so any `third_party_dir` that is not one (absolute, or containing
 /// `.`, `..`, or an empty component) is rejected here rather than emitting a
 /// label buck2 cannot parse.
+///
+/// `trees` holds each tree once per platform, keyed by the platform's key in
+/// `pudu.toml`; every tree has an entry for every configured platform.
 pub fn generate(
     entries: &BTreeMap<String, Entry>,
     platforms: &BTreeMap<String, Platform>,
-    trees: &BTreeMap<String, store::Tree>,
+    trees: &BTreeMap<emit::TreeId, BTreeMap<String, store::Tree>>,
     third_party_dir: &Path,
+    node_toolchain: &str,
 ) -> Result<Generated, BuckError> {
     let label =
         normalized_label(third_party_dir).map_err(|reason| BuckError::UnusableThirdPartyDir {
@@ -145,7 +149,7 @@ pub fn generate(
         })?;
     Ok(Generated {
         buck: emit::render(entries, trees, &label)?,
-        bzl: bzl::render(),
+        bzl: bzl::render(node_toolchain),
         config: config::render(platforms),
     })
 }

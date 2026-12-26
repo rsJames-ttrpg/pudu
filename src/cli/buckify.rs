@@ -1,16 +1,18 @@
 //! `pudu buckify` — the generated Buck2 files.
 //!
-//! Adds no analysis. The set of packages to emit is exactly the set
-//! `pudu vendor` would fetch (the union of what survives pruning on any
-//! configured platform), so `vendor::build_plan` computes it and
-//! `packages::staleness` insists the table agrees before anything is
-//! rendered. Design §4's "vendor is mandatory before buckify" is that check.
+//! Adds no analysis. The package table must be exactly the set `pudu vendor`
+//! would fetch (the union of what survives pruning on any configured
+//! platform), so `vendor::build_plan` computes it and `packages::staleness`
+//! insists the table agrees before anything is rendered. Design §4's "vendor
+//! is mandatory before buckify" is that check. Of those packages, only the
+//! ones some platform's tree places reach `BUCK` (design §6.4).
 
 use std::collections::BTreeMap;
 
 use anyhow::Result;
 
 use crate::buck;
+use crate::buck::emit::TreeId;
 use crate::cli::context::load_validated;
 use crate::cli::vendor::build_plan;
 use crate::error::{VendorError, render};
@@ -64,33 +66,14 @@ pub fn run(check: bool) -> Result<()> {
         Loaded::Absent | Loaded::WrongVersion(_) => &empty,
     };
 
-    // S5 emits a single tree over the union of platform views. That is exact
-    // only while no package is platform-gated; the moment one is, the tree
-    // carries packages that do not belong on some platform. S5.5 replaces this
-    // with one tree per platform behind a select().
-    let views: Vec<&std::collections::BTreeSet<String>> =
-        matrix.views.values().map(|v| &v.nodes).collect();
-    if let Some(first) = views.first()
-        && views.iter().any(|v| v != first)
-    {
-        eprintln!(
-            "warning: configured platforms resolve to different package sets; \
-             the generated node_modules trees cover their union and are not \
-             yet platform-specific (S5.5)"
-        );
-    }
-
-    let union: std::collections::BTreeSet<String> = matrix
-        .views
-        .values()
-        .flat_map(|v| v.nodes.iter().cloned())
-        .collect();
+    // Every importer the lockfile lists, including one with no dependencies
+    // at all: it has no roots, but still gets its two (empty) trees.
     let importers: std::collections::BTreeSet<&str> =
-        graph.roots.iter().map(|r| r.importer.as_str()).collect();
+        lockfile.importers.keys().map(String::as_str).collect();
 
     // `link:`, `file:` and `workspace:` roots point at another importer, not
     // at a registry package, and S5's store layout has nothing to point a
-    // symlink at. S5.5 resolves them. Dropped in silence they would be this
+    // symlink at. S5.6 resolves them. Dropped in silence they would be this
     // branch's defining hazard — a tree missing a top-level entry builds
     // green and fails only when Node runs — so each one is named here.
     for importer in &importers {
@@ -99,27 +82,42 @@ pub fn run(check: bool) -> Result<()> {
             eprintln!(
                 "warning: importer {importer}: {} depend(s) on another workspace \
                  package (link:/file:/workspace:) and are not yet materialized \
-                 in the generated node_modules tree (S5.5)",
+                 in the generated node_modules tree (S5.6)",
                 unresolved.join(", ")
             );
         }
     }
 
-    // Every root kind until per-tree kinds arrive (design §6.2).
-    let kinds = [RootKind::Prod, RootKind::Dev, RootKind::Optional];
-    let trees: BTreeMap<String, buck::store::Tree> = importers
+    // Two trees per importer (design §6.2): every root kind, and the
+    // production-only one that leaves out dev dependencies. Each is built
+    // once per platform from that platform's own surviving set (design
+    // §6.1), which is also what the hoist plan sees as installed: pnpm
+    // hands a hoisted name to the runner-up when the winner is skipped.
+    let all_kinds = [RootKind::Prod, RootKind::Dev, RootKind::Optional];
+    let prod_kinds = [RootKind::Prod, RootKind::Optional];
+    let trees: BTreeMap<TreeId, BTreeMap<String, buck::store::Tree>> = importers
         .into_iter()
-        .map(|importer| {
-            let spec = buck::store::TreeSpec {
-                importer,
-                nodes: &union,
-                kinds: &kinds,
-                hoist: config.store.hoist,
-            };
-            (
-                importer.to_string(),
-                buck::store::build(&graph, entries, &spec),
-            )
+        .flat_map(|importer| {
+            [(false, &all_kinds[..]), (true, &prod_kinds[..])].map(|(prod, kinds)| {
+                let per_platform = matrix
+                    .views
+                    .iter()
+                    .map(|(platform, view)| {
+                        let spec = buck::store::TreeSpec {
+                            importer,
+                            nodes: &view.nodes,
+                            kinds,
+                            hoist: config.store.hoist,
+                        };
+                        (platform.clone(), buck::store::build(&graph, entries, &spec))
+                    })
+                    .collect();
+                let id = TreeId {
+                    importer: importer.to_string(),
+                    prod,
+                };
+                (id, per_platform)
+            })
         })
         .collect();
 
@@ -132,21 +130,25 @@ pub fn run(check: bool) -> Result<()> {
     // config.rs permits any of those (nothing there requires relative or
     // normalized), so the guarantee that an unparseable label is never
     // emitted lives here, not in validation.
-    let generated = buck::generate(entries, &config.platforms, &trees, &config.third_party_dir)?;
+    let generated = buck::generate(
+        entries,
+        &config.platforms,
+        &trees,
+        &config.third_party_dir,
+        &config.buck.node_toolchain,
+    )?;
+
+    // The summary counts what `BUCK` holds: `entries` also has rows no tree
+    // places, which get no `npm_package`.
+    let emitted = buck::emit::placed_packages(entries, &trees).len();
 
     if check {
         generated.check(&third_party_dir)?;
-        eprintln!(
-            "generated files are up to date ({} packages)",
-            entries.len()
-        );
+        eprintln!("generated files are up to date ({emitted} packages)");
         return Ok(());
     }
 
     generated.write(&third_party_dir)?;
-    eprintln!(
-        "wrote BUCK, pudu.bzl and config/BUCK ({} packages)",
-        entries.len()
-    );
+    eprintln!("wrote BUCK, pudu.bzl and config/BUCK ({emitted} packages)");
     Ok(())
 }

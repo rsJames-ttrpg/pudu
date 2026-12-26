@@ -1,0 +1,21 @@
+# The two target platforms pudu.toml declares, over exactly the constraint
+# values third-party/js/config/BUCK tests for. The node_modules trees select
+# between per-platform arms with no default, so a tree builds only under a
+# platform that matches one arm.
+platform(
+    name = "linux-arm64",
+    constraint_values = [
+        "prelude//cpu/constraints:arm64",
+        "prelude//os/constraints:linux",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+platform(
+    name = "linux-x64",
+    constraint_values = [
+        "prelude//cpu/constraints:x86_64",
+        "prelude//os/constraints:linux",
+    ],
+    visibility = ["PUBLIC"],
+)

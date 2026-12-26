@@ -84,7 +84,56 @@ node_modules_tree(
 )
 
 node_modules_tree(
+    name = "root_node_modules_prod",
+    copies = {
+        ".pnpm/js-tokens@4.0.0/node_modules/js-tokens": "//third-party/js:js-tokens@4.0.0",
+        ".pnpm/loose-envify@1.4.0/node_modules/loose-envify": "//third-party/js:loose-envify@1.4.0",
+        ".pnpm/pngjs@7.0.0/node_modules/pngjs": "//third-party/js:pngjs@7.0.0",
+        ".pnpm/react@18.3.1/node_modules/react": "//third-party/js:react@18.3.1",
+        ".pnpm/use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store": "//third-party/js:use-sync-external-store@1.2.0",
+    },
+    links = {
+        ".pnpm/loose-envify@1.4.0/node_modules/js-tokens": "../../js-tokens@4.0.0/node_modules/js-tokens",
+        ".pnpm/node_modules/.bin/loose-envify": "../../loose-envify@1.4.0/node_modules/loose-envify/cli.js",
+        ".pnpm/node_modules/js-tokens": "../js-tokens@4.0.0/node_modules/js-tokens",
+        ".pnpm/node_modules/loose-envify": "../loose-envify@1.4.0/node_modules/loose-envify",
+        ".pnpm/react@18.3.1/node_modules/.bin/loose-envify": "../../../loose-envify@1.4.0/node_modules/loose-envify/cli.js",
+        ".pnpm/react@18.3.1/node_modules/loose-envify": "../../loose-envify@1.4.0/node_modules/loose-envify",
+        ".pnpm/use-sync-external-store@1.2.0_react@18.3.1/node_modules/react": "../../react@18.3.1/node_modules/react",
+        "pngjs": ".pnpm/pngjs@7.0.0/node_modules/pngjs",
+        "react": ".pnpm/react@18.3.1/node_modules/react",
+        "use-sync-external-store": ".pnpm/use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store",
+    },
+    visibility = ["PUBLIC"],
+)
+
+node_modules_tree(
     name = "packages_b_node_modules",
+    copies = {
+        ".pnpm/js-tokens@4.0.0/node_modules/js-tokens": "//third-party/js:js-tokens@4.0.0",
+        ".pnpm/loose-envify@1.4.0/node_modules/loose-envify": "//third-party/js:loose-envify@1.4.0",
+        ".pnpm/object-assign@4.1.1/node_modules/object-assign": "//third-party/js:object-assign@4.1.1",
+        ".pnpm/react@17.0.2/node_modules/react": "//third-party/js:react@17.0.2",
+        ".pnpm/use-sync-external-store@1.2.0_react@17.0.2/node_modules/use-sync-external-store": "//third-party/js:use-sync-external-store@1.2.0",
+    },
+    links = {
+        ".pnpm/loose-envify@1.4.0/node_modules/js-tokens": "../../js-tokens@4.0.0/node_modules/js-tokens",
+        ".pnpm/node_modules/.bin/loose-envify": "../../loose-envify@1.4.0/node_modules/loose-envify/cli.js",
+        ".pnpm/node_modules/js-tokens": "../js-tokens@4.0.0/node_modules/js-tokens",
+        ".pnpm/node_modules/loose-envify": "../loose-envify@1.4.0/node_modules/loose-envify",
+        ".pnpm/node_modules/object-assign": "../object-assign@4.1.1/node_modules/object-assign",
+        ".pnpm/react@17.0.2/node_modules/.bin/loose-envify": "../../../loose-envify@1.4.0/node_modules/loose-envify/cli.js",
+        ".pnpm/react@17.0.2/node_modules/loose-envify": "../../loose-envify@1.4.0/node_modules/loose-envify",
+        ".pnpm/react@17.0.2/node_modules/object-assign": "../../object-assign@4.1.1/node_modules/object-assign",
+        ".pnpm/use-sync-external-store@1.2.0_react@17.0.2/node_modules/react": "../../react@17.0.2/node_modules/react",
+        "react": ".pnpm/react@17.0.2/node_modules/react",
+        "use-sync-external-store": ".pnpm/use-sync-external-store@1.2.0_react@17.0.2/node_modules/use-sync-external-store",
+    },
+    visibility = ["PUBLIC"],
+)
+
+node_modules_tree(
+    name = "packages_b_node_modules_prod",
     copies = {
         ".pnpm/js-tokens@4.0.0/node_modules/js-tokens": "//third-party/js:js-tokens@4.0.0",
         ".pnpm/loose-envify@1.4.0/node_modules/loose-envify": "//third-party/js:loose-envify@1.4.0",

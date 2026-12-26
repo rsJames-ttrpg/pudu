@@ -10,6 +10,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::error::{ConfigError, ConfigWarning, Result};
+use crate::platform::constraints::constraint_labels;
 use crate::platform::{Cpu, Libc, Os};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +323,30 @@ impl Config {
                 });
             } else {
                 seen.insert(key, name);
+            }
+        }
+
+        // Two platforms that emit the same constraint labels become two
+        // identical `select()` arms. A (os, cpu, libc) duplicate is already
+        // reported above, so only pairs with distinct triples land here.
+        let labelled: Vec<_> = self
+            .platforms
+            .iter()
+            .map(|(name, p)| (name, p, constraint_labels(p, &self.platforms)))
+            .collect();
+        // Buck sees a set of constraints, so order does not distinguish.
+        let as_set = |labels: &[String]| labels.iter().cloned().collect::<BTreeSet<_>>();
+        for (i, (first, first_p, first_labels)) in labelled.iter().enumerate() {
+            for (second, second_p, second_labels) in &labelled[i + 1..] {
+                let same_triple = (first_p.os, first_p.cpu, first_p.libc)
+                    == (second_p.os, second_p.cpu, second_p.libc);
+                if !same_triple && as_set(first_labels) == as_set(second_labels) {
+                    errors.push(ConfigError::IndistinguishablePlatforms {
+                        first: (*first).clone(),
+                        second: (*second).clone(),
+                        labels: first_labels.clone(),
+                    });
+                }
             }
         }
 
@@ -883,6 +908,68 @@ registry_rev = "deadbeef"
             errors.iter().any(|e| matches!(e, ConfigError::NoPlatforms)),
             "{errors:?}"
         );
+    }
+
+    fn indistinguishable(errors: &[ConfigError]) -> Vec<(&str, &str)> {
+        errors
+            .iter()
+            .filter_map(|e| match e {
+                ConfigError::IndistinguishablePlatforms { first, second, .. } => {
+                    Some((first.as_str(), second.as_str()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn two_platforms_with_identical_constraint_labels_are_rejected() {
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.linux-x64]\nos=\"linux\"\ncpu=\"x64\"\n[platforms.linux-x64-musl]\nos=\"linux\"\ncpu=\"x64\"\nlibc=\"musl\"\n",
+        );
+        let (errors, _) = c.validate(d.path());
+        assert_eq!(
+            indistinguishable(&errors),
+            vec![("linux-x64", "linux-x64-musl")],
+            "{errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| matches!(e, ConfigError::DuplicatePlatform { .. })),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_gnu_and_musl_pair_that_both_declare_libc_is_accepted() {
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\nlibc=\"glibc\"\n[platforms.b]\nos=\"linux\"\ncpu=\"x64\"\nlibc=\"musl\"\n",
+        );
+        let (errors, _) = c.validate(d.path());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn identical_constraints_overrides_are_rejected() {
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\nconstraints=[\"//p:one\"]\n[platforms.b]\nos=\"darwin\"\ncpu=\"arm64\"\nconstraints=[\"//p:one\"]\n",
+        );
+        let (errors, _) = c.validate(d.path());
+        assert_eq!(indistinguishable(&errors), vec![("a", "b")], "{errors:?}");
+    }
+
+    #[test]
+    fn reordered_identical_constraints_overrides_are_rejected() {
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\nconstraints=[\"//p:a\", \"//p:b\"]\n[platforms.b]\nos=\"darwin\"\ncpu=\"arm64\"\nconstraints=[\"//p:b\", \"//p:a\"]\n",
+        );
+        let (errors, _) = c.validate(d.path());
+        assert_eq!(indistinguishable(&errors), vec![("a", "b")], "{errors:?}");
     }
 
     #[test]

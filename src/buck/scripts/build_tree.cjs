@@ -4,6 +4,11 @@ const path = require("path");
 const [, , manifestPath, outDir] = process.argv;
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 
+// A tree with no copies and no links (an importer with no production
+// dependencies) has no entry to create the directory as a parent, and Buck
+// fails an action whose declared output is missing.
+fs.mkdirSync(outDir, { recursive: true });
+
 // Hardlink rather than copy: this is pnpm's own strategy, and it makes a
 // tree cost O(entries) instead of O(bytes). The inode is shared with
 // buck2's extraction output, so nothing may ever write into the tree.
