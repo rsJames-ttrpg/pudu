@@ -64,7 +64,6 @@ pub fn render(
         out.push_str(&format!("    url = {},\n", starlark_string(&e.url)));
         out.push_str(&format!("    sha256 = {},\n", starlark_string(&e.sha256)));
         out.push_str(&format!("    size = {},\n", e.size));
-        out.push_str(&format!("    root = {},\n", starlark_string(&e.root)));
         if !e.bin.is_empty() {
             let rendered: Vec<String> = e
                 .bin
@@ -100,10 +99,17 @@ pub fn render(
         if !tree.copies.is_empty() {
             out.push_str("    copies = {\n");
             for (dest, key) in &tree.copies {
+                if !entries.contains_key(key) {
+                    return Err(BuckError::MissingPackage {
+                        importer: importer.clone(),
+                        instance: dest.clone(),
+                        package: key.clone(),
+                    });
+                }
                 out.push_str(&format!(
                     "        {}: {},\n",
                     starlark_string(dest),
-                    starlark_string(&format!("//{third_party_label}:{}[root]", target_name(key)))
+                    starlark_string(&format!("//{third_party_label}:{}", target_name(key)))
                 ));
             }
             out.push_str("    },\n");
@@ -211,14 +217,18 @@ mod tests {
         assert!(!out.contains("@types/node@22.20.0"));
     }
 
+    /// The extractor drops the archive's first component by position, so
+    /// the recorded root (`node v22.20`, with its space) has no consumer in
+    /// the generated `BUCK` (spec §3.2).
     #[test]
-    fn a_space_in_the_root_is_emitted_as_a_quoted_literal() {
+    fn the_archive_root_is_not_emitted() {
         let t = one(
             "@types/node@22.20.0",
             entry("https://r/node.tgz", "node v22.20", &[]),
         );
         let out = render(&t, &BTreeMap::new(), "third-party/js").unwrap();
-        assert!(out.contains(r#"root = "node v22.20","#));
+        assert!(!out.contains("root ="), "{out}");
+        assert!(!out.contains("node v22.20"), "{out}");
         assert!(!out.contains("strip_prefix"));
     }
 
@@ -297,7 +307,7 @@ mod tests {
     #[test]
     fn sha512_and_has_install_script_do_not_reach_the_output() {
         // sha512 is unverifiable by Buck2 (design §4); has_install_script is
-        // S6's gate, not an http_archive attribute.
+        // S6's gate, not an npm_package attribute.
         let t = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
         let out = render(&t, &BTreeMap::new(), "third-party/js").unwrap();
         assert!(!out.contains("sha512"));
@@ -339,13 +349,51 @@ mod tests {
                 )],
             ),
         )]);
-        let out = render(&BTreeMap::new(), &trees, "third-party/js").unwrap();
+        let table = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
+        let out = render(&table, &trees, "third-party/js").unwrap();
         assert!(out.contains("node_modules_tree(\n    name = \"root_node_modules\","));
         assert!(out.contains("\"left-pad\": \".pnpm/left-pad@1.3.0/node_modules/left-pad\""));
         assert!(out.contains(
             "\".pnpm/left-pad@1.3.0/node_modules/left-pad\": \
-             \"//third-party/js:left-pad@1.3.0[root]\""
+             \"//third-party/js:left-pad@1.3.0\""
         ));
+    }
+
+    /// Peer-suffixed instances are separate copies in the tree but one
+    /// archive: the package table has one entry, so one `npm_package`.
+    #[test]
+    fn two_peer_instances_of_one_package_share_one_archive_target() {
+        let a = ".pnpm/p@1.0.0_x@1.0.0/node_modules/p";
+        let b = ".pnpm/p@1.0.0_x@2.0.0/node_modules/p";
+        let trees = BTreeMap::from([(
+            ".".to_string(),
+            tree_of(&[("p", a)], &[(a, "p@1.0.0"), (b, "p@1.0.0")]),
+        )]);
+        let table = one("p@1.0.0", entry("https://r/p.tgz", "package", &[]));
+        let out = render(&table, &trees, "third-party/js").unwrap();
+        assert_eq!(out.matches("name = \"p@1.0.0\"").count(), 1, "{out}");
+        for path in [a, b] {
+            assert!(
+                out.contains(&format!("\"{path}\": \"//third-party/js:p@1.0.0\"")),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tree_naming_a_package_absent_from_the_table_is_an_error() {
+        let trees = BTreeMap::from([(
+            ".".to_string(),
+            tree_of(
+                &[],
+                &[(".pnpm/ghost@1.0.0/node_modules/ghost", "ghost@1.0.0")],
+            ),
+        )]);
+        let err = render(&BTreeMap::new(), &trees, "third-party/js").unwrap_err();
+        assert!(
+            matches!(&err, BuckError::MissingPackage { package, .. } if package == "ghost@1.0.0"),
+            "{err:?}"
+        );
     }
 
     /// A tree is consumed from the importer's own package, outside

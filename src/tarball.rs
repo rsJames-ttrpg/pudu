@@ -11,7 +11,7 @@
 //! since the bytes are already being walked to hash them. See the tarball
 //! survey, §2 and §3.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 use base64::Engine as _;
@@ -31,9 +31,8 @@ pub struct Inspection {
     /// offline input a later build-rule pass has, and re-deriving it would
     /// mean re-downloading every tarball.
     ///
-    /// **Not** for `http_archive(strip_prefix = …)`: the prelude interpolates
-    /// that into a shell command unquoted, so a root containing a space
-    /// breaks the build. S4 emits it as the `[root]` sub-target instead.
+    /// Not emitted into `BUCK`: `extract.cjs` drops the first path component
+    /// by position, so the build needs no name for it (S5.5 spec §3.2).
     pub root: String,
     pub bin: BTreeMap<String, String>,
     pub has_install_script: bool,
@@ -42,7 +41,7 @@ pub struct Inspection {
 /// A tarball whose sha512 matched the lockfile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
-    /// Lowercase hex — the form `http_archive` expects.
+    /// Lowercase hex — the form `http_file` expects.
     pub sha256: String,
     /// Compressed byte count: what Buck will download.
     pub size: u64,
@@ -174,9 +173,8 @@ fn read_archive(key: &str, bytes: &[u8]) -> Result<Archive, VendorError> {
     // package) nest under the package's own display name instead — e.g.
     // `@types/estree` unpacks to `estree/`, `@types/node` to `node v22.20/`.
     // What matters is that every entry in one archive shares a single root,
-    // not necessarily the literal string `package`. It is recorded and
-    // exposed as the `[root]` sub-target rather than passed to
-    // `strip_prefix` — see `Inspection::root`'s doc comment.
+    // not necessarily the literal string `package`. It is recorded in the
+    // package table — see `Inspection::root`'s doc comment.
     let mut root: Option<String> = None;
 
     for entry in ar
@@ -243,6 +241,72 @@ fn read_archive(key: &str, bytes: &[u8]) -> Result<Archive, VendorError> {
         root,
         entries,
     })
+}
+
+/// Every regular file in the archive, as a path within the package.
+///
+/// The Rust half of a differential check against `extract.cjs`, which is what
+/// actually unpacks packages for Buck (spec §3.4): the same rules — regular
+/// files only, the first component dropped whatever it is called, empty and
+/// `.` components ignored, `..` or an absolute remainder an error — read
+/// through the `tar` crate `vendor` uses. Where the two disagree on a real
+/// tarball, one of them misreads the format.
+///
+/// Backslashes are left alone, as the extractor leaves them: on the
+/// platforms pudu builds on they are ordinary filename characters.
+pub fn file_list(bytes: &[u8]) -> Result<BTreeSet<String>, VendorError> {
+    let malformed = |reason: String| VendorError::MalformedTarball {
+        key: "archive".to_string(),
+        reason,
+    };
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    let mut files = BTreeSet::new();
+    for entry in ar
+        .entries()
+        .map_err(|e| malformed(format!("cannot read tar entries: {e}")))?
+    {
+        let entry = entry.map_err(|e| malformed(format!("cannot read tar entry: {e}")))?;
+        // Regular and contiguous files, as the extractor takes them; an
+        // old-style directory (a regular entry named with a trailing `/`)
+        // is not a file.
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_contiguous()) {
+            continue;
+        }
+        let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        if path.ends_with('/') {
+            if entry.size() > 0 {
+                return Err(malformed(format!(
+                    "entry `{path}` is named like a directory but has a body"
+                )));
+            }
+            continue;
+        }
+        let Some((_, rest)) = path.split_once('/') else {
+            return Err(malformed(format!(
+                "entry `{path}` has no directory component to drop"
+            )));
+        };
+        if rest.starts_with('/') {
+            return Err(malformed(format!(
+                "entry `{path}` is absolute once its first component is dropped"
+            )));
+        }
+        let parts: Vec<&str> = rest
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+            .collect();
+        if parts.contains(&"..") {
+            return Err(malformed(format!("entry `{path}` escapes the package")));
+        }
+        if parts.is_empty() {
+            return Err(malformed(format!(
+                "entry `{path}` names no file within the package"
+            )));
+        }
+        files.insert(parts.join("/"));
+    }
+    Ok(files)
 }
 
 /// pnpm's rule, from `@pnpm/building.pkg-requires-build`: install scripts, a
@@ -456,6 +520,78 @@ mod tests {
             "sha512-{}",
             base64::engine::general_purpose::STANDARD.encode(sha512_digest(bytes))
         )
+    }
+
+    #[test]
+    fn file_list_drops_the_first_component_whatever_it_is_called() {
+        let bytes = rooted_tarball(
+            "node v22.20",
+            &[
+                ("package.json", "{}"),
+                ("ts5.6/index.d.ts", ""),
+                ("./dotted.js", ""),
+            ],
+        );
+        assert_eq!(
+            file_list(&bytes).unwrap(),
+            BTreeSet::from([
+                "dotted.js".to_string(),
+                "package.json".to_string(),
+                "ts5.6/index.d.ts".to_string(),
+            ])
+        );
+    }
+
+    /// A gzipped tar of `(path, type, body)` entries, written byte for byte
+    /// so that a type the builder has no opinion about still lands as given.
+    fn typed_tarball(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for (path, kind, body) in entries {
+            let mut h = tar::Header::new_ustar();
+            h.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+            h.set_mode(0o644);
+            h.set_size(body.len() as u64);
+            h.set_entry_type(*kind);
+            h.set_cksum();
+            raw.extend_from_slice(h.as_bytes());
+            raw.extend_from_slice(body.as_bytes());
+            raw.extend(std::iter::repeat_n(0, (512 - body.len() % 512) % 512));
+        }
+        raw.extend(std::iter::repeat_n(0, 1024));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&raw).unwrap();
+        gz.finish().unwrap()
+    }
+
+    #[test]
+    fn file_list_counts_a_contiguous_entry_as_a_file() {
+        let bytes = typed_tarball(&[("package/contiguous.js", tar::EntryType::Continuous, "x")]);
+        assert_eq!(
+            file_list(&bytes).unwrap(),
+            BTreeSet::from(["contiguous.js".to_string()])
+        );
+    }
+
+    #[test]
+    fn file_list_does_not_list_an_old_style_directory_entry() {
+        let bytes = typed_tarball(&[
+            ("package/lib/", tar::EntryType::Regular, ""),
+            ("package/lib/x.js", tar::EntryType::Regular, "x"),
+        ]);
+        assert_eq!(
+            file_list(&bytes).unwrap(),
+            BTreeSet::from(["lib/x.js".to_string()])
+        );
+    }
+
+    #[test]
+    fn file_list_rejects_a_trailing_slash_entry_with_a_body() {
+        let bytes = typed_tarball(&[("package/lib/", tar::EntryType::Regular, "payload")]);
+        let err = file_list(&bytes).unwrap_err();
+        assert!(
+            matches!(&err, VendorError::MalformedTarball { reason, .. } if reason.contains("package/lib/")),
+            "{err:?}"
+        );
     }
 
     fn inspect(files: &[(&str, &str)]) -> Verified {

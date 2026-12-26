@@ -25,6 +25,11 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use pudu::buck::bzl::EXTRACT_CJS;
+use pudu::cache::Cache;
+use pudu::tarball::file_list;
 
 #[derive(serde::Deserialize)]
 struct OracleEntry {
@@ -40,6 +45,7 @@ struct OracleEntry {
 #[derive(serde::Deserialize)]
 struct TableEntry {
     url: String,
+    sha512: String,
     root: String,
     #[serde(default)]
     bin: BTreeMap<String, String>,
@@ -69,17 +75,14 @@ os  = "darwin"
 cpu = "arm64"
 "#;
 
-#[test]
-#[ignore = "downloads several hundred tarballs from registry.npmjs.org"]
-fn the_vendor_pass_agrees_with_the_registry_on_every_package() {
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lock/real");
-    let oracle: Vec<OracleEntry> = serde_json::from_str(
-        &std::fs::read_to_string(fixture.join("oracle/manifests.json")).unwrap(),
-    )
-    .unwrap();
-    let oracle: BTreeMap<String, OracleEntry> =
-        oracle.into_iter().map(|e| (e.key.clone(), e)).collect();
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lock/real")
+}
 
+/// `pudu vendor` over the real fixture, into a fresh cache: the project
+/// directory, the cache it filled, and the package table it wrote.
+fn vendor_the_real_fixture() -> (tempfile::TempDir, tempfile::TempDir, Table) {
+    let fixture = fixture();
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(
         fixture.join("pnpm-lock.yaml"),
@@ -102,6 +105,20 @@ fn the_vendor_pass_agrees_with_the_registry_on_every_package() {
 
     let text = std::fs::read_to_string(dir.path().join("third-party/js/packages.toml")).unwrap();
     let table: Table = toml::from_str(&text).unwrap();
+    (dir, cache, table)
+}
+
+#[test]
+#[ignore = "downloads several hundred tarballs from registry.npmjs.org"]
+fn the_vendor_pass_agrees_with_the_registry_on_every_package() {
+    let oracle: Vec<OracleEntry> = serde_json::from_str(
+        &std::fs::read_to_string(fixture().join("oracle/manifests.json")).unwrap(),
+    )
+    .unwrap();
+    let oracle: BTreeMap<String, OracleEntry> =
+        oracle.into_iter().map(|e| (e.key.clone(), e)).collect();
+
+    let (_dir, _cache, table) = vendor_the_real_fixture();
 
     assert!(
         !table.entries.is_empty(),
@@ -191,5 +208,95 @@ fn the_vendor_pass_agrees_with_the_registry_on_every_package() {
             "bin/babel-parser.js".to_string()
         )])),
         "a string bin on a scoped package is named after the package minus its scope"
+    );
+}
+
+/// Every regular file under `root`, relative and `/`-separated.
+fn files_under(root: &Path) -> BTreeSet<String> {
+    fn walk(root: &Path, dir: &Path, acc: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                walk(root, &path, acc);
+            } else {
+                let rel = path.strip_prefix(root).unwrap();
+                acc.insert(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut acc = BTreeSet::new();
+    walk(root, root, &mut acc);
+    acc
+}
+
+/// Spec §3.4. `extract.cjs` unpacks every package Buck builds; `pudu vendor`
+/// reads the same archives through the `tar` crate. Two readers of one
+/// format can disagree, and the real fixture's few hundred tarballs are the
+/// widest sample of what publishers actually emit.
+#[test]
+#[ignore = "downloads several hundred tarballs from registry.npmjs.org"]
+fn the_node_extractor_and_the_rust_reader_agree_on_every_tarball() {
+    let (_dir, cache, table) = vendor_the_real_fixture();
+    assert!(
+        !table.entries.is_empty(),
+        "the vendor pass recorded nothing"
+    );
+    let cache = Cache::with_root(cache.path().to_path_buf());
+
+    let work = tempfile::tempdir().unwrap();
+    let scripts = work.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let script = scripts.join("extract.cjs");
+    std::fs::write(&script, EXTRACT_CJS).unwrap();
+
+    let mut disagreements: Vec<String> = Vec::new();
+    for (i, (key, entry)) in table.entries.iter().enumerate() {
+        let archive = cache.path_for(key, &entry.sha512).unwrap();
+        let want = match file_list(&std::fs::read(&archive).unwrap()) {
+            Ok(files) => files,
+            Err(e) => {
+                disagreements.push(format!("{key}: the Rust reader failed: {e}"));
+                continue;
+            }
+        };
+
+        let manifest = work.path().join(format!("{i}.json"));
+        let bins: Vec<&String> = entry.bin.values().collect();
+        std::fs::write(
+            &manifest,
+            serde_json::json!({ "archive": archive, "bins": bins }).to_string(),
+        )
+        .unwrap();
+        let out = work.path().join(i.to_string());
+        let run = std::process::Command::new("node")
+            .arg(&script)
+            .arg(&manifest)
+            .arg(&out)
+            .output()
+            .expect("`node` must be on PATH (CI installs it with actions/setup-node)");
+        if !run.status.success() {
+            disagreements.push(format!(
+                "{key}: extract.cjs failed: {}",
+                String::from_utf8_lossy(&run.stderr).trim()
+            ));
+            continue;
+        }
+
+        let got = files_under(&out);
+        if got != want {
+            let only_node: Vec<_> = got.difference(&want).collect();
+            let only_rust: Vec<_> = want.difference(&got).collect();
+            disagreements.push(format!(
+                "{key}: only extract.cjs: {only_node:?}; only the tar crate: {only_rust:?}"
+            ));
+        }
+    }
+
+    assert!(
+        disagreements.is_empty(),
+        "{} of {} tarball(s) read differently:\n{}",
+        disagreements.len(),
+        table.entries.len(),
+        disagreements.join("\n")
     );
 }

@@ -234,14 +234,22 @@ fn buckify_writes_three_files_and_a_second_run_is_byte_identical() {
 }
 
 #[test]
-fn the_space_rooted_package_emits_its_real_root_and_no_strip_prefix() {
+fn a_space_rooted_package_needs_no_root_in_the_generated_buck() {
+    // The extractor drops the first path component by position (spec §3.2),
+    // so `node v22.20` is recorded in packages.toml but never reaches BUCK.
     let f = Fixture::new();
     f.cmd().arg("vendor").assert().success();
     f.cmd().arg("buckify").assert().success();
 
+    assert!(
+        f.read("packages.toml").contains("node v22.20"),
+        "vendor still records the root"
+    );
     let buck = f.read("BUCK");
     assert!(buck.contains(r#"name = "@types+node@22.20.0","#), "{buck}");
-    assert!(buck.contains(r#"root = "node v22.20","#), "{buck}");
+    assert!(!buck.contains("root ="), "{buck}");
+    assert!(!buck.contains("node v22.20"), "{buck}");
+    assert!(!buck.contains("[root]"), "{buck}");
     assert!(
         !f.read("pudu.bzl").contains("strip_prefix ="),
         "spec §1.1: strip_prefix reaches a shell unquoted"
@@ -423,6 +431,59 @@ fn the_pure_js_fixture_emits_stable_output() {
     );
     insta::assert_snapshot!(
         "pure_js_config_BUCK",
+        std::fs::read_to_string(tp.join("config/BUCK")).unwrap()
+    );
+}
+
+#[test]
+fn the_peer_instances_fixture_emits_stable_output() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/buck/03-peer-instances");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+
+    common::pudu(tmp.path()).arg("buckify").assert().success();
+
+    let tp = tmp.path().join("third-party/js");
+    let buck = std::fs::read_to_string(tp.join("BUCK")).unwrap();
+
+    assert!(
+        !buck.contains("[root]"),
+        "no package target has a [root] sub-target: {buck}"
+    );
+
+    // Every package a tree names must be defined, or the tree would fail at
+    // analysis only when something builds it.
+    let defined: std::collections::BTreeSet<String> = buck
+        .lines()
+        .filter(|l| l.trim_start().starts_with("name = \""))
+        .map(|l| {
+            l.trim()
+                .trim_start_matches("name = \"")
+                .trim_end_matches("\",")
+                .to_string()
+        })
+        .collect();
+    let named: Vec<&str> = buck
+        .lines()
+        .filter_map(|l| l.split_once("\": \"//third-party/js:"))
+        .filter_map(|(_, rest)| rest.strip_suffix("\","))
+        .collect();
+    assert!(!named.is_empty(), "the trees name no packages at all");
+    for n in named {
+        assert!(
+            defined.contains(n),
+            "tree names //third-party/js:{n}, which no target defines"
+        );
+    }
+
+    insta::assert_snapshot!("peer_instances_BUCK", buck);
+    insta::assert_snapshot!(
+        "peer_instances_pudu_bzl",
+        std::fs::read_to_string(tp.join("pudu.bzl")).unwrap()
+    );
+    insta::assert_snapshot!(
+        "peer_instances_config_BUCK",
         std::fs::read_to_string(tp.join("config/BUCK")).unwrap()
     );
 }

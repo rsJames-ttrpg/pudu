@@ -21,14 +21,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::lock::graph::Graph;
+use crate::lock::graph::{EdgeKind, Graph, Node, RootKind};
 use crate::lock::snapshot_key::target_name;
 use crate::packages::Entry;
 
 /// One importer's store layout.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Tree {
-    /// Destination path in the tree → snapshot key whose `[root]` goes there.
+    /// Destination path in the tree → package key (`<name>@<version>`, the
+    /// `packages.toml` key) whose `[root]` is copied there. Several peer
+    /// instances of one package share that one archive.
     pub copies: BTreeMap<String, String>,
     /// Destination path in the tree → relative symlink target.
     pub links: BTreeMap<String, String>,
@@ -53,25 +55,34 @@ fn store_path(key: &str, dir: &str) -> String {
 }
 
 /// The bins a package exposes, as `(bin_name, path_within_the_package)`.
+///
+/// The package table is keyed `<name>@<version>`, not by snapshot key, so a
+/// peer-suffixed instance looks its bins up by its package's key.
 fn bins_of<'a>(
     entries: &'a BTreeMap<String, Entry>,
-    key: &str,
+    node: &Node,
 ) -> impl Iterator<Item = (&'a String, &'a String)> {
-    entries.get(key).into_iter().flat_map(|e| e.bin.iter())
+    let package = format!("{}@{}", node.name, node.version);
+    entries.get(&package).into_iter().flat_map(|e| e.bin.iter())
 }
 
-/// The snapshot keys reachable from `importer`'s roots, walking edges and
-/// stopping at anything absent from `nodes`.
+/// The snapshot keys reachable from `importer`'s roots of the given `kinds`,
+/// walking edges and stopping at anything absent from `nodes`.
 ///
 /// The graph contains cycles (normal in real lockfiles — see
 /// `graph::find_cycles`), so this tracks a visited set rather than
 /// recursing unguarded.
-fn reachable(graph: &Graph, nodes: &BTreeSet<String>, importer: &str) -> BTreeSet<String> {
+fn reachable(
+    graph: &Graph,
+    nodes: &BTreeSet<String>,
+    importer: &str,
+    kinds: &[RootKind],
+) -> BTreeSet<String> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut stack: Vec<&str> = graph
         .roots
         .iter()
-        .filter(|r| r.importer == importer)
+        .filter(|r| r.importer == importer && kinds.contains(&r.kind))
         .filter_map(|r| r.target.as_deref())
         .filter(|k| nodes.contains(*k))
         .collect();
@@ -112,14 +123,177 @@ pub fn unresolved_links(graph: &Graph, importer: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn build(
+/// What one tree is built from.
+pub struct TreeSpec<'a> {
+    /// The importer whose `node_modules` this is.
+    pub importer: &'a str,
+    /// The snapshot keys that survive pruning on the tree's platform.
+    pub nodes: &'a BTreeSet<String>,
+    /// Which of the importer's roots the tree has.
+    pub kinds: &'a [RootKind],
+    /// Whether to emit pnpm's hoisted `.pnpm/node_modules` (§5).
+    pub hoist: bool,
+}
+
+/// A node's installed children in pnpm's order: production edges, then
+/// (when the plan includes optional dependencies) optional ones, each in
+/// link-name order. This is `{ ...dependencies, ...optionalDependencies }`
+/// in `lockfileToDepGraph`, over a lockfile whose keys are sorted; a child
+/// pnpm skipped is left out of a node's children there, as here.
+fn children<'g>(
+    graph: &'g Graph,
+    installed: &'g BTreeSet<String>,
+    key: &str,
+    include_optional: bool,
+) -> impl Iterator<Item = (&'g str, &'g str)> {
+    let edges = graph
+        .nodes
+        .get(key)
+        .map(|n| n.edges.as_slice())
+        .unwrap_or(&[]);
+    let prod = edges.iter().filter(|e| e.kind == EdgeKind::Prod);
+    let optional = edges
+        .iter()
+        .filter(move |e| include_optional && e.kind == EdgeKind::Optional);
+    prod.chain(optional)
+        .filter(|e| installed.contains(&e.target))
+        .map(|e| (e.link_name.as_str(), e.target.as_str()))
+}
+
+/// pnpm's private hoisting plan: alias → snapshot key. Pure.
+///
+/// `installed` is the set pnpm would install: a tree's surviving keys. pnpm
+/// plans over its installed graph, so a skipped package is invisible here —
+/// it is not walked through and does not claim its alias, which goes to the
+/// next candidate instead (design §5.2).
+///
+/// A port of `getHoistedDependencies` (`pkg-manager/hoist`, pnpm 10.21.0)
+/// with its `graphWalker`, checked against real installs by
+/// `tests/hoist_oracle.rs`. In order:
+///
+/// 1. A pseudo-node at depth -1 whose children are every importer's direct
+///    dependencies, first alias wins, in importer order and, within one,
+///    dev, then production, then optional.
+/// 2. The walker. Depth 0 is every direct dependency. Computing a node's
+///    step marks its unvisited children visited, and a step's own children
+///    are walked to the bottom before the next sibling step, so a node's
+///    depth is where this order first reaches it, not its shortest distance
+///    from a root.
+/// 3. Nodes sorted by depth, then by pnpm's node id: the package directory,
+///    `<store dir>/node_modules/<name>`, compared as plain strings.
+/// 4. The claimed set starts as `preclaimed`, unlowercased. Each node's
+///    children, in order, claim their alias lowercased if it is free.
+///
+/// Workspace (`link:`) roots have no snapshot key and take no part, as
+/// pnpm's walker drops them for not being in its graph. pnpm does link
+/// workspace packages into the hoisted directory by name; that is outside
+/// this plan (the oracle marks those lines `WORKSPACE`).
+pub fn hoist_plan(
     graph: &Graph,
-    nodes: &BTreeSet<String>,
-    entries: &BTreeMap<String, Entry>,
-    importer: &str,
-) -> Tree {
+    installed: &BTreeSet<String>,
+    importers: &[&str],
+    kinds: &[RootKind],
+    preclaimed: &BTreeSet<String>,
+) -> BTreeMap<String, String> {
+    let include_optional = kinds.contains(&RootKind::Optional);
+
+    // Every direct dependency, in the order pnpm spreads them:
+    // `{ ...devDependencies, ...dependencies, ...optionalDependencies }`.
+    let mut direct: Vec<(&str, &str)> = Vec::new();
+    for importer in importers {
+        for kind in [RootKind::Dev, RootKind::Prod, RootKind::Optional] {
+            if !kinds.contains(&kind) {
+                continue;
+            }
+            let mut roots: Vec<_> = graph
+                .roots
+                .iter()
+                .filter(|r| r.importer == *importer && r.kind == kind)
+                .collect();
+            roots.sort_by(|a, b| a.link_name.cmp(&b.link_name));
+            direct.extend(roots.into_iter().filter_map(|r| {
+                let target = r.target.as_deref()?;
+                installed
+                    .contains(target)
+                    .then_some((r.link_name.as_str(), target))
+            }));
+        }
+    }
+
+    // Step 1: the pseudo-node's children, first alias wins.
+    let mut seen_alias: BTreeSet<&str> = BTreeSet::new();
+    let pseudo: Vec<(&str, &str)> = direct
+        .iter()
+        .filter(|(alias, _)| seen_alias.insert(alias))
+        .copied()
+        .collect();
+
+    // Step 2: the walker. `steps` is a stack standing in for pnpm's
+    // recursion: a step's child steps are pushed in reverse so the first is
+    // walked, to the bottom, before the second.
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let start: Vec<&str> = direct
+        .iter()
+        .map(|(_, target)| *target)
+        .filter(|key| visited.insert(key))
+        .collect();
+    let mut order: Vec<(usize, &str)> = Vec::new();
+    let mut steps: Vec<(usize, Vec<&str>)> = vec![(0, start)];
+    while let Some((depth, nodes)) = steps.pop() {
+        let mut next: Vec<Vec<&str>> = Vec::with_capacity(nodes.len());
+        for key in nodes {
+            order.push((depth, key));
+            next.push(
+                children(graph, installed, key, include_optional)
+                    .map(|(_, target)| target)
+                    .filter(|target| visited.insert(target))
+                    .collect(),
+            );
+        }
+        steps.extend(next.into_iter().rev().map(|s| (depth + 1, s)));
+    }
+
+    // Step 3.
+    // A key the graph lacks has no directory to order by and no children.
+    let mut order: Vec<(usize, String, &str)> = order
+        .into_iter()
+        .filter_map(|(d, k)| {
+            let node = graph.nodes.get(k)?;
+            Some((
+                d,
+                format!("{}/node_modules/{}", node.target_name, node.name),
+                k,
+            ))
+        })
+        .collect();
+    order.sort();
+
+    // Step 4.
+    let mut claimed: BTreeSet<String> = preclaimed.clone();
+    let mut plan: BTreeMap<String, String> = BTreeMap::new();
+    let mut claim = |alias: &str, target: &str| {
+        let lowered = alias.to_lowercase();
+        if claimed.contains(&lowered) {
+            return;
+        }
+        claimed.insert(lowered);
+        plan.insert(alias.to_string(), target.to_string());
+    };
+    for (alias, target) in pseudo {
+        claim(alias, target);
+    }
+    for (_, _, key) in order {
+        for (alias, target) in children(graph, installed, key, include_optional) {
+            claim(alias, target);
+        }
+    }
+    plan
+}
+
+pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) -> Tree {
+    let (nodes, importer) = (spec.nodes, spec.importer);
     let mut tree = Tree::default();
-    let reachable = reachable(graph, nodes, importer);
+    let reachable = reachable(graph, nodes, importer, spec.kinds);
 
     // Copies and sibling links, one pass over the reachable nodes.
     for key in &reachable {
@@ -127,7 +301,10 @@ pub fn build(
             continue;
         };
         let dir = &node.name;
-        tree.copies.insert(store_path(key, dir), key.clone());
+        tree.copies.insert(
+            store_path(key, dir),
+            format!("{}@{}", node.name, node.version),
+        );
 
         for edge in &node.edges {
             let Some(target) = graph.nodes.get(&edge.target) else {
@@ -154,7 +331,7 @@ pub fn build(
             // A package's dependencies' bins are visible to it, at
             // `.pnpm/<tn(k)>/node_modules/.bin/`. Three levels below
             // `.pnpm/`: `<tn>`, `node_modules`, `.bin`.
-            for (bin_name, bin_path) in bins_of(entries, &edge.target) {
+            for (bin_name, bin_path) in bins_of(entries, target) {
                 tree.links.insert(
                     format!(".pnpm/{}/node_modules/.bin/{bin_name}", target_name(key)),
                     format!(
@@ -170,7 +347,7 @@ pub fn build(
 
     // Top-level links, one per root of this importer.
     for root in &graph.roots {
-        if root.importer != importer {
+        if root.importer != importer || !spec.kinds.contains(&root.kind) {
             continue;
         }
         let Some(key) = &root.target else {
@@ -190,7 +367,7 @@ pub fn build(
 
         // A direct dependency's bins go in the importer's own `.bin/`, one
         // level below the tree root.
-        for (bin_name, bin_path) in bins_of(entries, key) {
+        for (bin_name, bin_path) in bins_of(entries, node) {
             tree.links.insert(
                 format!(".bin/{bin_name}"),
                 format!("{}{}/{bin_path}", up(1), store_path(key, &node.name)),
@@ -198,7 +375,82 @@ pub fn build(
         }
     }
 
+    if spec.hoist {
+        hoist_into(&mut tree, graph, entries, spec, &reachable);
+    }
+
     tree
+}
+
+/// `importer`'s root link names of the given `kinds`, leaving out any root
+/// whose package is not installed. A workspace (`link:`) root stays in.
+/// This is what pnpm pre-claims for the root importer.
+fn installed_root_names(
+    graph: &Graph,
+    importer: &str,
+    kinds: &[RootKind],
+    installed: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    graph
+        .roots
+        .iter()
+        .filter(|r| r.importer == importer && kinds.contains(&r.kind))
+        .filter(|r| r.target.as_ref().is_none_or(|t| installed.contains(t)))
+        .map(|r| r.link_name.clone())
+        .collect()
+}
+
+/// The hoisted directory, `.pnpm/node_modules/`, for one tree (design §5).
+///
+/// Planned over this importer's own roots and the platform's surviving
+/// keys, with the importer's own root link names pre-claimed — those pnpm
+/// would install, as its `currentSpecifiers` holds only those.
+fn hoist_into(
+    tree: &mut Tree,
+    graph: &Graph,
+    entries: &BTreeMap<String, Entry>,
+    spec: &TreeSpec,
+    reachable: &BTreeSet<String>,
+) {
+    let preclaimed = installed_root_names(graph, spec.importer, spec.kinds, spec.nodes);
+    let plan = hoist_plan(graph, spec.nodes, &[spec.importer], spec.kinds, &preclaimed);
+
+    for (alias, key) in &plan {
+        // The plan walks only installed nodes from this importer's roots,
+        // so every target is already copied; the check keeps a slip in that
+        // reasoning from becoming a dangling link, which builds clean.
+        if !reachable.contains(key) {
+            continue;
+        }
+        let Some(node) = graph.nodes.get(key) else {
+            continue;
+        };
+        // From `.pnpm/node_modules/`, one level up per segment of the alias
+        // reaches `.pnpm/`.
+        tree.links.insert(
+            format!(".pnpm/node_modules/{alias}"),
+            format!(
+                "{}{}/node_modules/{}",
+                up(segments(alias)),
+                target_name(key),
+                node.name
+            ),
+        );
+
+        // `.pnpm/node_modules/.bin/` is two levels below `.pnpm/`. Bins are
+        // looked up by package key, as the archive is.
+        for (bin_name, bin_path) in bins_of(entries, node) {
+            tree.links.insert(
+                format!(".pnpm/node_modules/.bin/{bin_name}"),
+                format!(
+                    "{}{}/node_modules/{}/{bin_path}",
+                    up(2),
+                    target_name(key),
+                    node.name
+                ),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -283,10 +535,375 @@ snapshots:
         out
     }
 
+    const ALL_KINDS: &[RootKind] = &[RootKind::Prod, RootKind::Dev, RootKind::Optional];
+
+    /// `build` for one importer with every root kind and no hoisting, the
+    /// shape every test predating the hoisted directory is about.
+    fn build_tree(
+        graph: &Graph,
+        nodes: &BTreeSet<String>,
+        entries: &BTreeMap<String, Entry>,
+        importer: &str,
+    ) -> Tree {
+        build(
+            graph,
+            entries,
+            &TreeSpec {
+                importer,
+                nodes,
+                kinds: ALL_KINDS,
+                hoist: false,
+            },
+        )
+    }
+
+    /// The same, with the hoisted directory on.
+    fn hoisted_tree(
+        graph: &Graph,
+        nodes: &BTreeSet<String>,
+        entries: &BTreeMap<String, Entry>,
+    ) -> Tree {
+        build(
+            graph,
+            entries,
+            &TreeSpec {
+                importer: ".",
+                nodes,
+                kinds: ALL_KINDS,
+                hoist: true,
+            },
+        )
+    }
+
     fn tree() -> Tree {
         let graph = Graph::build(&lockfile()).unwrap();
         let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
-        build(&graph, &nodes, &entries(&[]), ".")
+        build_tree(&graph, &nodes, &entries(&[]), ".")
+    }
+
+    /// A one-importer graph from `.`'s dependencies and each snapshot's
+    /// `(link name, value)` dependencies, with the `packages:` table filled
+    /// in. No snapshot here carries a peer suffix, so a key is its own base.
+    fn graph_of(roots: &[(&str, &str)], snapshots: &[(&str, &[(&str, &str)])]) -> Graph {
+        let mut y = String::from("lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n");
+        for (name, version) in roots {
+            y.push_str(&format!(
+                "      '{name}':\n        specifier: '{version}'\n        version: '{version}'\n"
+            ));
+        }
+        y.push_str("packages:\n");
+        for (key, _) in snapshots {
+            y.push_str(&format!(
+                "  '{key}':\n    resolution: {{integrity: sha512-x}}\n"
+            ));
+        }
+        y.push_str("snapshots:\n");
+        for (key, deps) in snapshots {
+            if deps.is_empty() {
+                y.push_str(&format!("  '{key}': {{}}\n"));
+                continue;
+            }
+            y.push_str(&format!("  '{key}':\n    dependencies:\n"));
+            for (name, value) in *deps {
+                y.push_str(&format!("      '{name}': '{value}'\n"));
+            }
+        }
+        let lock: Lockfile = serde_norway::from_str(&y).unwrap();
+        Graph::build(&lock).unwrap()
+    }
+
+    /// `.` depends on `a` and `z`. Through `a`: `c` (depth 1), `shared@2`,
+    /// and a second `z`. Through `z`: `deep@1` and `shared@1`. Through `c`:
+    /// `deep@2`, one level further down.
+    fn hoist_graph() -> Graph {
+        graph_of(
+            &[("a", "1.0.0"), ("z", "1.0.0")],
+            &[
+                (
+                    "a@1.0.0",
+                    &[("c", "1.0.0"), ("shared", "2.0.0"), ("z", "2.0.0")],
+                ),
+                ("z@1.0.0", &[("deep", "1.0.0"), ("shared", "1.0.0")]),
+                ("c@1.0.0", &[("deep", "2.0.0")]),
+                ("z@2.0.0", &[]),
+                ("deep@1.0.0", &[]),
+                ("deep@2.0.0", &[]),
+                ("shared@1.0.0", &[]),
+                ("shared@2.0.0", &[]),
+            ],
+        )
+    }
+
+    /// `hoist_plan` the way `build` calls it for `.` with nothing pruned:
+    /// `.`'s own root link names pre-claimed.
+    fn plan_for_root(graph: &Graph) -> BTreeMap<String, String> {
+        let installed = all_nodes(graph);
+        let preclaimed = installed_root_names(graph, ".", ALL_KINDS, &installed);
+        hoist_plan(graph, &installed, &["."], ALL_KINDS, &preclaimed)
+    }
+
+    fn all_nodes(graph: &Graph) -> BTreeSet<String> {
+        graph.nodes.keys().cloned().collect()
+    }
+
+    #[test]
+    fn a_transitive_dependency_is_hoisted_under_its_alias() {
+        let graph = hoist_graph();
+        assert_eq!(plan_for_root(&graph).get("c"), Some(&"c@1.0.0".to_string()));
+        let t = hoisted_tree(&graph, &all_nodes(&graph), &entries(&[]));
+        assert_eq!(
+            t.links.get(".pnpm/node_modules/c"),
+            Some(&"../c@1.0.0/node_modules/c".to_string())
+        );
+    }
+
+    /// `a` depends on `z@2.0.0`, but `z` is the importer's own name for
+    /// `z@1.0.0`, so the alias is taken before hoisting starts.
+    #[test]
+    fn a_direct_dependency_of_the_importer_is_not_hoisted() {
+        let graph = hoist_graph();
+        let plan = plan_for_root(&graph);
+        assert!(!plan.contains_key("z"), "plan: {plan:?}");
+        assert!(!plan.contains_key("a"), "plan: {plan:?}");
+        let t = hoisted_tree(&graph, &all_nodes(&graph), &entries(&[]));
+        assert!(!t.links.contains_key(".pnpm/node_modules/z"));
+    }
+
+    /// `deep@1` hangs off `z` (depth 0); `deep@2` off `c` (depth 1). `c`
+    /// sorts before `z`, so only depth can make `deep@1` win.
+    #[test]
+    fn the_shallower_of_two_versions_wins() {
+        assert_eq!(
+            plan_for_root(&hoist_graph()).get("deep"),
+            Some(&"deep@1.0.0".to_string())
+        );
+    }
+
+    /// `a` and `z` are both depth 0; `a` sorts first, so its `shared@2`
+    /// wins over `z`'s `shared@1`. Here the package-directory order and the
+    /// snapshot-key order agree; `at_equal_depth_pnpms_directory_order_decides_not_the_key`
+    /// is the test that distinguishes them.
+    #[test]
+    fn at_equal_depth_the_lower_package_directory_wins() {
+        assert_eq!(
+            plan_for_root(&hoist_graph()).get("shared"),
+            Some(&"shared@2.0.0".to_string())
+        );
+    }
+
+    /// `hoist_plan` is `pub`: a key in `installed` that the graph does not
+    /// have is skipped, as `reachable` and `hoist_into` skip it, not indexed.
+    #[test]
+    fn hoist_plan_ignores_an_installed_key_the_graph_does_not_have() {
+        let mut graph = hoist_graph();
+        // `c` now depends on a key the graph has no node for.
+        graph.nodes.remove("deep@2.0.0");
+        let without: BTreeSet<String> = all_nodes(&graph);
+        let mut with = without.clone();
+        with.insert("ghost@1.0.0".to_string());
+        with.insert("deep@2.0.0".to_string());
+        let preclaimed = installed_root_names(&graph, ".", ALL_KINDS, &without);
+        let expected = hoist_plan(&graph, &without, &["."], ALL_KINDS, &preclaimed);
+        assert_eq!(
+            hoist_plan(&graph, &with, &["."], ALL_KINDS, &preclaimed),
+            expected
+        );
+    }
+
+    /// pnpm's node id is the package's directory,
+    /// `<store dir>/node_modules/<name>`, not its snapshot key. The two
+    /// orders disagree when one store directory is a prefix of another:
+    /// `p@1.0.0-rc.1/…` sorts before `p@1.0.0/…` because `-` < `/`, while
+    /// the key `p@1.0.0` sorts before `p@1.0.0-rc.1`.
+    #[test]
+    fn at_equal_depth_pnpms_directory_order_decides_not_the_key() {
+        let graph = graph_of(
+            &[("p", "1.0.0"), ("p-rc", "p@1.0.0-rc.1")],
+            &[
+                ("p@1.0.0", &[("q", "1.0.0")]),
+                ("p@1.0.0-rc.1", &[("q", "2.0.0")]),
+                ("q@1.0.0", &[]),
+                ("q@2.0.0", &[]),
+            ],
+        );
+        assert_eq!(plan_for_root(&graph).get("q"), Some(&"q@2.0.0".to_string()));
+    }
+
+    /// pnpm's walker marks a node visited when its parent's step is
+    /// computed, and finishes one subtree's deeper steps before the next
+    /// sibling's. `k` is two edges from a root through `y`, but `x`'s
+    /// subtree reaches it first, at depth 3, so `s` (depth 2, through `y`)
+    /// outranks it and its `w@2` wins. Shortest distance would put `k` and
+    /// `s` both at depth 2 and pick `k`'s `w@1`.
+    #[test]
+    fn depth_is_the_walkers_visiting_order_not_the_shortest_distance() {
+        let graph = graph_of(
+            &[("r1", "1.0.0"), ("r2", "1.0.0")],
+            &[
+                ("r1@1.0.0", &[("x", "1.0.0")]),
+                ("r2@1.0.0", &[("y", "1.0.0")]),
+                ("x@1.0.0", &[("m", "1.0.0")]),
+                ("m@1.0.0", &[("k", "1.0.0")]),
+                ("y@1.0.0", &[("k", "1.0.0"), ("s", "1.0.0")]),
+                ("k@1.0.0", &[("w", "1.0.0")]),
+                ("s@1.0.0", &[("w", "2.0.0")]),
+                ("w@1.0.0", &[]),
+                ("w@2.0.0", &[]),
+            ],
+        );
+        assert_eq!(plan_for_root(&graph).get("w"), Some(&"w@2.0.0".to_string()));
+    }
+
+    #[test]
+    fn an_npm_alias_is_hoisted_under_the_alias_and_points_at_the_real_name() {
+        let graph = Graph::build(&lockfile()).unwrap();
+        let t = hoisted_tree(&graph, &all_nodes(&graph), &entries(&[]));
+        assert_eq!(
+            t.links.get(".pnpm/node_modules/string-width-cjs"),
+            Some(&"../string-width@4.2.3/node_modules/string-width".to_string())
+        );
+        assert!(!t.links.contains_key(".pnpm/node_modules/string-width"));
+    }
+
+    /// Review Focus 2: `@jridgewell/set-array` occupies two segments under
+    /// `.pnpm/node_modules/`, so its link climbs two levels, not one.
+    #[test]
+    fn a_scoped_alias_climbs_one_level_further() {
+        let graph = Graph::build(&lockfile()).unwrap();
+        let t = hoisted_tree(&graph, &all_nodes(&graph), &entries(&[]));
+        assert_eq!(
+            t.links.get(".pnpm/node_modules/@jridgewell/set-array"),
+            Some(
+                &"../../@jridgewell+set-array@1.2.1/node_modules/@jridgewell/set-array".to_string()
+            )
+        );
+    }
+
+    /// `deep@1` would win the alias, but it is pruned. pnpm 10.21.0 plans
+    /// over the packages it installs, so a skipped package claims nothing
+    /// and the runner-up, `deep@2`, takes the alias. This was checked
+    /// against a real install (design §5.2); the summary in §1.9 said the
+    /// opposite.
+    #[test]
+    fn a_winner_pruned_on_this_platform_hands_the_alias_to_the_runner_up() {
+        let graph = hoist_graph();
+        let mut nodes = all_nodes(&graph);
+        nodes.remove("deep@1.0.0");
+        let t = hoisted_tree(&graph, &nodes, &entries(&[]));
+        assert_eq!(
+            t.links.get(".pnpm/node_modules/deep"),
+            Some(&"../deep@2.0.0/node_modules/deep".to_string())
+        );
+    }
+
+    /// And a pruned package is not walked through: `c@1.0.0`, reachable
+    /// only via `a`, is not hoisted once `a` is gone.
+    #[test]
+    fn a_pruned_package_is_not_walked_through() {
+        let graph = hoist_graph();
+        let mut installed = all_nodes(&graph);
+        installed.remove("a@1.0.0");
+        let preclaimed = installed_root_names(&graph, ".", ALL_KINDS, &installed);
+        let plan = hoist_plan(&graph, &installed, &["."], ALL_KINDS, &preclaimed);
+        assert!(!plan.contains_key("c"), "plan: {plan:?}");
+        assert_eq!(plan.get("deep"), Some(&"deep@1.0.0".to_string()));
+    }
+
+    /// `r` depends on `y` and, optionally, on `x`. pnpm walks `y`'s subtree
+    /// first because production edges precede optional ones, so `v` is
+    /// first reached at depth 4 through `y → m → n`, beside `u`, which sorts
+    /// first and wins `w` with `w@2`. Walking `x` first (plain link-name
+    /// order) would reach `v` at depth 3 through `x → p`, and `w@1` would
+    /// win.
+    #[test]
+    fn optional_edges_are_walked_after_production_edges() {
+        let lock: Lockfile = serde_norway::from_str(
+            r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      r: {specifier: 1.0.0, version: 1.0.0}
+packages:
+  r@1.0.0: {resolution: {integrity: sha512-x}}
+  x@1.0.0: {resolution: {integrity: sha512-x}}
+  y@1.0.0: {resolution: {integrity: sha512-x}}
+  m@1.0.0: {resolution: {integrity: sha512-x}}
+  n@1.0.0: {resolution: {integrity: sha512-x}}
+  p@1.0.0: {resolution: {integrity: sha512-x}}
+  u@1.0.0: {resolution: {integrity: sha512-x}}
+  v@1.0.0: {resolution: {integrity: sha512-x}}
+  w@1.0.0: {resolution: {integrity: sha512-x}}
+  w@2.0.0: {resolution: {integrity: sha512-x}}
+snapshots:
+  r@1.0.0:
+    dependencies: {y: 1.0.0}
+    optionalDependencies: {x: 1.0.0}
+  x@1.0.0:
+    dependencies: {p: 1.0.0}
+  y@1.0.0:
+    dependencies: {m: 1.0.0}
+  m@1.0.0:
+    dependencies: {n: 1.0.0}
+  n@1.0.0:
+    dependencies: {u: 1.0.0, v: 1.0.0}
+  p@1.0.0:
+    dependencies: {v: 1.0.0}
+  u@1.0.0:
+    dependencies: {w: 2.0.0}
+  v@1.0.0:
+    dependencies: {w: 1.0.0}
+  w@1.0.0: {}
+  w@2.0.0: {}
+"#,
+        )
+        .unwrap();
+        let graph = Graph::build(&lock).unwrap();
+        assert_eq!(plan_for_root(&graph).get("w"), Some(&"w@2.0.0".to_string()));
+    }
+
+    /// pnpm seeds the claimed set with the root importer's names as written
+    /// but compares aliases lowercased, so a direct dependency with an
+    /// uppercase name is not protected and hoists to itself. The port keeps
+    /// the quirk (design §5.2).
+    #[test]
+    fn an_uppercase_direct_dependency_is_not_protected_from_hoisting() {
+        let graph = graph_of(&[("JSONStream", "1.3.5")], &[("JSONStream@1.3.5", &[])]);
+        assert_eq!(
+            plan_for_root(&graph).get("JSONStream"),
+            Some(&"JSONStream@1.3.5".to_string())
+        );
+    }
+
+    #[test]
+    fn hoisted_bins_are_linked_under_the_hoisted_dot_bin() {
+        let graph = Graph::build(&lockfile()).unwrap();
+        let t = hoisted_tree(
+            &graph,
+            &all_nodes(&graph),
+            &entries(&[("ms@2.1.2", "ms", "bin/ms.js")]),
+        );
+        assert_eq!(
+            t.links.get(".pnpm/node_modules/.bin/ms"),
+            Some(&"../../ms@2.1.2/node_modules/ms/bin/ms.js".to_string())
+        );
+    }
+
+    #[test]
+    fn hoist_false_emits_no_hoisted_directory() {
+        let graph = Graph::build(&lockfile()).unwrap();
+        let t = build_tree(
+            &graph,
+            &all_nodes(&graph),
+            &entries(&[("ms@2.1.2", "ms", "bin/ms.js")]),
+            ".",
+        );
+        let hoisted: Vec<_> = t
+            .links
+            .keys()
+            .filter(|k| k.starts_with(".pnpm/node_modules/"))
+            .collect();
+        assert!(hoisted.is_empty(), "hoisted links: {hoisted:?}");
     }
 
     #[test]
@@ -300,6 +917,44 @@ snapshots:
             t.copies
                 .get(".pnpm/@jridgewell+gen-mapping@0.3.5/node_modules/@jridgewell/gen-mapping"),
             Some(&"@jridgewell/gen-mapping@0.3.5".to_string())
+        );
+    }
+
+    #[test]
+    fn a_peer_instance_is_copied_from_its_package_archive() {
+        let lock: Lockfile = serde_norway::from_str(
+            r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      use-sync-external-store:
+        specifier: 1.2.0
+        version: 1.2.0(react@18.3.1)
+      react:
+        specifier: 18.3.1
+        version: 18.3.1
+packages:
+  use-sync-external-store@1.2.0:
+    resolution: {integrity: sha512-x}
+  react@18.3.1:
+    resolution: {integrity: sha512-x}
+snapshots:
+  use-sync-external-store@1.2.0(react@18.3.1):
+    dependencies:
+      react: 18.3.1
+  react@18.3.1: {}
+"#,
+        )
+        .unwrap();
+        let graph = Graph::build(&lock).unwrap();
+        let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
+        let t = build_tree(&graph, &nodes, &entries(&[]), ".");
+        assert_eq!(
+            t.copies.get(
+                ".pnpm/use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store"
+            ),
+            Some(&"use-sync-external-store@1.2.0".to_string())
         );
     }
 
@@ -351,7 +1006,7 @@ snapshots:
     fn a_direct_dependencys_bin_is_linked_at_the_top_level() {
         let graph = Graph::build(&lockfile()).unwrap();
         let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
-        let t = build(
+        let t = build_tree(
             &graph,
             &nodes,
             &entries(&[("debug@4.3.4", "debug", "bin/debug.js")]),
@@ -369,7 +1024,7 @@ snapshots:
     fn a_transitive_bin_is_linked_inside_the_dependents_store_directory() {
         let graph = Graph::build(&lockfile()).unwrap();
         let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
-        let t = build(
+        let t = build_tree(
             &graph,
             &nodes,
             &entries(&[("ms@2.1.2", "ms", "bin/ms.js")]),
@@ -378,6 +1033,67 @@ snapshots:
         assert_eq!(
             t.links.get(".pnpm/debug@4.3.4/node_modules/.bin/ms"),
             Some(&"../../../ms@2.1.2/node_modules/ms/bin/ms.js".to_string())
+        );
+    }
+
+    /// `a` (a direct dependency) and `.` both depend on a peer-suffixed
+    /// `tool`; the package table is keyed by the bare `tool@1.0.0`.
+    fn peer_suffixed_tool_tree() -> Tree {
+        let lock: Lockfile = serde_norway::from_str(
+            r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: 1.0.0
+        version: 1.0.0
+      tool:
+        specifier: 1.0.0
+        version: 1.0.0(peer@1.0.0)
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-x}
+  tool@1.0.0:
+    resolution: {integrity: sha512-x}
+  peer@1.0.0:
+    resolution: {integrity: sha512-x}
+snapshots:
+  a@1.0.0:
+    dependencies:
+      tool: 1.0.0(peer@1.0.0)
+  tool@1.0.0(peer@1.0.0):
+    dependencies:
+      peer: 1.0.0
+  peer@1.0.0: {}
+"#,
+        )
+        .unwrap();
+        let graph = Graph::build(&lock).unwrap();
+        let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
+        build_tree(
+            &graph,
+            &nodes,
+            &entries(&[("tool@1.0.0", "tool", "cli.js")]),
+            ".",
+        )
+    }
+
+    #[test]
+    fn a_direct_dependency_with_a_peer_suffix_gets_its_top_level_bin() {
+        let tree = peer_suffixed_tool_tree();
+        assert_eq!(
+            tree.links.get(".bin/tool"),
+            Some(&"../.pnpm/tool@1.0.0_peer@1.0.0/node_modules/tool/cli.js".to_string())
+        );
+    }
+
+    #[test]
+    fn a_dependents_bin_directory_links_a_peer_suffixed_dependencys_bin() {
+        let tree = peer_suffixed_tool_tree();
+        assert_eq!(
+            tree.links.get(".pnpm/a@1.0.0/node_modules/.bin/tool"),
+            Some(&"../../../tool@1.0.0_peer@1.0.0/node_modules/tool/cli.js".to_string())
         );
     }
 
@@ -390,7 +1106,7 @@ snapshots:
             .filter(|k| *k != "ms@2.1.2")
             .cloned()
             .collect();
-        let t = build(&graph, &nodes, &entries(&[]), ".");
+        let t = build_tree(&graph, &nodes, &entries(&[]), ".");
         assert!(!t.copies.contains_key(".pnpm/ms@2.1.2/node_modules/ms"));
         assert!(
             !t.links.contains_key(".pnpm/debug@4.3.4/node_modules/ms"),
@@ -412,7 +1128,7 @@ snapshots:
         let graph = Graph::build(&lockfile()).unwrap();
         let mut nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
         nodes.insert("left-pad@1.3.0".to_string());
-        let t = build(&graph, &nodes, &entries(&[]), ".");
+        let t = build_tree(&graph, &nodes, &entries(&[]), ".");
         assert!(!t.copies.values().any(|k| k == "left-pad@1.3.0"));
     }
 
@@ -473,7 +1189,7 @@ snapshots:
     fn a_link_root_gets_no_top_level_link_in_the_tree() {
         let graph = Graph::build(&workspace_lockfile()).unwrap();
         let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
-        let t = build(&graph, &nodes, &entries(&[]), "packages/app");
+        let t = build_tree(&graph, &nodes, &entries(&[]), "packages/app");
         assert!(t.links.contains_key("debug"));
         assert!(!t.links.contains_key("@org/lib"));
     }
