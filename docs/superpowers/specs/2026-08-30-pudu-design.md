@@ -112,11 +112,21 @@ file_name      = "BUCK"
 node_toolchain = "toolchains//:node"          # the Node every generated rule runs under
 package_prefix = "apps/web"                   # optional: path from the Buck cell root to this file's directory
 toolchain_bzl  = "//build/node:toolchains.bzl"  # optional: where pudu.bzl loads NodeToolchainInfo from
+
+[workspace]
+package_target = "pkg"                        # optional: name of the target that provides each workspace package's files
+
+[workspace.targets]
+"packages/lib" = "//packages/lib:dist"        # optional: full label for one importer
 ```
 
 `package_prefix` lets `pudu.toml` sit below the cell root, so a repository with several lockfiles needs no cell per lockfile: every emitted label is `//<package_prefix>/<third_party_dir>:…`, while files are still written relative to `pudu.toml`. When the key is absent the cell root is taken to be the nearest directory at or above `pudu.toml` holding a `.buckconfig` (no prefix if there is none); an explicit value, the empty string included, wins. It obeys the same rules as `third_party_dir`: relative, normalized, no `.` or `..`.
 
 `toolchain_bzl` exists because each generated tree otherwise loads `NodeToolchainInfo` from its own `toolchains.bzl`, giving two trees two distinct provider types that no single toolchain target can satisfy. With it set, `pudu.bzl` loads the provider from that label, and `pudu init --toolchain-bzl` writes neither a local `toolchains.bzl` nor a block in `toolchains/BUCK`.
+
+A workspace package's files come from a Buck target whose default output is the package directory, `package.json` at its top. By default that is `//<importer directory>:pkg`, under the same prefix and lockfile directory as every other label; `package_target` renames the target for every importer and `[workspace.targets]` names a full label for one. A value that is not a Buck label is a config error. A `[workspace.targets]` key that names no importer in the lockfile is reported by `pudu buckify`. The default label's path is normalized as a whole, so a `..` in the lockfile's directory or an importer path is resolved; a path that is absolute or climbs above the cell root has no default label and needs an entry.
+
+pnpm records a dependency between importers in one of two forms. In the **link form** the root reads `version: link:../lib`. With `injectWorkspacePackages: true` pnpm may instead record the package as `file:packages/lib(<peers>)`, a snapshot of its own with a `directory` resolution that names an importer; its default `dedupeInjectedDeps` writes `link:` again when injecting would change nothing, so one lockfile can hold both. pudu treats the injected snapshot as an ordinary node whose files come from the workspace target. For a `link:` it builds the same node itself, per consuming importer, linking each peer the package declares to what it finds by looking up from where it is linked (the linking package's copy, and so on up to the importer's), and refusing the tree when its own, different version of a peer would still be reachable or when two linking packages provide different versions. Details are in the [S5.6a spec](./2026-12-26-pudu-s5.6a-workspaces-design.md).
 
 Platform entries carry **two duties**: the `os` / `cpu` / `libc` values are matched literally against the corresponding npm `packages:` fields to prune optional dependencies (§5), and they are translated into Buck constraint labels to generate `config_setting` targets (§7). Both duties are served by one derived mapping — there is no string-keyed join between config and emitted Buck, which is the failure mode discussed in §7.
 
