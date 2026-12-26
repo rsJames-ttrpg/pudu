@@ -325,8 +325,8 @@ pub struct Edge {
 pub struct Root {
     pub importer: String,           // "." or "packages/server"
     pub link_name: String,
-    // None for link:/file:/workspace: roots, which name another importer
-    // rather than a package (§6.3).
+    // None for link: roots, which name another importer rather than a
+    // package (§6.3).
     pub target: Option<String>,
     pub specifier: String,          // the range as written
     pub kind: RootKind,             // Prod | Dev | Optional
@@ -370,10 +370,14 @@ Every importer contributes one root per entry in `dependencies`,
 `devDependencies`, and `optionalDependencies`, tagged with the originating
 kind. S1 keeps all three; which are reachable is a later stage's filter.
 
-A `link:`/`file:`/`workspace:` specifier resolves to another importer rather
-than a package. S1 records the root with its raw specifier and does not
-attempt to resolve it into a node; workspace linking is S5's problem. It is
-noted here so the fixture exists and the shape is not a surprise later.
+A root whose lockfile `version` is `link:<path>` names another importer rather
+than a package. S1 records the root with its raw specifier and a `None`
+target, plus `link`, the importer key the path resolves to (`None` when it is
+not an importer); placing it is S5.6's problem. A `file:` version is not an
+importer: a `file:` tarball is a package with its own snapshot, and an
+injected workspace package (`file:<dir>` whose `packages:` entry has a
+`directory` resolution naming an importer) is a node marked with that
+importer. Only `link:` leaves `target` empty.
 
 ---
 

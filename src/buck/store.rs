@@ -117,9 +117,9 @@ fn reachable(
 
 /// The top-level link names `build` cannot place for this importer.
 ///
-/// A `link:`, `file:` or `workspace:` root names another importer rather than
-/// a registry package, so its `Root::target` is `None` and there is nothing
-/// to point a symlink at. Resolving those is S5.6's job. Until then `build`
+/// A `link:` root names another importer rather than a package, so its
+/// `Root::target` is `None` and there is nothing to point a symlink at (its
+/// `Root::link` names the importer). Placing those is S5.6's job. Until then `build`
 /// simply omits them, which is the branch's defining hazard in miniature: the
 /// tree is missing a top-level entry, `buck2 build` is perfectly green, and
 /// the failure surfaces only when Node runs, as a `MODULE_NOT_FOUND` naming a

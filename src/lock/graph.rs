@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::error::LockError;
 use crate::lock::snapshot_key::SnapshotKey;
-use crate::lock::types::{Lockfile, PackageMeta};
+use crate::lock::types::{Lockfile, PackageMeta, Resolution};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Graph {
@@ -32,6 +32,10 @@ pub struct Node {
     pub meta: PackageMeta,
     /// Sorted by `link_name` for determinism.
     pub edges: Vec<Edge>,
+    /// `Some(importer key)` when this node is an injected workspace package:
+    /// its resolution is a directory, and that directory is itself an importer.
+    /// Such a node is built from the importer's own sources, never fetched.
+    pub workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -55,11 +59,14 @@ pub enum EdgeKind {
 pub struct Root {
     pub importer: String,
     pub link_name: String,
-    /// `None` for `link:`/`file:`/`workspace:` roots, which resolve to another
-    /// importer rather than a package. S5.6 makes those real; until then S5's
-    /// store layout cannot materialize them, and `buckify` warns about each
-    /// one it drops (see `buck::store::unresolved_links`).
+    /// `None` for `link:` roots, which name another importer rather than a
+    /// package; see `link`. A `file:` or injected `workspace:` root resolves
+    /// to its snapshot like any other.
     pub target: Option<String>,
+    /// For a `link:` root, the importer key it resolves to: the path joined
+    /// to the depending importer's directory and normalized. `None` for every
+    /// other root, and for a `link:` whose path is not an importer.
+    pub link: Option<String>,
     pub specifier: String,
     pub kind: RootKind,
 }
@@ -104,13 +111,38 @@ fn strip_peer_suffix(s: &str) -> &str {
     }
 }
 
-/// True for a specifier that points at another importer rather than a package.
-fn is_link_specifier(specifier: &str, version: &str) -> bool {
-    specifier.starts_with("workspace:")
-        || specifier.starts_with("link:")
-        || specifier.starts_with("file:")
-        || version.starts_with("link:")
-        || version.starts_with("file:")
+/// True for a root whose lockfile version is a `link:` to another importer.
+fn is_link_version(version: &str) -> bool {
+    version.starts_with("link:")
+}
+
+/// Join `relative` onto the importer directory `base` and normalize, without
+/// touching the filesystem. `base` is an importer key (`.` for the root).
+/// The result is an importer key too: `.` for the lockfile directory itself.
+/// `None` when the path climbs above the lockfile directory.
+///
+/// ```text
+/// ("packages/app", "../lib") -> Some("packages/lib")
+/// ("packages/app", "../..")  -> Some(".")
+/// (".", "packages/lib")      -> Some("packages/lib")
+/// ("packages/app", "../../..") -> None
+/// ```
+pub fn normalize_importer_path(base: &str, relative: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in base.split('/').chain(relative.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(parts.join("/"))
+    }
 }
 
 /// Node colours for the iterative DFS.
@@ -230,6 +262,12 @@ impl Graph {
                 }
             })?;
 
+            let workspace = match &meta.resolution {
+                Resolution::Directory { directory, .. } => normalize_importer_path(".", directory)
+                    .filter(|d| lockfile.importers.contains_key(d)),
+                _ => None,
+            };
+
             let target_name = key.target_name();
             if let Some(other) = by_target.get(&target_name) {
                 return Err(LockError::TargetNameCollision {
@@ -283,6 +321,7 @@ impl Graph {
                     optional: entry.optional,
                     meta,
                     edges,
+                    workspace,
                 },
             );
         }
@@ -310,10 +349,15 @@ impl Graph {
             ];
             for (deps, kind) in groups {
                 for (link_name, dep) in deps {
-                    let target = if is_link_specifier(&dep.specifier, &dep.version) {
-                        None
+                    let (target, link) = if is_link_version(&dep.version) {
+                        let link = dep
+                            .version
+                            .strip_prefix("link:")
+                            .and_then(|rel| normalize_importer_path(importer, rel))
+                            .filter(|k| lockfile.importers.contains_key(k));
+                        (None, link)
                     } else {
-                        Some(resolve_edge(link_name, &dep.version))
+                        (Some(resolve_edge(link_name, &dep.version)), None)
                     };
                     if let Some(t) = &target
                         && !nodes.contains_key(t)
@@ -328,6 +372,7 @@ impl Graph {
                         importer: importer.clone(),
                         link_name: link_name.clone(),
                         target,
+                        link,
                         specifier: dep.specifier.clone(),
                         kind,
                     });
@@ -517,8 +562,138 @@ snapshots: {}
         );
         let r = &g.roots[0];
         assert_eq!(r.link_name, "@fixture/lib");
-        assert!(r.target.is_none(), "a link: root resolves to no node at S1");
+        assert!(r.target.is_none(), "a link: root resolves to no node");
+        assert_eq!(r.link, None, "../lib is not an importer in this lockfile");
         assert_eq!(r.specifier, "workspace:*");
+    }
+
+    const LINK_LOCK: &str = r#"
+lockfileVersion: '9.0'
+importers:
+  packages/app:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: LINK}
+  packages/lib: {}
+packages: {}
+snapshots: {}
+"#;
+
+    #[test]
+    fn a_link_root_records_the_importer_it_names() {
+        let g = build(&LINK_LOCK.replace("LINK", "link:../lib"));
+        let r = g
+            .roots
+            .iter()
+            .find(|r| r.importer == "packages/app")
+            .unwrap();
+        assert_eq!(r.link.as_deref(), Some("packages/lib"));
+        assert_eq!(r.target, None);
+    }
+
+    #[test]
+    fn a_link_to_a_directory_that_is_not_an_importer_records_nothing() {
+        let g = build(&LINK_LOCK.replace("LINK", "link:../../elsewhere"));
+        let r = g
+            .roots
+            .iter()
+            .find(|r| r.importer == "packages/app")
+            .unwrap();
+        assert_eq!(r.link, None);
+        assert_eq!(r.target, None);
+    }
+
+    #[test]
+    fn a_file_tarball_root_resolves_to_its_snapshot() {
+        let g = build(
+            r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      foo: {specifier: 'file:vendor/foo.tgz', version: 'file:vendor/foo.tgz'}
+packages:
+  foo@file:vendor/foo.tgz:
+    resolution: {integrity: sha512-a}
+snapshots:
+  foo@file:vendor/foo.tgz: {}
+"#,
+        );
+        assert_eq!(
+            g.roots[0].target.as_deref(),
+            Some("foo@file:vendor/foo.tgz")
+        );
+        assert_eq!(g.roots[0].link, None);
+    }
+
+    const INJECTED_LOCK: &str = r#"
+lockfileVersion: '9.0'
+importers:
+  packages/app:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: 'file:packages/lib(react@18.3.1)'}
+  packages/lib:
+    dependencies:
+      react: {specifier: 18.3.1, version: 18.3.1}
+packages:
+  lib@file:packages/lib:
+    resolution: {directory: packages/lib, type: directory}
+  react@18.3.1:
+    resolution: {integrity: sha512-r}
+  ms@2.1.2:
+    resolution: {integrity: sha512-m}
+snapshots:
+  'lib@file:packages/lib(react@18.3.1)':
+    dependencies: {ms: 2.1.2, react: 18.3.1}
+  react@18.3.1: {}
+  ms@2.1.2: {}
+"#;
+
+    #[test]
+    fn an_injected_workspace_package_is_a_node_marked_with_its_importer() {
+        let g = build(INJECTED_LOCK);
+        let key = "lib@file:packages/lib(react@18.3.1)";
+        let n = &g.nodes[key];
+        assert_eq!(n.workspace.as_deref(), Some("packages/lib"));
+        assert_eq!(n.target_name, "lib@file+packages+lib_react@18.3.1");
+        let r = g
+            .roots
+            .iter()
+            .find(|r| r.importer == "packages/app")
+            .unwrap();
+        assert_eq!(r.target.as_deref(), Some(key));
+        assert_eq!(r.link, None);
+        assert_eq!(g.nodes["react@18.3.1"].workspace, None);
+    }
+
+    #[test]
+    fn a_directory_package_that_is_not_an_importer_is_not_a_workspace_package() {
+        let g = build(
+            &INJECTED_LOCK
+                .replace("directory: packages/lib", "directory: elsewhere/lib")
+                .replace("file:packages/lib", "file:elsewhere/lib"),
+        );
+        assert_eq!(
+            g.nodes["lib@file:elsewhere/lib(react@18.3.1)"].workspace,
+            None
+        );
+    }
+
+    #[test]
+    fn normalize_importer_path_joins_and_normalizes() {
+        assert_eq!(
+            normalize_importer_path("packages/app", "../lib").as_deref(),
+            Some("packages/lib")
+        );
+        assert_eq!(
+            normalize_importer_path("packages/app", "../..").as_deref(),
+            Some(".")
+        );
+        assert_eq!(
+            normalize_importer_path(".", "packages/lib").as_deref(),
+            Some("packages/lib")
+        );
+        assert_eq!(normalize_importer_path("packages/app", "../../.."), None);
+        assert_eq!(normalize_importer_path(".", ".."), None);
     }
 
     #[test]

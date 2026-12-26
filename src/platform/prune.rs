@@ -186,6 +186,7 @@ mod tests {
             optional: false,
             meta: m,
             edges,
+            workspace: None,
         }
     }
 
