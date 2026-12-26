@@ -26,7 +26,7 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 - **S5.6a — workspace packages.** A package one importer depends on from the same workspace is placed in that importer's `node_modules` tree, from either lockfile form, and checked against a real pnpm install.
 
-**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. The rest of S5.6 (musl, `node_run` hardening, build cost) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. The rest of S5.6 (`node_run` hardening, build cost) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Install
 
@@ -156,7 +156,7 @@ node_run(
 ```
 
 - Each step is a list: the first element names a bin in the tree's `.bin`, the rest are its arguments. Steps run in order in one action, under the toolchain's Node and with no shell, and a non-zero exit fails the build. A bin that is not a Node script is not supported. `env` adds environment variables.
-- `node_modules` is an *execution* dependency, so the tools come from the tree for the machine running the build, whatever platform the result is configured for (see the next section). This relies on the project's execution platform being the build machine's: `.buckconfig` needs `[build] execution_platforms = prelude//platforms:default`, as the fixtures have. `out` must be a relative path inside the working directory (not empty, `.`, absolute, or containing `..`).
+- `node_modules` is an *execution* dependency, so the tools come from the tree for the machine running the build, whatever platform the result is configured for (see the next section). This relies on the project's execution platform being the build machine's: `.buckconfig` needs `[build] execution_platforms = prelude//platforms:default`, as the fixtures other than `04-musl` have (that one needs its own execution platform and default target platform; see its README). `out` must be a relative path inside the working directory (not empty, `.`, absolute, or containing `..`).
 - The steps see a `node_modules` that is a directory of links into the tree. A tool that writes a new entry at the top level of `node_modules` (`node_modules/.cache`, `node_modules/.vite-temp`) writes into scratch, and the cached tree stays untouched. `.bin` and `.pnpm` are linked whole, so a write under `node_modules/.bin/` or `node_modules/.pnpm/`, or inside a package directory, still reaches the tree.
 - `node_run` does not put the tree's `.bin` or the toolchain's Node on `PATH`; a step reaches other tools only through its own first element.
 
@@ -317,9 +317,40 @@ configured_alias(
 )
 ```
 
-`buck2 build //:prod-tree-arm64` builds the arm64 production tree on any host; `//:bundle-arm64` runs the x86_64 esbuild on an x86_64 machine to produce the same JavaScript. For ordinary host builds no flag is needed, provided `.buckconfig` names a default target platform: `[parser] target_platform_detector_spec = target:root//...->prelude//platforms:default` (next to `[build] execution_platforms = prelude//platforms:default`, as the fixtures have). That platform carries the host's `os` and `cpu`, which is what each tree's `select()` tests; without it a build has no configured target platform and the no-default `select()` fails.
+`buck2 build //:prod-tree-arm64` builds the arm64 production tree on any host; `//:bundle-arm64` runs the x86_64 esbuild on an x86_64 machine to produce the same JavaScript. For ordinary host builds no flag is needed, provided `.buckconfig` names a default target platform: `[parser] target_platform_detector_spec = target:root//...->prelude//platforms:default` (next to `[build] execution_platforms = prelude//platforms:default`, as the fixtures other than `04-musl` have). That platform carries the host's `os` and `cpu`, which is what each tree's `select()` tests; without it a build has no configured target platform and the no-default `select()` fails.
 
 The default platform carries no libc (`abi`) constraint. If the platforms in `pudu.toml` declare `libc` and their trees differ, the build needs a target platform that also carries the matching `prelude//abi/constraints:...` value (pass `--target-platforms`, or use a `configured_alias` as above). That fixes the target-configured tree only: `node_run` resolves its tree for the execution platform, which must also carry constraints matching one arm, so it needs a project-defined execution platform with the host's `os`, `cpu` and the matching `abi` constraint named in `[build] execution_platforms` in place of `prelude//platforms:default`, which carries no `abi` value (TD-S5.5-15). Two platforms in `pudu.toml` that pudu cannot tell apart in `select()` are rejected by `pudu config check`.
+
+For a glibc build machine, the execution platform and the line that names it look like this (the full working setup is `tests/fixtures/buck/04-musl`):
+
+```python
+# platforms/BUCK
+load("@prelude//platforms:defs.bzl", "execution_platform", "host_configuration")
+
+config_setting(
+    name = "linux-gnu",
+    constraint_values = [
+        "prelude//abi/constraints:gnu",
+        "prelude//os/constraints:linux",
+    ],
+)
+
+execution_platform(
+    name = "host-gnu",
+    cpu_configuration = host_configuration.cpu,
+    os_configuration = ":linux-gnu",
+    use_windows_path_separators = False,
+    visibility = ["PUBLIC"],
+)
+```
+
+```ini
+# .buckconfig
+[build]
+execution_platforms = root//platforms:host-gnu
+```
+
+pnpm run against the public registry records no `libc` for the gnu and musl variants of a package, so with such a lockfile a glibc and a musl platform share one tree holding both variants, and need none of this wiring. The split by libc arises only when the lockfile carries `libc`, as it does when a registry serves full package metadata.
 
 ### Platforms
 
@@ -333,7 +364,7 @@ npm's three platform fields map 1:1 onto constraint settings that already ship i
 
 So pudu selects on the prelude's own constraints and generates the `config_setting` targets that combine them — no invented constraint universe, no wiring file, nothing to paste into your root `PACKAGE`.
 
-Because `prelude//platforms:default` already sets `os` and `cpu` from the host, a glibc-only configuration needs **no platform wiring** for host builds, as long as `.buckconfig` makes that the default target platform (`[parser] target_platform_detector_spec = target:root//...->prelude//platforms:default`, as the fixtures have). The `abi` constraint is emitted only when it's actually discriminating — when you've configured two platforms differing solely by libc, i.e. you actually want Alpine.
+Because `prelude//platforms:default` already sets `os` and `cpu` from the host, a glibc-only configuration needs **no platform wiring** for host builds, as long as `.buckconfig` makes that the default target platform (`[parser] target_platform_detector_spec = target:root//...->prelude//platforms:default`, as the fixtures other than `04-musl` have). The `abi` constraint is emitted only when it's actually discriminating — when you've configured two platforms differing solely by libc, i.e. you actually want Alpine.
 
 ## Configuration
 
@@ -384,7 +415,7 @@ In practice this costs little: esbuild, `@swc/core`, sharp, rollup, lightningcss
 
 ## Scope
 
-**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc; musl is partial until S5.6), macOS arm64 (built and run under buck2 in CI), workspaces (one tree per importer, with the workspace packages it depends on placed in it), peer-dependency instances, scoped registries.
+**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 on glibc, with musl trees split from glibc when the lockfile records `libc` (the x64 musl tree is built in CI by cross-configuration from a glibc runner; no musl host is run), macOS arm64 (built and run under buck2 in CI), workspaces (one tree per importer, with the workspace packages it depends on placed in it), peer-dependency instances, scoped registries.
 
 **Not in v1:** Windows; npm/yarn/bun lockfiles; running lifecycle scripts; bundling, TypeScript compilation, or test-runner rules (pudu emits dependency targets, it is not `rules_js`); Bazel output.
 
