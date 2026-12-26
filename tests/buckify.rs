@@ -317,6 +317,41 @@ fn a_vendored_package_no_tree_places_is_left_out_without_complaint() {
     f.cmd().args(["buckify", "--check"]).assert().success();
 }
 
+/// The summary counts the `npm_package` targets in `BUCK`, not the rows of
+/// `packages.toml`, which here includes the unplaced `orphan`.
+#[test]
+fn the_summary_counts_the_package_targets_emitted() {
+    let f = Fixture::new();
+    f.cmd().arg("vendor").assert().success();
+
+    let count_in = |stderr: &[u8]| -> usize {
+        let line = String::from_utf8_lossy(stderr).into_owned();
+        let open = line
+            .rfind('(')
+            .unwrap_or_else(|| panic!("no count: {line}"));
+        line[open + 1..]
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap_or_else(|_| panic!("no count: {line}"))
+    };
+
+    let out = f.cmd().arg("buckify").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let emitted = f.read("BUCK").matches("npm_package(").count();
+    assert_eq!(count_in(&out.stderr), emitted);
+    assert_ne!(
+        f.read("packages.toml").matches("[packages.").count(),
+        emitted,
+        "the fixture must have a row no tree places"
+    );
+
+    let out = f.cmd().args(["buckify", "--check"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(count_in(&out.stderr), emitted);
+}
+
 #[test]
 fn buckify_check_is_stable_with_per_platform_trees() {
     let f = Fixture::new();

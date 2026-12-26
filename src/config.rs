@@ -334,11 +334,13 @@ impl Config {
             .iter()
             .map(|(name, p)| (name, p, constraint_labels(p, &self.platforms)))
             .collect();
+        // Buck sees a set of constraints, so order does not distinguish.
+        let as_set = |labels: &[String]| labels.iter().cloned().collect::<BTreeSet<_>>();
         for (i, (first, first_p, first_labels)) in labelled.iter().enumerate() {
             for (second, second_p, second_labels) in &labelled[i + 1..] {
                 let same_triple = (first_p.os, first_p.cpu, first_p.libc)
                     == (second_p.os, second_p.cpu, second_p.libc);
-                if !same_triple && first_labels == second_labels {
+                if !same_triple && as_set(first_labels) == as_set(second_labels) {
                     errors.push(ConfigError::IndistinguishablePlatforms {
                         first: (*first).clone(),
                         second: (*second).clone(),
@@ -955,6 +957,16 @@ registry_rev = "deadbeef"
         let d = tempdir_with_lockfile();
         let c = cfg(
             "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\nconstraints=[\"//p:one\"]\n[platforms.b]\nos=\"darwin\"\ncpu=\"arm64\"\nconstraints=[\"//p:one\"]\n",
+        );
+        let (errors, _) = c.validate(d.path());
+        assert_eq!(indistinguishable(&errors), vec![("a", "b")], "{errors:?}");
+    }
+
+    #[test]
+    fn reordered_identical_constraints_overrides_are_rejected() {
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\nconstraints=[\"//p:a\", \"//p:b\"]\n[platforms.b]\nos=\"darwin\"\ncpu=\"arm64\"\nconstraints=[\"//p:b\", \"//p:a\"]\n",
         );
         let (errors, _) = c.validate(d.path());
         assert_eq!(indistinguishable(&errors), vec![("a", "b")], "{errors:?}");

@@ -257,18 +257,32 @@ fn hoistable_aliases(
     offered
 }
 
-/// The link destinations one tree must contain, by term. Derived by walking
-/// the graph; see `hoistable_aliases` for the hoisted terms.
-///
-/// Destinations are a set because that is what `Tree::links` is keyed by:
-/// two packages exposing one bin name under one directory write one link.
+/// Where a link to `node` must land: its directory in the store.
+fn store_dir(graph: &Graph, key: &str) -> String {
+    let n = &graph.nodes[key];
+    format!(".pnpm/{}/node_modules/{}", n.target_name, n.name)
+}
+
+/// What one tree must contain, derived by walking the graph.
+struct Expected {
+    /// The link destinations by term; see `hoistable_aliases` for the
+    /// hoisted terms.
+    ///
+    /// Destinations are a set because that is what `Tree::links` is keyed by:
+    /// two packages exposing one bin name under one directory write one link.
+    terms: BTreeMap<&'static str, BTreeSet<String>>,
+    /// Where the sibling and root links must resolve to, by destination.
+    /// Bin and hoisted links are checked for landing in a copy only.
+    lands_at: BTreeMap<String, String>,
+}
+
 fn expected_links(
     graph: &Graph,
     bins: &Bins,
     nodes: &BTreeSet<String>,
     importer: &str,
     kinds: &[RootKind],
-) -> BTreeMap<&'static str, BTreeSet<String>> {
+) -> Expected {
     let roots: Vec<_> = graph
         .roots
         .iter()
@@ -278,6 +292,7 @@ fn expected_links(
     let reachable = reach(graph, nodes, direct, kinds);
 
     let mut terms: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    let mut lands_at: BTreeMap<String, String> = BTreeMap::new();
     let mut add = |term: &'static str, dest: String| {
         terms.entry(term).or_default().insert(dest);
     };
@@ -289,10 +304,9 @@ fn expected_links(
             if !walks(kinds, e.kind) || !nodes.contains(&e.target) {
                 continue;
             }
-            add(
-                "sibling",
-                format!(".pnpm/{tn}/node_modules/{}", e.link_name),
-            );
+            let dest = format!(".pnpm/{tn}/node_modules/{}", e.link_name);
+            lands_at.insert(dest.clone(), store_dir(graph, &e.target));
+            add("sibling", dest);
             for bin in bins_of_node(bins, &graph.nodes[&e.target]) {
                 add("sibling bin", format!(".pnpm/{tn}/node_modules/.bin/{bin}"));
             }
@@ -304,6 +318,7 @@ fn expected_links(
         let Some(t) = r.target.as_ref().filter(|t| nodes.contains(*t)) else {
             continue;
         };
+        lands_at.insert(r.link_name.clone(), store_dir(graph, t));
         add("root", r.link_name.clone());
         for bin in bins_of_node(bins, &graph.nodes[t]) {
             add("root bin", format!(".bin/{bin}"));
@@ -333,11 +348,12 @@ fn expected_links(
             add("hoisted bin", format!(".pnpm/node_modules/.bin/{bin}"));
         }
     }
-    terms
+    Expected { terms, lands_at }
 }
 
 /// Sweep one tree: every link must land in a copy, and the links present must
-/// be exactly the links derived from the graph. Returns the links examined.
+/// be exactly the links derived from the graph. Returns the tree and the
+/// number of links examined.
 fn sweep_tree(
     label: &str,
     graph: &Graph,
@@ -346,7 +362,7 @@ fn sweep_tree(
     nodes: &BTreeSet<String>,
     importer: &str,
     kinds: &[RootKind],
-) -> usize {
+) -> (Tree, usize) {
     let spec = TreeSpec {
         importer,
         nodes,
@@ -369,18 +385,12 @@ fn sweep_tree(
         checked += 1;
     }
 
-    let terms = expected_links(graph, bins, nodes, importer, kinds);
+    let Expected { terms, lands_at } = expected_links(graph, bins, nodes, importer, kinds);
+    // The derived hoisted names are already lowercase (pnpm lowercases an
+    // alias before claiming it); the tree's names are compared as emitted, so
+    // a mixed-case hoisted link is a failure here, not something to fold away.
     let expected: BTreeSet<String> = terms.values().flatten().cloned().collect();
-    // pnpm lowercases an alias before claiming it, so two aliases that differ
-    // only in case share one hoisted link; compare those without case.
-    let fold = |d: &str| {
-        if d.starts_with(".pnpm/node_modules/") && !d.starts_with(".pnpm/node_modules/.bin/") {
-            d.to_lowercase()
-        } else {
-            d.to_string()
-        }
-    };
-    let actual: BTreeSet<String> = tree.links.keys().map(|d| fold(d)).collect();
+    let actual: BTreeSet<String> = tree.links.keys().cloned().collect();
     let missing: Vec<_> = expected.difference(&actual).collect();
     let extra: Vec<_> = actual.difference(&expected).collect();
     let counts: Vec<String> = terms
@@ -394,6 +404,15 @@ fn sweep_tree(
         missing.len(),
         extra.len(),
     );
+    for (dest, want) in &lands_at {
+        let target = &tree.links[dest];
+        let got = resolve(dest, target).expect("checked above");
+        assert_eq!(
+            &got, want,
+            "{label}/{importer}: link {dest} -> {target} lands at {got}, \
+             but the graph says it must land at {want}"
+        );
+    }
     assert_eq!(
         checked,
         expected.len(),
@@ -401,7 +420,7 @@ fn sweep_tree(
          but {} are derived from the graph",
         expected.len(),
     );
-    checked
+    (tree, checked)
 }
 
 fn importers_of(graph: &Graph) -> BTreeSet<String> {
@@ -421,7 +440,7 @@ fn no_link_target_is_missing_from_the_copies_map() {
     let mut hoisted = 0usize;
     for importer in importers_of(&graph) {
         for kinds in [&FULL[..], &PROD[..]] {
-            checked += sweep_tree(
+            let (tree, n) = sweep_tree(
                 "01-pure-js",
                 &graph,
                 &entries,
@@ -430,20 +449,12 @@ fn no_link_target_is_missing_from_the_copies_map() {
                 &importer,
                 kinds,
             );
-            hoisted += store::build(
-                &graph,
-                &entries,
-                &TreeSpec {
-                    importer: &importer,
-                    nodes: &all,
-                    kinds,
-                    hoist: true,
-                },
-            )
-            .links
-            .keys()
-            .filter(|k| k.starts_with(".pnpm/node_modules/"))
-            .count();
+            checked += n;
+            hoisted += tree
+                .links
+                .keys()
+                .filter(|k| k.starts_with(".pnpm/node_modules/"))
+                .count();
         }
     }
     assert!(checked > 0, "the sweep examined no links at all");
@@ -467,7 +478,7 @@ fn no_link_target_is_missing_from_the_copies_map() {
         let mut per_platform = 0usize;
         for importer in &importers {
             for (name, kinds) in [("full", &FULL[..]), ("prod", &PROD[..])] {
-                let n = sweep_tree(
+                let (_, n) = sweep_tree(
                     &format!("{platform}/{name}"),
                     &graph,
                     &entries,
@@ -532,91 +543,71 @@ fn the_derived_hoisted_alias_set_matches_pnpms_own_hoisted_directory() {
     }
 }
 
-/// `tests/fixtures/buck/01-pure-js/third-party/js/toolchains.bzl` is a
-/// hand-copy of what `pudu init` writes. Nothing regenerates it, so without
-/// this the fixture can quietly stop testing the file users actually get.
+/// Which of the two hand-copied files to check.
+#[derive(Clone, Copy)]
+enum Toolchain {
+    Bzl,
+    BuckBlock,
+}
+
+/// A fixture's `toolchains.bzl` and `toolchains/BUCK` are hand-copies of what
+/// `pudu init` writes. Nothing regenerates them, so without this a fixture
+/// can quietly stop testing the files users actually get.
+fn assert_fixture_matches_init(fixture: &str, which: Toolchain) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/buck")
+        .join(fixture);
+    match which {
+        Toolchain::Bzl => {
+            let on_disk = std::fs::read_to_string(dir.join("third-party/js/toolchains.bzl"))
+                .unwrap_or_else(|e| panic!("{fixture}: toolchains.bzl is not readable: {e}"));
+            assert_eq!(
+                on_disk,
+                pudu::cli::init::TOOLCHAINS_BZL,
+                "{fixture}: toolchains.bzl has drifted from init's; re-copy the constant"
+            );
+        }
+        Toolchain::BuckBlock => {
+            let on_disk = std::fs::read_to_string(dir.join("toolchains/BUCK"))
+                .unwrap_or_else(|e| panic!("{fixture}: toolchains/BUCK is not readable: {e}"));
+            let block = pudu::cli::toolchain::managed_block("@root//third-party/js:toolchains.bzl");
+            assert!(
+                on_disk.contains(&block),
+                "{fixture}: toolchains/BUCK has drifted from init's managed block.\n\
+                 expected to contain:\n{block}\nfound:\n{on_disk}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_fixtures_toolchains_bzl_matches_what_init_writes() {
-    let on_disk = std::fs::read_to_string(fixture_dir().join("third-party/js/toolchains.bzl"))
-        .expect("fixture toolchains.bzl is readable");
-    assert_eq!(
-        on_disk,
-        pudu::cli::init::TOOLCHAINS_BZL,
-        "the fixture's toolchains.bzl has drifted from init's; re-copy the constant"
-    );
+    assert_fixture_matches_init("01-pure-js", Toolchain::Bzl);
 }
 
-/// And the fixture's `toolchains/BUCK` carries a hand-copy of the block
-/// `pudu init` appends, for the fixture's own `third-party/js` label.
 #[test]
 fn the_fixtures_toolchains_buck_contains_inits_managed_block() {
-    let on_disk = std::fs::read_to_string(fixture_dir().join("toolchains/BUCK"))
-        .expect("fixture toolchains/BUCK is readable");
-    let block = pudu::cli::toolchain::managed_block("@root//third-party/js:toolchains.bzl");
-    assert!(
-        on_disk.contains(&block),
-        "the fixture's toolchains/BUCK has drifted from init's managed block.\n\
-         expected to contain:\n{block}\nfound:\n{on_disk}"
-    );
+    assert_fixture_matches_init("01-pure-js", Toolchain::BuckBlock);
 }
 
-fn peer_instances_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/03-peer-instances")
-}
-
-/// The peer-instances fixture carries its own hand-copies of the same two
-/// files; they must not drift from init's either.
 #[test]
 fn the_peer_instances_fixtures_toolchains_bzl_matches_what_init_writes() {
-    let on_disk =
-        std::fs::read_to_string(peer_instances_dir().join("third-party/js/toolchains.bzl"))
-            .expect("fixture toolchains.bzl is readable");
-    assert_eq!(
-        on_disk,
-        pudu::cli::init::TOOLCHAINS_BZL,
-        "the fixture's toolchains.bzl has drifted from init's; re-copy the constant"
-    );
+    assert_fixture_matches_init("03-peer-instances", Toolchain::Bzl);
 }
 
 #[test]
 fn the_peer_instances_fixtures_toolchains_buck_contains_inits_managed_block() {
-    let on_disk = std::fs::read_to_string(peer_instances_dir().join("toolchains/BUCK"))
-        .expect("fixture toolchains/BUCK is readable");
-    let block = pudu::cli::toolchain::managed_block("@root//third-party/js:toolchains.bzl");
-    assert!(
-        on_disk.contains(&block),
-        "the fixture's toolchains/BUCK has drifted from init's managed block.\n\
-         expected to contain:\n{block}\nfound:\n{on_disk}"
-    );
+    assert_fixture_matches_init("03-peer-instances", Toolchain::BuckBlock);
 }
 
-fn platform_optional_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/02-platform-optional")
-}
-
-/// And so does the platform-optional fixture.
 #[test]
 fn the_platform_optional_fixtures_toolchains_bzl_matches_what_init_writes() {
-    let on_disk =
-        std::fs::read_to_string(platform_optional_dir().join("third-party/js/toolchains.bzl"))
-            .expect("fixture toolchains.bzl is readable");
-    assert_eq!(
-        on_disk,
-        pudu::cli::init::TOOLCHAINS_BZL,
-        "the fixture's toolchains.bzl has drifted from init's; re-copy the constant"
-    );
+    assert_fixture_matches_init("02-platform-optional", Toolchain::Bzl);
 }
 
 #[test]
 fn the_platform_optional_fixtures_toolchains_buck_contains_inits_managed_block() {
-    let on_disk = std::fs::read_to_string(platform_optional_dir().join("toolchains/BUCK"))
-        .expect("fixture toolchains/BUCK is readable");
-    let block = pudu::cli::toolchain::managed_block("@root//third-party/js:toolchains.bzl");
-    assert!(
-        on_disk.contains(&block),
-        "the fixture's toolchains/BUCK has drifted from init's managed block.\n\
-         expected to contain:\n{block}\nfound:\n{on_disk}"
-    );
+    assert_fixture_matches_init("02-platform-optional", Toolchain::BuckBlock);
 }
 
 #[cfg(test)]

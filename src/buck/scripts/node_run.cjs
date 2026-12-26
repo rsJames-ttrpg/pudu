@@ -9,14 +9,42 @@ const str = (v) => (Array.isArray(v) ? v.join("") : v);
 
 class StepError extends Error {}
 
-// The working directory is scratch, never the tree and never an output: a
-// fresh directory under `scratch` (or the action's temp directory), removed
-// afterwards, so the action declares exactly one output.
+// `out` is a path inside the working directory. Anything else (empty, `.`,
+// absolute, or with a `..` segment) would copy the whole working directory or
+// something outside it, so it is refused before anything is created or run.
+const out = manifest.out;
+if (
+  typeof out !== "string" ||
+  out === "" ||
+  path.isAbsolute(out) ||
+  path.normalize(out) === "." ||
+  out.split(/[\\/]/).includes("..")
+) {
+  console.error(
+    `node_run: \`out\` must be a relative path inside the working directory ` +
+      `(not \`.\`, and no \`..\` segment), got \`${out}\``,
+  );
+  process.exit(1);
+}
+
+// The working directory is scratch, never the tree and never an output, and
+// is removed afterwards, so the action declares exactly one output. Under
+// Buck's `BUCK_SCRATCH_PATH` it has a fixed name, so a tool that embeds its
+// working directory in its output produces the same bytes on every rebuild;
+// Buck gives each action its own scratch path, so nothing else uses the name.
+// Under `scratch` (or the temp directory) it is a fresh unique directory.
 const scratchRoot = manifest.scratch
   ? str(manifest.scratch)
   : process.env.BUCK_SCRATCH_PATH || os.tmpdir();
 fs.mkdirSync(scratchRoot, { recursive: true });
-const work = fs.mkdtempSync(path.join(path.resolve(scratchRoot), "node_run-"));
+let work;
+if (!manifest.scratch && process.env.BUCK_SCRATCH_PATH) {
+  work = path.join(path.resolve(scratchRoot), "work");
+  fs.rmSync(work, { recursive: true, force: true });
+  fs.mkdirSync(work);
+} else {
+  work = fs.mkdtempSync(path.join(path.resolve(scratchRoot), "node_run-"));
+}
 
 // `node_modules` is a real directory of links, one per top-level entry of the
 // tree; a scope directory gets one level more, and `.bin` and `.pnpm` are
@@ -84,7 +112,7 @@ try {
   const env = { ...process.env, ...manifest.env };
   manifest.steps.forEach((step, i) => runStep(step, i, nodeModules, env));
 
-  const produced = path.join(work, manifest.out);
+  const produced = path.join(work, out);
   if (!fs.existsSync(produced)) {
     throw new StepError(
       `node_run: the steps finished but did not produce \`out\` = ${manifest.out} ` +
