@@ -364,6 +364,29 @@ pub enum WorkspaceError {
         package_version: String,
     },
 
+    #[error(
+        "in the tree of `{importer}`, the workspace package `{package}` would get its peer \
+         `{peer}` from more than one place: {}",
+        shown_providers(.providers)
+    )]
+    #[diagnostic(
+        code(pudu::workspace::peer_providers_disagree),
+        help(
+            "pudu places one copy of a workspace package in a tree, so each of its peers can \
+             have one version there. Either make the versions agree, or set \
+             `injectWorkspacePackages: true` in `pnpm-workspace.yaml` and run `pnpm install` \
+             again"
+        )
+    )]
+    PeerProvidersDisagree {
+        /// The tree's importer.
+        importer: String,
+        package: String,
+        peer: String,
+        /// `(importer that provides it, version)`, one per version.
+        providers: Vec<(String, String)>,
+    },
+
     #[error("no `package.json` was read for the workspace package `{importer}`")]
     #[diagnostic(
         code(pudu::workspace::missing_manifest),
@@ -388,6 +411,15 @@ pub enum WorkspaceError {
         key: String,
         other: String,
     },
+}
+
+/// "`packages/a` provides 1.0.0, `packages/b` provides 2.0.0".
+fn shown_providers(providers: &[(String, String)]) -> String {
+    providers
+        .iter()
+        .map(|(provider, version)| format!("`{provider}` provides {version}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 // --- Lockfile errors -------------------------------------------------------

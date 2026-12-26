@@ -1353,6 +1353,30 @@ fn disagreeing_peers_stop_buckify_and_write_nothing() {
 }
 
 #[test]
+fn a_workspace_peer_nothing_provides_is_warned_about() {
+    // `lib` declares `left-pad` a peer; here `app` does not have it.
+    let f = Fixture::workspace();
+    let lock = workspace_lockfile(Form::Link, "dependencies")
+        .replace("      left-pad: {specifier: 1.3.0, version: 1.3.0}\n", "");
+    f.write_lockfile(&lock);
+    f.write_manifest("packages/lib", LIB_MANIFEST);
+    f.cmd().arg("vendor").assert().success();
+    let stderr = assert_buckified(&f);
+    assert!(
+        stderr.contains(
+            "warning: importer packages/app: workspace package packages/lib declares peer \
+             left-pad, which nothing in this tree provides; it gets no link"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
+    let buck = f.read("BUCK");
+    let tree = tree_body(&buck, "packages_app_node_modules");
+    assert!(!tree.contains("left-pad"), "{tree}");
+    f.cmd().args(["buckify", "--check"]).assert().success();
+}
+
+#[test]
 fn a_missing_workspace_manifest_names_the_file() {
     let f = Fixture::workspace();
     f.write_lockfile(&workspace_lockfile(Form::Link, "dependencies"));

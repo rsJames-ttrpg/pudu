@@ -25,12 +25,13 @@ use pudu::lock::graph::{Graph, RootKind};
 use pudu::lock::parse_lockfile;
 use pudu::packages::{Entry, Loaded};
 use pudu::platform::prune::prune;
-use pudu::workspace::{Manifest, fold, read_manifest, workspace_importers};
+use pudu::workspace::{Manifest, UnlinkedPeer, fold, read_manifest, workspace_importers};
 
 const FIXTURE: &str = "tests/fixtures/buck/05-workspace";
 const PEER_DISAGREEMENT: &str = "tests/fixtures/lock/peer-disagreement";
 const MIXED_FORMS: &str = "tests/fixtures/lock/mixed-forms";
 const SCOPED_DIR: &str = "tests/fixtures/lock/scoped-dir";
+const NESTED_PEER: &str = "tests/fixtures/lock/nested-peer";
 /// The fixture's one platform, as `pudu.toml` names it.
 const PLATFORM: &str = "linux-x64";
 const IMPORTERS: [&str; 4] = [".", "packages/app", "packages/lib", "packages/util"];
@@ -646,6 +647,85 @@ fn workspace_packages_in_a_scoped_directory_are_placed() {
                 "../../ms@2.1.2/node_modules/ms".to_string()
             ),
         ])
+    );
+}
+
+/// A workspace where a workspace package's peer is provided by the package
+/// that links it, not by the tree's importer: app → lib → {mid → ws-util,
+/// ws-util}; lib has `ms` 2.1.2, app `ms` 2.1.3, and ws-util declares `ms`
+/// a peer. `pnpm-lock.yaml` is the link form and `pnpm-lock.injected.yaml`
+/// what pnpm 10.21.0 wrote for the same `package.json` files with
+/// `injectWorkspacePackages: true` and `dedupeInjectedDeps: false`.
+#[test]
+fn a_nested_peer_is_linked_as_pnpm_links_it() {
+    let lock_only_workspace = |lockfile: &str| {
+        let dir = Path::new(NESTED_PEER);
+        let path = dir.join(lockfile);
+        let (lockfile, _) =
+            parse_lockfile(&read(path.to_str().unwrap()), &path).expect("lockfile parses");
+        let graph = Graph::build(&lockfile).expect("graph builds");
+        let manifests = workspace_importers(&graph)
+            .into_iter()
+            .map(|importer| {
+                let manifest = read_manifest(dir, &importer).expect("manifest reads");
+                (importer, manifest)
+            })
+            .collect();
+        Workspace {
+            nodes: graph.nodes.keys().cloned().collect(),
+            graph,
+            manifests,
+            entries: BTreeMap::new(),
+            hoist: true,
+        }
+    };
+    let link = lock_only_workspace("pnpm-lock.yaml");
+    let injected = lock_only_workspace("pnpm-lock.injected.yaml");
+    assert!(link.graph.nodes.values().all(|n| n.workspace.is_none()));
+    assert!(injected.graph.roots.iter().all(|r| r.link.is_none()));
+
+    // ws-util's `ms` is lib's 2.1.2 in app's tree, though app has 2.1.3.
+    let app = link.tree("packages/app", false);
+    assert_eq!(
+        app.links
+            .get(".pnpm/ws-util@file+packages+util/node_modules/ms")
+            .map(String::as_str),
+        Some("../../ms@2.1.2/node_modules/ms")
+    );
+    assert_eq!(
+        app.links.get("ms").map(String::as_str),
+        Some(".pnpm/ms@2.1.3/node_modules/ms")
+    );
+
+    for importer in ["packages/app", "packages/lib"] {
+        for prod in [false, true] {
+            let what = label(importer, prod);
+            assert_eq!(
+                canonical_tree(&link.tree(importer, prod)),
+                canonical_tree(&injected.tree(importer, prod)),
+                "{what}"
+            );
+        }
+    }
+
+    // In mid's own tree nothing provides ws-util's peer. pnpm picks a
+    // version from elsewhere in the workspace (2.1.3 here); pudu links
+    // none and says so (TECH_DEBT TD-S5.6a-14).
+    let folded = fold(&link.graph, "packages/mid", &link.manifests).expect("folds");
+    assert_eq!(
+        folded.unlinked_peers,
+        vec![UnlinkedPeer {
+            package: "packages/util".to_string(),
+            peer: "ms".to_string(),
+        }]
+    );
+    assert_eq!(
+        injected
+            .tree("packages/mid", false)
+            .links
+            .get(".pnpm/ws-util@file+packages+util_ms@2.1.3/node_modules/ms")
+            .map(String::as_str),
+        Some("../../ms@2.1.3/node_modules/ms")
     );
 }
 

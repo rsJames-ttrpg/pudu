@@ -1364,6 +1364,7 @@ snapshots:
                 name: "lib".to_string(),
                 bin: BTreeMap::from([("libcli".to_string(), "cli.js".to_string())]),
                 peer_dependencies: BTreeSet::new(),
+                optional_peers: BTreeSet::new(),
             },
         )]);
         let t = app_tree(INJECTED_LOCK, &manifests);
