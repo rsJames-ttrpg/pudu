@@ -1,0 +1,10 @@
+# The package as a build result: a directory holding the source package.json
+# and an index.js generated here.
+genrule(
+    name = "pkg",
+    srcs = ["package.json"],
+    out = "pkg",
+    cmd = "mkdir -p $OUT && cp $SRCDIR/package.json $OUT/package.json && " +
+          "echo 'module.exports = { message: \"util\" };' > $OUT/index.js",
+    visibility = ["PUBLIC"],
+)

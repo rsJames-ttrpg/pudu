@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances]
+        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 05-workspace]
     env:
       FIXTURE: tests/fixtures/buck/${{ matrix.fixture }}
     steps:
@@ -165,6 +165,22 @@ jobs:
           echo "$out" | grep -qx "peer ok"
           echo "$out" | grep -qx "pngjs ok"
           echo "$out" | grep -qx "hoist ok"
+        working-directory: ${{ env.FIXTURE }}
+      - name: buck2 run (workspace packages in the importer's tree)
+        # app's tree holds lib (assembled from sources by workspace_package)
+        # and ws-util (a genrule's output), reached only through lib. Each
+        # line is a layout property that builds clean and fails only when
+        # Node runs: app loads lib, lib loads ws-util, ms (shared) resolves
+        # to one real path from both, each sees its own semver, react (lib's
+        # peer) resolves from inside lib to app's copy, and lib's bin is
+        # linked into app's .bin. The whole output is compared, in order.
+        if: matrix.fixture == '05-workspace'
+        run: |
+          buck2 build //packages/... //third-party/js:packages_app_node_modules_prod
+          out=$(buck2 run //packages/app:main)
+          echo "$out"
+          want=$(printf '%s\n' "lib ok" "util ok" "shared one copy" "versions ok" "peer ok" "bin ok")
+          test "$out" = "$want"
         working-directory: ${{ env.FIXTURE }}
       # 02-platform-optional: esbuild, a dev dependency with one native package
       # per platform. These builds take no --target-platforms: the fixture's
