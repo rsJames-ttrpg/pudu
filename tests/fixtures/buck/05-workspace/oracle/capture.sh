@@ -22,7 +22,7 @@
 # Listing format, one entry per line, tab-separated, `LC_ALL=C` sorted, after
 # `#` header lines naming the pnpm version and flags:
 #
-#     top    <importer>  <name>   <link target, verbatim>
+#     top    <importer>  <name>   DIR | <link target, verbatim>
 #     bin    <importer>  <bin name>
 #     store  <store dir>/node_modules/<name>  DIR | <link target, verbatim>
 #     hoist  <alias>     <link target, verbatim>
@@ -99,8 +99,11 @@ listing() {
       [ -e "$entry" ] || [ -L "$entry" ] || continue
       name="${entry#"$dir"/}"
       case "$name" in @*/* | [!@]*) ;; *) continue ;; esac
-      [ -L "$entry" ] || continue
-      printf 'top\t%s\t%s\t%s\n' "$importer" "$name" "$(readlink "$entry")"
+      if [ -L "$entry" ]; then
+        printf 'top\t%s\t%s\t%s\n' "$importer" "$name" "$(readlink "$entry")"
+      else
+        printf 'top\t%s\t%s\tDIR\n' "$importer" "$name"
+      fi
     done
     if [ -d "$dir/.bin" ]; then
       for entry in "$dir"/.bin/*; do
