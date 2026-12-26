@@ -1,0 +1,302 @@
+name: Release
+
+# A tag vX.Y.Z publishes an immutable release once all three targets built.
+# A push to main refreshes the rolling pre-release `main` (tag main-latest),
+# each target uploading as soon as it is built. A pull request that touches
+# the release machinery builds and checks the Linux targets and publishes
+# nothing.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/scripts/**
+      - Cargo.toml
+      - Cargo.lock
+
+# One run per ref at a time. On main the newest push wins; a tag or a pull
+# request run is never cut short.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      kind: ${{ steps.plan.outputs.kind }}
+      expected_version: ${{ steps.plan.outputs.expected_version }}
+      build_version: ${{ steps.plan.outputs.build_version }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The whole history, so a tag can be checked against origin/main.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: decide what this run releases
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          CARGO_VERSION=$(awk -F'"' '/^\[/ { pkg = ($0 == "[package]") } pkg && /^version *=/ { print $2; exit }' Cargo.toml)
+          if [[ -z "$CARGO_VERSION" ]]; then
+            echo "::error::no version found in Cargo.toml's [package] table"
+            exit 1
+          fi
+          rc=0
+          git merge-base --is-ancestor "$SHA" origin/main || rc=$?
+          case $rc in
+            0) ON_MAIN=true ;;
+            1) ON_MAIN=false ;;
+            *) echo "::error::could not compare $SHA with origin/main"; exit 1 ;;
+          esac
+          export CARGO_VERSION ON_MAIN
+          bash .github/scripts/release-plan.sh | tee -a "$GITHUB_OUTPUT"
+
+  rolling-prepare:
+    name: prepare the rolling release
+    needs: plan
+    if: github.event_name == 'push' && needs.plan.outputs.kind == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+    steps:
+      - name: empty the release and move main-latest to this commit
+        run: |
+          notes="The newest build of main, from commit $SHA."
+          release_exists=false
+          if gh release view main-latest >/dev/null 2>&1; then
+            release_exists=true
+            gh release view main-latest --json assets --jq '.assets[].name' |
+              while read -r asset; do
+                gh release delete-asset main-latest "$asset" --yes </dev/null
+              done
+          fi
+          # Point the tag at this commit before touching the release, whether
+          # or not either one survived from an earlier run: `gh release
+          # create --target` ignores the target when the tag already exists.
+          if gh api "repos/$GH_REPO/git/ref/tags/main-latest" >/dev/null 2>&1; then
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/main-latest" \
+              -f sha="$SHA" -F force=true >/dev/null
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f ref=refs/tags/main-latest -f sha="$SHA" >/dev/null
+          fi
+          if [[ "$release_exists" == true ]]; then
+            gh release edit main-latest --notes "$notes"
+          else
+            gh release create main-latest --verify-tag --prerelease --title main \
+              --notes "$notes"
+          fi
+          left=$(gh release view main-latest --json assets --jq '.assets | length')
+          if [[ "$left" != 0 ]]; then
+            echo "::error::main-latest still holds $left assets"
+            exit 1
+          fi
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: [plan, rolling-prepare]
+    # rolling-prepare runs only for a push to main. Build after it when it
+    # ran, without it when it was skipped, and never after a failure in
+    # either job or once the run is cancelled (a cancelled main run must not
+    # upload over the newer run's release).
+    if: >-
+      !cancelled()
+      && needs.plan.result == 'success'
+      && (needs.rolling-prepare.result == 'success'
+          || needs.rolling-prepare.result == 'skipped')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      # For the rolling upload only, which runs only for a push to main.
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # The whole matrix is one include list chosen here: a pull request
+        # builds the two Linux targets only, every other run all three. (An
+        # `exclude` cannot do this, since `include` entries are applied after
+        # it and would add the excluded leg straight back.)
+        include: >-
+          ${{ fromJSON(needs.plan.outputs.kind == 'pr'
+          && '[{"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest"},
+               {"target":"aarch64-unknown-linux-musl","os":"ubuntu-24.04-arm"}]'
+          || '[{"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest"},
+               {"target":"aarch64-unknown-linux-musl","os":"ubuntu-24.04-arm"},
+               {"target":"aarch64-apple-darwin","os":"macos-latest"}]') }}
+    env:
+      TARGET: ${{ matrix.target }}
+      BIN: target/${{ matrix.target }}/release/pudu
+      ARCHIVE: pudu-${{ matrix.target }}.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # This job holds contents: write. Keep the token out of .git/config,
+          # where any dependency's build script could read it; the rolling
+          # upload passes it to gh through GH_TOKEN instead.
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: install musl-tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: cargo build --release
+        env:
+          BUILD_VERSION: ${{ needs.plan.outputs.build_version }}
+        run: |
+          # A tagged build reports the plain Cargo version: leave the variable
+          # unset, since an empty value would still override it.
+          if [[ -n "$BUILD_VERSION" ]]; then
+            export PUDU_BUILD_VERSION="$BUILD_VERSION"
+          fi
+          # ring compiles C. For the musl targets cc-rs looks for
+          # <arch>-linux-musl-gcc, which musl-tools does not provide (on the
+          # arm64 runner it has no musl-gcc fallback either), so name
+          # musl-gcc, a native musl compiler on both Linux runners.
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export "CC_${TARGET//-/_}=musl-gcc"
+          fi
+          cargo build --release --locked --target "$TARGET"
+      - name: the binary reports the expected version
+        env:
+          EXPECTED_VERSION: ${{ needs.plan.outputs.expected_version }}
+        run: |
+          actual=$("$BIN" --version)
+          echo "$actual"
+          if [[ "$actual" != "pudu $EXPECTED_VERSION" ]]; then
+            echo "::error::expected 'pudu $EXPECTED_VERSION', got '$actual'"
+            exit 1
+          fi
+      - name: the binary is statically linked
+        if: runner.os == 'Linux'
+        run: |
+          info=$(file "$BIN")
+          echo "$info"
+          case "$info" in
+            *"statically linked"* | *"static-pie linked"*) ;;
+            *) echo "::error::$BIN is not statically linked"; exit 1 ;;
+          esac
+      - name: package
+        env:
+          # Keep macOS tar from adding AppleDouble (._*) entries.
+          COPYFILE_DISABLE: "1"
+        run: |
+          staging=$(mktemp -d)
+          cp "$BIN" "$staging/pudu"
+          cp LICENSE "$staging/LICENSE"
+          tar -czf "$ARCHIVE" -C "$staging" pudu LICENSE
+          tar -tzf "$ARCHIVE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pudu-${{ matrix.target }}
+          path: pudu-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+      - name: upload to the rolling release
+        if: github.event_name == 'push' && needs.plan.outputs.kind == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload main-latest "$ARCHIVE" --clobber
+
+  rolling-checksums:
+    name: checksum the rolling release
+    needs: [plan, rolling-prepare, build]
+    # Runs even if a build failed, over whatever archives the release holds.
+    if: >-
+      !cancelled()
+      && github.event_name == 'push'
+      && needs.plan.outputs.kind == 'main'
+      && needs.rolling-prepare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      LC_ALL: C
+    steps:
+      - name: write SHA256SUMS over the release's archives
+        run: |
+          archives=$(gh release view main-latest --json assets \
+            --jq '.assets[].name | select(startswith("pudu-") and endswith(".tar.gz"))')
+          if [[ -z "$archives" ]]; then
+            echo "::error::main-latest holds no archives; every build failed"
+            exit 1
+          fi
+          mkdir assets
+          cd assets
+          gh release download main-latest --pattern 'pudu-*.tar.gz'
+          sha256sum pudu-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload main-latest SHA256SUMS --clobber
+
+  publish-tag:
+    name: publish the tagged release
+    needs: [plan, build]
+    # Only when every target built.
+    if: >-
+      !cancelled()
+      && github.event_name == 'push'
+      && needs.plan.outputs.kind == 'tag'
+      && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.plan.outputs.release_tag }}
+      LC_ALL: C
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pudu-*
+          path: dist
+          merge-multiple: true
+      - name: create the release with every archive and SHA256SUMS
+        working-directory: dist
+        run: |
+          expected=$(printf '%s\n' \
+            pudu-aarch64-apple-darwin.tar.gz \
+            pudu-aarch64-unknown-linux-musl.tar.gz \
+            pudu-x86_64-unknown-linux-musl.tar.gz)
+          actual=$(printf '%s\n' pudu-*.tar.gz)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::expected the three archives, found: $actual"
+            exit 1
+          fi
+          sha256sum pudu-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$TAG" --verify-tag --generate-notes --title "$TAG" \
+            pudu-*.tar.gz SHA256SUMS
