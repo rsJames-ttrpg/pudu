@@ -182,24 +182,18 @@ fn read_archive(key: &str, bytes: &[u8]) -> Result<Archive, VendorError> {
         .map_err(|e| malformed(format!("cannot read tar entries: {e}")))?
     {
         let mut entry = entry.map_err(|e| malformed(format!("cannot read tar entry: {e}")))?;
-        let entry_type = entry.header().entry_type();
+        let kind = entry.header().entry_type();
         // Metadata entries carry a synthetic name that is not part of the
         // archive's directory tree — `pax_global_header` is the common one,
         // emitted by GNU tar's default pax format and by `git archive`. Skip
         // them before the root check, or a perfectly valid archive is
-        // rejected for having "inconsistent root directories".
-        if !entry_type.is_file() && !entry_type.is_dir() {
+        // rejected for having "inconsistent root directories". Links are
+        // skipped too: the extractor does not write them.
+        if !(kind.is_file() || kind.is_contiguous() || kind.is_dir()) {
             continue;
         }
-        let is_file = entry_type.is_file();
-        let path = entry
-            .path()
-            .map_err(|e| malformed(format!("cannot read entry path: {e}")))?
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        let mut parts = path.splitn(2, '/');
-        let this_root = parts.next().unwrap_or_default();
+        let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        let this_root = path.split('/').next().unwrap_or_default();
         match &root {
             None => root = Some(this_root.to_string()),
             Some(r) if r != this_root => {
@@ -209,13 +203,13 @@ fn read_archive(key: &str, bytes: &[u8]) -> Result<Archive, VendorError> {
             }
             Some(_) => {}
         }
-        let Some(rel) = parts.next().filter(|r| !r.is_empty()) else {
-            continue; // the root directory entry itself
-        };
 
-        if !is_file {
+        // Which entries are files, and what they are called, is the
+        // extractor's rule, so that a bin vendor finds is a file the build
+        // writes.
+        let Some(rel) = file_within(&entry).map_err(malformed)? else {
             continue;
-        }
+        };
         if rel == "package.json" {
             let mut s = String::new();
             entry
@@ -223,7 +217,7 @@ fn read_archive(key: &str, bytes: &[u8]) -> Result<Archive, VendorError> {
                 .map_err(|e| malformed(format!("cannot read package.json: {e}")))?;
             manifest_text = Some(s);
         }
-        entries.push(rel.to_string());
+        entries.push(rel);
     }
 
     let text = manifest_text.ok_or_else(|| VendorError::MissingPackageJson {
@@ -243,17 +237,26 @@ fn read_archive(key: &str, bytes: &[u8]) -> Result<Archive, VendorError> {
     })
 }
 
+/// The files `pudu vendor` sees in an archive: the list its `bin` and
+/// install-script rules read, as paths within the package.
+///
+/// Exposed so the network differential (`tests/vendor_oracle.rs`) can check
+/// it against both `file_list` and what `extract.cjs` writes: a file vendor
+/// sees but the extractor does not is a `.bin` link that dangles.
+pub fn archive_files(bytes: &[u8]) -> Result<BTreeSet<String>, VendorError> {
+    Ok(read_archive("archive", bytes)?
+        .entries
+        .into_iter()
+        .collect())
+}
+
 /// Every regular file in the archive, as a path within the package.
 ///
 /// The Rust half of a differential check against `extract.cjs`, which is what
-/// actually unpacks packages for Buck (spec §3.4): the same rules — regular
-/// files only, the first component dropped whatever it is called, empty and
-/// `.` components ignored, `..` or an absolute remainder an error — read
-/// through the `tar` crate `vendor` uses. Where the two disagree on a real
-/// tarball, one of them misreads the format.
-///
-/// Backslashes are left alone, as the extractor leaves them: on the
-/// platforms pudu builds on they are ordinary filename characters.
+/// actually unpacks packages for Buck (spec §3.4): the extractor's rules (see
+/// `file_within`) read through the `tar` crate `vendor` uses, with none of
+/// vendor's own requirements (one root, a `package.json`). Where the two
+/// disagree on a real tarball, one of them misreads the format.
 pub fn file_list(bytes: &[u8]) -> Result<BTreeSet<String>, VendorError> {
     let malformed = |reason: String| VendorError::MalformedTarball {
         key: "archive".to_string(),
@@ -266,47 +269,56 @@ pub fn file_list(bytes: &[u8]) -> Result<BTreeSet<String>, VendorError> {
         .map_err(|e| malformed(format!("cannot read tar entries: {e}")))?
     {
         let entry = entry.map_err(|e| malformed(format!("cannot read tar entry: {e}")))?;
-        // Regular and contiguous files, as the extractor takes them; an
-        // old-style directory (a regular entry named with a trailing `/`)
-        // is not a file.
-        let kind = entry.header().entry_type();
-        if !(kind.is_file() || kind.is_contiguous()) {
-            continue;
+        if let Some(rel) = file_within(&entry).map_err(malformed)? {
+            files.insert(rel);
         }
-        let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-        if path.ends_with('/') {
-            if entry.size() > 0 {
-                return Err(malformed(format!(
-                    "entry `{path}` is named like a directory but has a body"
-                )));
-            }
-            continue;
-        }
-        let Some((_, rest)) = path.split_once('/') else {
-            return Err(malformed(format!(
-                "entry `{path}` has no directory component to drop"
-            )));
-        };
-        if rest.starts_with('/') {
-            return Err(malformed(format!(
-                "entry `{path}` is absolute once its first component is dropped"
-            )));
-        }
-        let parts: Vec<&str> = rest
-            .split('/')
-            .filter(|p| !p.is_empty() && *p != ".")
-            .collect();
-        if parts.contains(&"..") {
-            return Err(malformed(format!("entry `{path}` escapes the package")));
-        }
-        if parts.is_empty() {
-            return Err(malformed(format!(
-                "entry `{path}` names no file within the package"
-            )));
-        }
-        files.insert(parts.join("/"));
     }
     Ok(files)
+}
+
+/// The path within the package that `extract.cjs` writes `entry` to, or
+/// `None` when it writes no file for it; `Err` is the reason it refuses the
+/// archive.
+///
+/// Regular and contiguous (type `7`) entries are files; an old-style
+/// directory (a regular entry named with a trailing `/`) is not. The first
+/// component is dropped whatever it is called, empty and `.` components are
+/// ignored, and `..` or an absolute remainder is an error. Backslashes are
+/// ordinary filename characters, as they are to the extractor on the
+/// platforms pudu builds on.
+fn file_within<R: Read>(entry: &tar::Entry<'_, R>) -> Result<Option<String>, String> {
+    let kind = entry.header().entry_type();
+    if !(kind.is_file() || kind.is_contiguous()) {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+    if path.ends_with('/') {
+        if entry.size() > 0 {
+            return Err(format!(
+                "entry `{path}` is named like a directory but has a body"
+            ));
+        }
+        return Ok(None);
+    }
+    let Some((_, rest)) = path.split_once('/') else {
+        return Err(format!("entry `{path}` has no directory component to drop"));
+    };
+    if rest.starts_with('/') {
+        return Err(format!(
+            "entry `{path}` is absolute once its first component is dropped"
+        ));
+    }
+    let parts: Vec<&str> = rest
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if parts.contains(&"..") {
+        return Err(format!("entry `{path}` escapes the package"));
+    }
+    if parts.is_empty() {
+        return Err(format!("entry `{path}` names no file within the package"));
+    }
+    Ok(Some(parts.join("/")))
 }
 
 /// pnpm's rule, from `@pnpm/building.pkg-requires-build`: install scripts, a
@@ -590,6 +602,103 @@ mod tests {
         let err = file_list(&bytes).unwrap_err();
         assert!(
             matches!(&err, VendorError::MalformedTarball { reason, .. } if reason.contains("package/lib/")),
+            "{err:?}"
+        );
+    }
+
+    /// Inspect a `typed_tarball`: the bin map, and the file list vendor
+    /// read, which must be the one `file_list` (and so the extractor) reads.
+    fn inspect_typed(
+        entries: &[(&str, tar::EntryType, &str)],
+    ) -> (BTreeMap<String, String>, BTreeSet<String>) {
+        let bytes = typed_tarball(entries);
+        let i = integrity_of(&bytes);
+        let (v, _) = verify_and_inspect("p@1.0.0", "p", URL, &bytes, &i).unwrap();
+        let seen = archive_files(&bytes).unwrap();
+        assert_eq!(
+            seen,
+            file_list(&bytes).unwrap(),
+            "vendor and the extractor's rules must see the same files"
+        );
+        (v.inspection.bin, seen)
+    }
+
+    const BIN_DIR_MANIFEST: &str = r#"{"name":"p","directories":{"bin":"bin"}}"#;
+
+    #[test]
+    fn vendor_reads_a_contiguous_entry_as_a_file_as_the_extractor_does() {
+        let (bin, seen) = inspect_typed(&[
+            (
+                "package/package.json",
+                tar::EntryType::Regular,
+                BIN_DIR_MANIFEST,
+            ),
+            ("package/bin/cli.js", tar::EntryType::Continuous, "x"),
+        ]);
+        assert!(seen.contains("bin/cli.js"), "{seen:?}");
+        assert_eq!(
+            bin,
+            BTreeMap::from([("cli.js".to_string(), "bin/cli.js".to_string())])
+        );
+    }
+
+    #[test]
+    fn a_backslash_in_an_entry_name_is_part_of_the_file_name() {
+        // The extractor writes `bin\cli.js` as one file at the package root,
+        // so there is no `bin/cli.js` for a `.bin` link to point at.
+        let (bin, seen) = inspect_typed(&[
+            (
+                "package/package.json",
+                tar::EntryType::Regular,
+                BIN_DIR_MANIFEST,
+            ),
+            ("package/bin\\cli.js", tar::EntryType::Regular, "x"),
+        ]);
+        assert!(seen.contains("bin\\cli.js"), "{seen:?}");
+        assert_eq!(bin, BTreeMap::new());
+    }
+
+    #[test]
+    fn vendor_drops_dot_and_empty_components_as_the_extractor_does() {
+        let (bin, seen) = inspect_typed(&[
+            (
+                "package/package.json",
+                tar::EntryType::Regular,
+                BIN_DIR_MANIFEST,
+            ),
+            ("package/./bin//cli.js", tar::EntryType::Regular, "x"),
+        ]);
+        assert!(seen.contains("bin/cli.js"), "{seen:?}");
+        assert_eq!(
+            bin,
+            BTreeMap::from([("cli.js".to_string(), "bin/cli.js".to_string())])
+        );
+    }
+
+    #[test]
+    fn an_old_style_directory_entry_is_not_a_file_to_vendor() {
+        let (bin, seen) = inspect_typed(&[
+            (
+                "package/package.json",
+                tar::EntryType::Regular,
+                BIN_DIR_MANIFEST,
+            ),
+            ("package/bin/", tar::EntryType::Regular, ""),
+        ]);
+        assert_eq!(seen, BTreeSet::from(["package.json".to_string()]));
+        assert_eq!(bin, BTreeMap::new(), "a directory is not a bin");
+    }
+
+    #[test]
+    fn vendor_rejects_an_entry_that_escapes_the_package_as_the_extractor_does() {
+        let bytes = typed_tarball(&[
+            ("package/package.json", tar::EntryType::Regular, "{}"),
+            ("package/../evil.js", tar::EntryType::Regular, "x"),
+        ]);
+        let i = integrity_of(&bytes);
+        let err = verify_and_inspect("p@1.0.0", "p", URL, &bytes, &i).unwrap_err();
+        assert!(
+            matches!(&err, VendorError::MalformedTarball { key, reason } if key == "p@1.0.0" && reason.contains("package/../evil.js")),
             "{err:?}"
         );
     }
