@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerates pnpm-lock.yaml and third-party/js/packages.toml. Needs pnpm
-# 10.21.0, and the pudu binary in $PUDU (default: pudu on PATH).
+# 10.21.0, GNU sed, and the pudu binary in $PUDU (default: pudu on PATH).
 #
 # pnpm run against the public registry records no `libc` for the platform
 # packages, while a registry serving full package metadata does. The two
