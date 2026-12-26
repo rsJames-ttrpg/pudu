@@ -340,10 +340,11 @@ jobs:
         working-directory: ${{ env.FIXTURE }}
 
   buck2-build-macos:
-    name: buck2 build and run on macOS arm64 (02-platform-optional, native)
+    name: buck2 build and run on macOS arm64 (02-platform-optional and 01-pure-js, native)
     runs-on: macos-latest
     env:
       FIXTURE: tests/fixtures/buck/02-platform-optional
+      PURE_JS: tests/fixtures/buck/01-pure-js
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -395,3 +396,21 @@ jobs:
           test -f "$out/bundle.js"
           test "$(node "$out/bundle.js")" = 172800000
         working-directory: ${{ env.FIXTURE }}
+      # 01-pure-js: its trees are plain targets with no select(), so they
+      # build on any host; this is the `buck2 run` of a node_binary on macOS.
+      - name: 01-pure-js, the prelude, buckify and buckify --check
+        run: |
+          cp -r /tmp/buck2src/prelude "$PURE_JS/prelude"
+          cargo run -- -C "$PURE_JS" buckify
+          cargo run -- -C "$PURE_JS" buckify --check
+      - name: 01-pure-js, buck2 build
+        run: buck2 build //third-party/js/...
+        working-directory: ${{ env.PURE_JS }}
+      - name: 01-pure-js, buck2 run (the store must actually resolve)
+        run: |
+          out=$(buck2 run //packages/app:main)
+          echo "$out"
+          echo "$out" | grep -q "hello from pudu"
+          echo "$out" | grep -q "/.pnpm/debug@4.3.4/node_modules/debug/"
+          echo "$out" | grep -q "/.pnpm/ms@2.1.2/node_modules/ms/"
+        working-directory: ${{ env.PURE_JS }}
