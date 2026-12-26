@@ -141,23 +141,37 @@ pub fn generate(
     trees: &BTreeMap<emit::TreeId, BTreeMap<String, store::Tree>>,
     labels: &Labels,
 ) -> Result<Generated, BuckError> {
-    use crate::config::LabelError;
     let label = crate::config::package_label(labels.package_prefix, labels.third_party_dir)
-        .map_err(|e| match e {
-            LabelError::Prefix(reason) => BuckError::UnusablePackagePrefix {
-                path: labels.package_prefix.to_path_buf(),
-                reason,
-            },
-            LabelError::ThirdPartyDir(reason) => BuckError::UnusableThirdPartyDir {
-                path: labels.third_party_dir.to_path_buf(),
-                reason,
-            },
-        })?;
+        .map_err(|e| label_error(e, labels.package_prefix, labels.third_party_dir))?;
     Ok(Generated {
         buck: emit::render(entries, trees, &label, labels.workspace_targets)?,
         bzl: bzl::render(labels.node_toolchain, labels.toolchain_bzl),
         config: config::render(platforms),
     })
+}
+
+/// The `BuckError` for a label that could not be formed from `pudu.toml`'s
+/// `package_prefix` and `third_party_dir` (or, for a workspace target, the
+/// importer key).
+pub(crate) fn label_error(
+    e: crate::config::LabelError,
+    package_prefix: &Path,
+    third_party_dir: &Path,
+) -> BuckError {
+    use crate::config::LabelError;
+    match e {
+        LabelError::Prefix(reason) => BuckError::UnusablePackagePrefix {
+            path: package_prefix.to_path_buf(),
+            reason,
+        },
+        LabelError::ThirdPartyDir(reason) => BuckError::UnusableThirdPartyDir {
+            path: third_party_dir.to_path_buf(),
+            reason,
+        },
+        LabelError::ImporterOutside(importer) => {
+            BuckError::WorkspacePackageOutsideCell { importer }
+        }
+    }
 }
 
 /// What the generated files need to know about where they sit in the Buck

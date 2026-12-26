@@ -284,6 +284,15 @@ pub enum ConfigError {
         help("use a plain target name such as \"pkg\": not empty, with no `/`, `:` or whitespace")
     )]
     BadWorkspacePackageTarget { name: String },
+
+    #[error("`[workspace.targets]` names `{importer}`, which is not an importer in the lockfile")]
+    #[diagnostic(
+        code(pudu::config::unknown_workspace_importer),
+        help(
+            "a `[workspace.targets]` key is an importer key from `pnpm-lock.yaml`, such as \"packages/lib\"; remove the entry or correct the key"
+        )
+    )]
+    UnknownWorkspaceImporter { importer: String },
 }
 
 /// Non-fatal findings from [`crate::config::Config::validate`].
@@ -790,6 +799,17 @@ pub enum BuckError {
     )]
     MissingWorkspaceTarget { importer: String },
 
+    #[error(
+        "workspace package `{importer}` lies outside the lockfile's directory, so pudu cannot derive its Buck target"
+    )]
+    #[diagnostic(
+        code(pudu::buckify::workspace_package_outside_cell),
+        help(
+            "the default label is `//<package_prefix>/<lockfile directory>/<importer>:<package_target>`, and a `..` in the importer cannot be part of a Buck label. Name this package's target in pudu.toml under `[workspace.targets]`."
+        )
+    )]
+    WorkspacePackageOutsideCell { importer: String },
+
     #[error("cannot write {path}")]
     #[diagnostic(code(pudu::buckify::write_failed))]
     WriteFailed {
@@ -829,7 +849,8 @@ impl BuckError {
             // lockfile; the input is invalid, not pudu.
             BuckError::MissingPackage { .. } => ExitCode::InputInvalid,
             // The label for a workspace package comes from pudu.toml.
-            BuckError::MissingWorkspaceTarget { .. } => ExitCode::InputInvalid,
+            BuckError::MissingWorkspaceTarget { .. }
+            | BuckError::WorkspacePackageOutsideCell { .. } => ExitCode::InputInvalid,
             // An I/O failure mid-write or mid-read is unexpected, like any
             // other I/O failure elsewhere in pudu.
             BuckError::WriteFailed { .. } | BuckError::ReadFailed { .. } => ExitCode::Internal,

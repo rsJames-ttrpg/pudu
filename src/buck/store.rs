@@ -128,21 +128,20 @@ fn reachable(
     seen
 }
 
-/// The top-level link names `build` cannot place for this importer.
+/// The top-level link names `build` cannot place for this importer, even
+/// once its workspace dependencies are folded in.
 ///
-/// A `link:` root names another importer rather than a package, so its
-/// `Root::target` is `None` and there is nothing to point a symlink at (its
-/// `Root::link` names the importer). Placing those is S5.6's job. Until then `build`
-/// simply omits them, which is the branch's defining hazard in miniature: the
-/// tree is missing a top-level entry, `buck2 build` is perfectly green, and
-/// the failure surfaces only when Node runs, as a `MODULE_NOT_FOUND` naming a
-/// first-party package. `buckify` warns on whatever this returns so the
-/// omission is at least said out loud.
+/// That is a `link:` root to a directory that is not an importer in the
+/// lockfile: it has neither a `Root::target` nor a `Root::link`, so there is
+/// nothing to point a symlink at, and `build` omits it. A tree missing a
+/// top-level entry builds green and fails only when Node runs, as a
+/// `MODULE_NOT_FOUND`, so `buckify` warns on whatever this returns. A `link:`
+/// to an importer is not listed: `workspace::fold` gives it a target.
 pub fn unresolved_links(graph: &Graph, importer: &str) -> Vec<String> {
     graph
         .roots
         .iter()
-        .filter(|r| r.importer == importer && r.target.is_none())
+        .filter(|r| r.importer == importer && r.target.is_none() && r.link.is_none())
         .map(|r| r.link_name.clone())
         .collect()
 }
@@ -1164,8 +1163,8 @@ snapshots:
     }
 
     /// A workspace whose importer depends on a sibling importer through
-    /// `link:`. The root carries no snapshot key, so nothing in the tree can
-    /// point at it.
+    /// `link:`, and on a directory that is no importer. Neither root carries
+    /// a snapshot key, so nothing in an unfolded tree can point at it.
     fn workspace_lockfile() -> Lockfile {
         serde_norway::from_str(
             r#"
@@ -1176,6 +1175,9 @@ importers:
       '@org/lib':
         specifier: link:../lib
         version: link:../lib
+      elsewhere:
+        specifier: link:../../elsewhere
+        version: link:../../elsewhere
       debug:
         specifier: 4.3.4
         version: 4.3.4
@@ -1197,14 +1199,14 @@ snapshots:
 
     /// The warning `buckify` prints is only as good as this list: a dropped
     /// `link:` root is a missing top-level symlink, and a missing top-level
-    /// symlink builds clean.
+    /// symlink builds clean. A link to an importer is folded, not dropped.
     #[test]
-    fn a_link_root_is_reported_as_unresolved() {
+    fn only_a_link_to_a_non_importer_is_reported_as_unresolved() {
         let graph = Graph::build(&workspace_lockfile()).unwrap();
         assert_eq!(
             unresolved_links(&graph, "packages/app"),
-            vec!["@org/lib".to_string()],
-            "only the link: root, and it must be named by its link name"
+            vec!["elsewhere".to_string()],
+            "only the link: root naming no importer, by its link name"
         );
     }
 
@@ -1223,6 +1225,7 @@ snapshots:
         let t = build_tree(&graph, &nodes, &entries(&[]), "packages/app");
         assert!(t.links.contains_key("debug"));
         assert!(!t.links.contains_key("@org/lib"));
+        assert!(!t.links.contains_key("elsewhere"));
     }
 
     /// An npm alias is the one case where the directory name under
