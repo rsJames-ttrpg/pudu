@@ -268,6 +268,8 @@ Split into two sub-stages, following muntjac's S7a/S7b precedent — layering is
 
 **Scope:** README as canonical entry point. The 60-second demo wired as a CI fixture. Cargo metadata polish. Release workflow. `cargo publish --dry-run` gate. v0.1.0 tag. Launch post drafted.
 
+**Landed early:** the release workflow and its prebuilt binaries (Linux x86_64 and arm64, static; macOS arm64), published to GitHub Releases from version tags and as a rolling `main` pre-release. See [`2026-12-26-pudu-release-workflow-design.md`](./2026-12-26-pudu-release-workflow-design.md). crates.io publishing (the `cargo publish --dry-run` gate and the publish itself) and the launch items stay in this stage.
+
 **Exit criteria:**
 - The README quickstart passes as a CI test on all three runners.
 - `cargo publish --dry-run` succeeds.
