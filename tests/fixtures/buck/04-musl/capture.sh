@@ -15,7 +15,7 @@ pnpm install --lockfile-only --ignore-scripts
 for pair in 'gnu:glibc' 'musl:musl'; do
   abi=${pair%%:*}
   libc=${pair##*:}
-  sed -i "/^packages:/,\$ { /^  '@rollup\/rollup-linux-x64-${abi}@4.40.0':/,/^$/ s/^    cpu: \[x64\]\$/&\n    libc: [${libc}]/ }" pnpm-lock.yaml
+  sed -i "/^packages:/,\$ { /^  '@rollup\/rollup-linux-x64-${abi}@4.40.0':/,/^$/ s/^    os: \[linux\]\$/&\n    libc: [${libc}]/ }" pnpm-lock.yaml
 done
 
 if [ "$(grep -c 'libc: \[' pnpm-lock.yaml)" != 2 ]; then

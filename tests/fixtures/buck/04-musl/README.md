@@ -22,5 +22,10 @@ adds two lines, `libc: [glibc]` and `libc: [musl]`, to the two Linux x64
 rollup entries and fails unless exactly two are present. Everything else in
 the lockfile is pnpm's output.
 
+`//:bundle` and `//:bundle-musl` build only on an x86_64 Linux glibc host: the
+execution platform takes the host's CPU and names `os:linux` and `abi:gnu`,
+while both arms of the tree's `select()` require x86_64. The fixture therefore
+belongs only in the x86_64 `buck2-build` job.
+
 With an untouched lockfile (no `libc` lines) pudu cannot tell the binaries
 apart by libc, so the two platforms share one tree holding both binaries.
