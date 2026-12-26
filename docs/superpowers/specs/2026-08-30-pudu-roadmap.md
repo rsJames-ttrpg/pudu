@@ -194,10 +194,12 @@ Debt filed: TD-S5.5-01 … TD-S5.5-14 in [`../TECH_DEBT.md`](../TECH_DEBT.md).
 
 ### S5.6 — Workspaces, musl, and the remaining platforms
 
+S5.6 is split into five pieces, each with its own spec and pull request: workspaces (S5.6a, done: [spec](./2026-12-26-pudu-s5.6a-workspaces-design.md)), CI coverage, musl, `node_run` hardening, and build cost.
+
 **Scope:** What S5.5 left out because neither real project needed it.
 
-- `05-workspace`: one `node_modules_tree` per importer over a shared store, including a `link:` dependency between importers. `Root::target` is `None` for `link:` roots today (TD-S1-04), and a `file:` tarball specifier is mistaken for an importer link.
-- Per-importer hoisting checked against pnpm's workspace-wide hoist (a filed S5.5 row).
+- **Done in S5.6a:** `05-workspace`: one `node_modules_tree` per importer over a shared store, including a `link:` dependency between importers. (`link:` roots had no target and a `file:` tarball specifier was mistaken for an importer link; TD-S1-04, closed.)
+- **Done in S5.6a:** per-importer hoisting checked against pnpm's workspace-wide hoist (TD-S5.5-01, closed; the one case it does not cover is in the S5.6a rows).
 - `04-musl`: a platform pair differing only by libc, emitting the abi constraint on both.
 - macOS arm64 e2e in CI.
 - The remote-execution round trip of an output holding symlinks and hardlinks (TD-S5-01).
@@ -350,7 +352,8 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S4 | [2026-09-01-pudu-s4-buck-emitter-design.md](./2026-09-01-pudu-s4-buck-emitter-design.md) | [2026-09-01-pudu-s4-buck-emitter.md](../plans/2026-09-01-pudu-s4-buck-emitter.md) | ✅ shipped |
 | S5 | [2026-09-10-pudu-s5-store-layout-design.md](./2026-09-10-pudu-s5-store-layout-design.md) | [2026-09-11-pudu-s5-store-layout.md](../plans/2026-09-11-pudu-s5-store-layout.md) | ✅ shipped (14 commits, 447 tests) |
 | S5.5 | [2026-12-25-pudu-s5.5-real-projects-arm64-design.md](./2026-12-25-pudu-s5.5-real-projects-arm64-design.md) | [2026-12-25-pudu-s5.5-real-projects-arm64.md](../plans/2026-12-25-pudu-s5.5-real-projects-arm64.md) | ✅ shipped |
-| S5.6–S9 | (not yet written) | (not yet written) | ⬜ planned |
+| S5.6a | [2026-12-26-pudu-s5.6a-workspaces-design.md](./2026-12-26-pudu-s5.6a-workspaces-design.md) | [2026-12-26-pudu-s5.6a-workspaces.md](../plans/2026-12-26-pudu-s5.6a-workspaces.md) | ✅ done (first of five S5.6 pieces) |
+| S5.6b–S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
 

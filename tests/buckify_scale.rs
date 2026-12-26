@@ -34,6 +34,17 @@ fn buckify_on_the_real_lockfile_is_deterministic() {
     )
     .unwrap();
     std::fs::write(dir.path().join("pudu.toml"), CONFIG).unwrap();
+    // The lockfile's importers depend on each other as workspace packages, so
+    // `buckify` reads their manifests for names and bins.
+    for manifest in [
+        "package.json",
+        "packages/app/package.json",
+        "packages/lib/package.json",
+    ] {
+        let to = dir.path().join(manifest);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(fixture.join(manifest), to).unwrap();
+    }
     let cache = tempfile::tempdir().unwrap();
 
     let out = common::pudu(dir.path())

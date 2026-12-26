@@ -14,3 +14,4 @@ pub mod packages;
 pub mod platform;
 pub mod registry;
 pub mod tarball;
+pub mod workspace;

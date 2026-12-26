@@ -411,7 +411,7 @@ fn resolve_bins(
 ///
 /// pnpm slices from `indexOf('/') + 1`, which for a name with no slash is
 /// `slice(0)` — the whole string.
-fn command_name(raw: &str) -> &str {
+pub(crate) fn command_name(raw: &str) -> &str {
     if raw.starts_with('@') {
         raw.split_once('/').map_or(raw, |(_, rest)| rest)
     } else {
@@ -423,7 +423,7 @@ fn command_name(raw: &str) -> &str {
 /// check: the unreserved set `encodeURIComponent` leaves alone.
 ///
 /// An empty name passes, exactly as it does in JavaScript.
-fn is_url_safe(s: &str) -> bool {
+pub(crate) fn is_url_safe(s: &str) -> bool {
     s.chars().all(|c| {
         c.is_ascii_alphanumeric()
             || matches!(c, '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')')
@@ -435,7 +435,7 @@ fn is_url_safe(s: &str) -> bool {
 ///
 /// A leading `/` is *not* an escape: pnpm joins onto the package path, so
 /// `/etc/passwd` lands inside the package and `is-subdir` accepts it.
-fn contained_path(rel: &str) -> Option<String> {
+pub(crate) fn contained_path(rel: &str) -> Option<String> {
     let mut out: Vec<&str> = Vec::new();
     for part in rel.split('/') {
         match part {

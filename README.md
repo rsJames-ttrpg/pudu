@@ -24,7 +24,9 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 - **S5 — store layout.** One pnpm-shaped `node_modules_tree` per importer, built by a rule pudu writes, plus `node_binary` and `node_test` so `buck2 run` starts Node through it.
 - **S5.5 — real projects, and arm64.** Peer-dependency instances build; packages are unpacked by pudu rather than the prelude's `http_archive`; pnpm's hoisted `.pnpm/node_modules` is reproduced; each importer gets one tree per platform behind a `select()` plus a production-only tree; `node_run` runs build steps against the build machine's tree, so an arm64 image can be built from an x86_64 machine.
 
-**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. S5.6 (workspace `link:` dependencies between importers, musl, macOS e2e) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+- **S5.6a — workspace packages.** A package one importer depends on from the same workspace is placed in that importer's `node_modules` tree, from either lockfile form, and checked against a real pnpm install.
+
+**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. The rest of S5.6 (musl, CI coverage, `node_run` hardening, build cost) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Quickstart
 
@@ -154,6 +156,77 @@ toolchain_bzl = "//build/node:toolchains.bzl"
 
 `pudu.bzl` then loads `NodeToolchainInfo` from that label. `pudu init --toolchain-bzl <label>` records the option, writes no local `toolchains.bzl`, and leaves `toolchains/BUCK` alone: the toolchain target is yours, built on the shared provider.
 
+### Workspace packages
+
+In a pnpm workspace one importer can depend on another: `"lib": "workspace:*"`. pudu places that package in the depending importer's tree, as pnpm does when it injects workspace packages. For `packages/app` depending on `packages/lib`, the tree holds:
+
+```
+node_modules/
+  lib -> .pnpm/lib@file+packages+lib/node_modules/lib
+  .pnpm/
+    lib@file+packages+lib/node_modules/
+      lib/                 the package's files, copied from its Buck target
+      ms -> ../../ms@2.1.3/node_modules/ms
+    ms@2.1.3/node_modules/ms/
+```
+
+- The package sits in the virtual store like any other. It sees its own production and optional dependencies, and not the dependencies of `packages/app`. Its dev dependencies are not in the tree. A package reached through another is placed the same way, to any depth.
+- There is one copy of each third-party package in a tree, shared by the importer and every workspace package in it. A bin the package declares in `package.json` is linked into `.bin` like any other.
+- The package keeps its own tree as an importer. In `packages/app`'s `_prod` tree it appears only if `app` reaches it from a production or optional dependency.
+
+**Where the files come from.** A workspace package's files come from a Buck target in the package's own directory, named `pkg` by default. The default label is `//<package_prefix>/<lockfile directory>/<importer>:<package_target>`, which is `//packages/lib:pkg` when `pudu.toml` and the lockfile are at the cell root. The target's default output is one directory laid out as the package would be published, with `package.json` at its top. `workspace_package` builds that directory from source files, at their paths relative to the package:
+
+```python
+# packages/lib/BUCK
+load("//third-party/js:pudu.bzl", "workspace_package")
+
+workspace_package(
+    name = "pkg",
+    srcs = ["package.json", "index.js", "bin/hello.js"],
+    visibility = ["PUBLIC"],
+)
+```
+
+Any other rule whose default output is such a directory works too, so a package can be a build result:
+
+```python
+# packages/gen/BUCK
+genrule(
+    name = "pkg",
+    srcs = ["package.json"],
+    out = "pkg",
+    cmd = "mkdir -p $OUT && cp $SRCDIR/package.json $OUT/package.json && " +
+          "echo 'module.exports = {};' > $OUT/index.js",
+    visibility = ["PUBLIC"],
+)
+```
+
+The two `[workspace]` keys in `pudu.toml` are optional. `package_target` renames the target for every package; it is a target name, so it cannot be empty or contain `/`, `:` or whitespace. `[workspace.targets]` names a full label for one importer, which a package with a different layout needs; the value must be a Buck target label (`//packages/lib:dist`, `cell//path:name`). The default label's path is normalized, so a `..` in `lockfile_path` or in an importer's path is resolved (`pudu.toml` in `tools/pudu/` with `lockfile_path = "../../pnpm-lock.yaml"` still gives `//packages/lib:pkg`). A package whose path is absolute or climbs above the cell root has no default label: `buckify` fails with `pudu::buckify::workspace_package_outside_cell` unless `[workspace.targets]` names its target:
+
+```toml
+[workspace]
+package_target = "pkg"
+
+[workspace.targets]
+"packages/lib" = "//packages/lib:dist"
+```
+
+pudu cannot check that the target exists. If it does not, Buck reports an unknown target when it builds the tree. A `[workspace.targets]` key that names no importer is an error from `pudu buckify`.
+
+**What pudu reads from the source.** `pudu buckify` reads each package's source `package.json` for `name`, `bin` and `peerDependencies`. A missing or invalid file, or a malformed `bin`, is an error that names the file. If the target is a build result that writes its own `package.json`, keep it in step with the source one: the source file is the one pudu trusts, and `pudu buckify --check` notices a change to it. If the package's target is itself built with a tree that contains the consumer, Buck reports a dependency cycle.
+
+**Two lockfile forms.** pnpm writes a dependency between importers either as `link:../lib` or, with `injectWorkspacePackages: true`, as `file:packages/lib(...)`, a package of its own. pudu supports both, and a lockfile that mixes them: pnpm's default `dedupeInjectedDeps` writes `link:` again where injecting would change nothing, so setting `injectWorkspacePackages: true` alone does not always give the injected form. The injected form is exact, because the lockfile already describes the tree. For `link:`, pudu builds the same package itself. Each peer the package declares in `peerDependencies` is linked to what the package finds by looking up from where it is linked, as pnpm resolves a peer: the copy the linking package has (its own dependency, or its own resolved peer), and past a linking package that has none, up to the importer's own dependency of that name. With nothing found, the package's own production or optional dependency of that name stands.
+
+Three things can go wrong, and `buckify` reports each:
+
+- The package's own, different version of a peer would still be in the tree: `pudu::workspace::peer_disagreement`, and nothing is written.
+- The package is linked from several places that provide different versions of a peer: `pudu::workspace::peer_providers_disagree`, and nothing is written. pnpm would place the package once per version; pudu places it once per tree.
+- Nothing provides the peer: `warning: importer <importer>: workspace package <package> declares peer <name>, which nothing in this tree provides; it gets no link`. The tree is still written. A peer marked optional in `peerDependenciesMeta` is not reported.
+
+For the two errors, either make the versions agree, or set `injectWorkspacePackages: true` and run `pnpm install` again.
+
+A `link:` to a directory that is not an importer in the lockfile is left out of the tree, and `buckify` warns.
+
 ### Several lockfiles in one Buck cell
 
 `pudu.toml` does not have to sit at the cell root. A repository with a lockfile in `apps/web/` and another in `apps/admin/` runs pudu once in each directory, and needs no Buck cell per lockfile:
@@ -252,6 +325,12 @@ hoist = true    # pnpm's .pnpm/node_modules; false emits no hoisted directory
 node_toolchain = "toolchains//:node"            # the Node every generated rule runs under
 # package_prefix = "apps/web"                   # cell root -> this directory; detected when absent
 # toolchain_bzl  = "//build/node:toolchains.bzl"  # shared NodeToolchainInfo; default: this tree's own
+
+[workspace]
+package_target = "pkg"                          # name of the target that provides each workspace package's files
+
+[workspace.targets]
+# "packages/lib" = "//packages/lib:dist"        # full label for one importer
 ```
 
 ## Lifecycle scripts
@@ -262,7 +341,7 @@ In practice this costs little: esbuild, `@swc/core`, sharp, rollup, lightningcss
 
 ## Scope
 
-**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc; musl is partial until S5.6), macOS arm64 (macOS CI is S5.6), workspaces (one tree per importer; `link:` dependencies between importers are S5.6), peer-dependency instances, scoped registries.
+**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc; musl is partial until S5.6), macOS arm64 (macOS CI is S5.6), workspaces (one tree per importer, with the workspace packages it depends on placed in it), peer-dependency instances, scoped registries.
 
 **Not in v1:** Windows; npm/yarn/bun lockfiles; running lifecycle scripts; bundling, TypeScript compilation, or test-runner rules (pudu emits dependency targets, it is not `rules_js`); Bazel output.
 

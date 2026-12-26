@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::lock::graph::{EdgeKind, Graph, Node, RootKind};
 use crate::lock::snapshot_key::target_name;
 use crate::packages::Entry;
+use crate::workspace::Manifest;
 
 /// One importer's store layout.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -32,6 +33,10 @@ pub struct Tree {
     /// `packages.toml` key) whose extracted package is copied there. Several
     /// peer instances of one package share that one extraction.
     pub copies: BTreeMap<String, String>,
+    /// Destination path in the tree → importer key of the workspace package
+    /// placed there. Its files come from that importer's Buck target, not
+    /// from the package table, so it is never also in `copies`.
+    pub workspace_copies: BTreeMap<String, String>,
     /// Destination path in the tree → relative symlink target.
     pub links: BTreeMap<String, String>,
 }
@@ -57,13 +62,21 @@ fn store_path(key: &str, dir: &str) -> String {
 /// The bins a package exposes, as `(bin_name, path_within_the_package)`.
 ///
 /// The package table is keyed `<name>@<version>`, not by snapshot key, so a
-/// peer-suffixed instance looks its bins up by its package's key.
+/// peer-suffixed instance looks its bins up by its package's key. A
+/// workspace package has no row there; its bins come from its manifest, and
+/// one with no manifest has none.
 fn bins_of<'a>(
     entries: &'a BTreeMap<String, Entry>,
+    manifests: &'a BTreeMap<String, Manifest>,
     node: &Node,
 ) -> impl Iterator<Item = (&'a String, &'a String)> {
-    let package = format!("{}@{}", node.name, node.version);
-    entries.get(&package).into_iter().flat_map(|e| e.bin.iter())
+    let bins = match &node.workspace {
+        Some(importer) => manifests.get(importer).map(|m| &m.bin),
+        None => entries
+            .get(&format!("{}@{}", node.name, node.version))
+            .map(|e| &e.bin),
+    };
+    bins.into_iter().flatten()
 }
 
 /// Whether a tree of these root `kinds` follows an edge of this kind.
@@ -115,21 +128,20 @@ fn reachable(
     seen
 }
 
-/// The top-level link names `build` cannot place for this importer.
+/// The top-level link names `build` cannot place for this importer, even
+/// once its workspace dependencies are folded in.
 ///
-/// A `link:`, `file:` or `workspace:` root names another importer rather than
-/// a registry package, so its `Root::target` is `None` and there is nothing
-/// to point a symlink at. Resolving those is S5.6's job. Until then `build`
-/// simply omits them, which is the branch's defining hazard in miniature: the
-/// tree is missing a top-level entry, `buck2 build` is perfectly green, and
-/// the failure surfaces only when Node runs, as a `MODULE_NOT_FOUND` naming a
-/// first-party package. `buckify` warns on whatever this returns so the
-/// omission is at least said out loud.
+/// That is a `link:` root to a directory that is not an importer in the
+/// lockfile: it has neither a `Root::target` nor a `Root::link`, so there is
+/// nothing to point a symlink at, and `build` omits it. A tree missing a
+/// top-level entry builds green and fails only when Node runs, as a
+/// `MODULE_NOT_FOUND`, so `buckify` warns on whatever this returns. A `link:`
+/// to an importer is not listed: `workspace::fold` gives it a target.
 pub fn unresolved_links(graph: &Graph, importer: &str) -> Vec<String> {
     graph
         .roots
         .iter()
-        .filter(|r| r.importer == importer && r.target.is_none())
+        .filter(|r| r.importer == importer && r.target.is_none() && r.link.is_none())
         .map(|r| r.link_name.clone())
         .collect()
 }
@@ -144,6 +156,9 @@ pub struct TreeSpec<'a> {
     pub kinds: &'a [RootKind],
     /// Whether to emit pnpm's hoisted `.pnpm/node_modules` (§5).
     pub hoist: bool,
+    /// Importer key → its `package.json`, for each workspace package a tree
+    /// may place. A workspace package's bins come from here.
+    pub manifests: &'a BTreeMap<String, Manifest>,
 }
 
 /// A node's installed children in pnpm's order: production edges, then
@@ -311,11 +326,13 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
         let Some(node) = graph.nodes.get(key) else {
             continue;
         };
-        let dir = &node.name;
-        tree.copies.insert(
-            store_path(key, dir),
-            format!("{}@{}", node.name, node.version),
-        );
+        let dest = store_path(key, &node.name);
+        match &node.workspace {
+            Some(importer) => tree.workspace_copies.insert(dest, importer.clone()),
+            None => tree
+                .copies
+                .insert(dest, format!("{}@{}", node.name, node.version)),
+        };
 
         for edge in node.edges.iter().filter(|e| follows(spec.kinds, e.kind)) {
             let Some(target) = graph.nodes.get(&edge.target) else {
@@ -342,7 +359,7 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
             // A package's dependencies' bins are visible to it, at
             // `.pnpm/<tn(k)>/node_modules/.bin/`. Three levels below
             // `.pnpm/`: `<tn>`, `node_modules`, `.bin`.
-            for (bin_name, bin_path) in bins_of(entries, target) {
+            for (bin_name, bin_path) in bins_of(entries, spec.manifests, target) {
                 tree.links.insert(
                     format!(".pnpm/{}/node_modules/.bin/{bin_name}", target_name(key)),
                     format!(
@@ -378,7 +395,7 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
 
         // A direct dependency's bins go in the importer's own `.bin/`, one
         // level below the tree root.
-        for (bin_name, bin_path) in bins_of(entries, node) {
+        for (bin_name, bin_path) in bins_of(entries, spec.manifests, node) {
             tree.links.insert(
                 format!(".bin/{bin_name}"),
                 format!("{}{}/{bin_path}", up(1), store_path(key, &node.name)),
@@ -448,9 +465,8 @@ fn hoist_into(
             ),
         );
 
-        // `.pnpm/node_modules/.bin/` is two levels below `.pnpm/`. Bins are
-        // looked up by package key, as the archive is.
-        for (bin_name, bin_path) in bins_of(entries, node) {
+        // `.pnpm/node_modules/.bin/` is two levels below `.pnpm/`.
+        for (bin_name, bin_path) in bins_of(entries, spec.manifests, node) {
             tree.links.insert(
                 format!(".pnpm/node_modules/.bin/{bin_name}"),
                 format!(
@@ -472,6 +488,7 @@ mod tests {
     use crate::lock::Graph;
     use crate::lock::types::Lockfile;
     use crate::packages::Entry;
+    use crate::workspace::Manifest;
 
     /// A lockfile with one importer depending on `debug`, which depends on
     /// `ms`; plus a scoped package depending on a scoped package, and a
@@ -564,6 +581,7 @@ snapshots:
                 nodes,
                 kinds: ALL_KINDS,
                 hoist: false,
+                manifests: &BTreeMap::new(),
             },
         )
     }
@@ -582,6 +600,7 @@ snapshots:
                 nodes,
                 kinds: ALL_KINDS,
                 hoist: true,
+                manifests: &BTreeMap::new(),
             },
         )
     }
@@ -1144,8 +1163,8 @@ snapshots:
     }
 
     /// A workspace whose importer depends on a sibling importer through
-    /// `link:`. The root carries no snapshot key, so nothing in the tree can
-    /// point at it.
+    /// `link:`, and on a directory that is no importer. Neither root carries
+    /// a snapshot key, so nothing in an unfolded tree can point at it.
     fn workspace_lockfile() -> Lockfile {
         serde_norway::from_str(
             r#"
@@ -1156,6 +1175,9 @@ importers:
       '@org/lib':
         specifier: link:../lib
         version: link:../lib
+      elsewhere:
+        specifier: link:../../elsewhere
+        version: link:../../elsewhere
       debug:
         specifier: 4.3.4
         version: 4.3.4
@@ -1177,14 +1199,14 @@ snapshots:
 
     /// The warning `buckify` prints is only as good as this list: a dropped
     /// `link:` root is a missing top-level symlink, and a missing top-level
-    /// symlink builds clean.
+    /// symlink builds clean. A link to an importer is folded, not dropped.
     #[test]
-    fn a_link_root_is_reported_as_unresolved() {
+    fn only_a_link_to_a_non_importer_is_reported_as_unresolved() {
         let graph = Graph::build(&workspace_lockfile()).unwrap();
         assert_eq!(
             unresolved_links(&graph, "packages/app"),
-            vec!["@org/lib".to_string()],
-            "only the link: root, and it must be named by its link name"
+            vec!["elsewhere".to_string()],
+            "only the link: root naming no importer, by its link name"
         );
     }
 
@@ -1203,6 +1225,7 @@ snapshots:
         let t = build_tree(&graph, &nodes, &entries(&[]), "packages/app");
         assert!(t.links.contains_key("debug"));
         assert!(!t.links.contains_key("@org/lib"));
+        assert!(!t.links.contains_key("elsewhere"));
     }
 
     /// An npm alias is the one case where the directory name under
@@ -1227,6 +1250,133 @@ snapshots:
                 .contains_key(".pnpm/has-alias@1.0.0/node_modules/string-width"),
             "the alias must not also appear under the target's own name"
         );
+    }
+
+    /// `packages/app` depends on the injected workspace package
+    /// `packages/lib`, which depends on `ms` and `react`.
+    const INJECTED_LOCK: &str = r#"
+lockfileVersion: '9.0'
+importers:
+  packages/app:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: 'file:packages/lib(react@18.3.1)'}
+  packages/lib:
+    dependencies:
+      react: {specifier: 18.3.1, version: 18.3.1}
+packages:
+  lib@file:packages/lib:
+    resolution: {directory: packages/lib, type: directory}
+  react@18.3.1:
+    resolution: {integrity: sha512-r}
+  ms@2.1.2:
+    resolution: {integrity: sha512-m}
+snapshots:
+  'lib@file:packages/lib(react@18.3.1)':
+    dependencies: {ms: 2.1.2, react: 18.3.1}
+  react@18.3.1: {}
+  ms@2.1.2: {}
+"#;
+
+    /// The same, with the workspace package scoped and peer-free.
+    const SCOPED_INJECTED_LOCK: &str = r#"
+lockfileVersion: '9.0'
+importers:
+  packages/app:
+    dependencies:
+      '@scope/lib': {specifier: 'workspace:*', version: 'file:packages/lib'}
+  packages/lib:
+    dependencies:
+      ms: {specifier: 2.1.2, version: 2.1.2}
+packages:
+  '@scope/lib@file:packages/lib':
+    resolution: {directory: packages/lib, type: directory}
+  ms@2.1.2:
+    resolution: {integrity: sha512-m}
+snapshots:
+  '@scope/lib@file:packages/lib':
+    dependencies: {ms: 2.1.2}
+  ms@2.1.2: {}
+"#;
+
+    /// `packages/app`'s full tree over `lock`, with `manifests`.
+    fn app_tree(lock: &str, manifests: &BTreeMap<String, Manifest>) -> Tree {
+        let lock: Lockfile = serde_norway::from_str(lock).unwrap();
+        let graph = Graph::build(&lock).unwrap();
+        build(
+            &graph,
+            &entries(&[]),
+            &TreeSpec {
+                importer: "packages/app",
+                nodes: &all_nodes(&graph),
+                kinds: ALL_KINDS,
+                hoist: false,
+                manifests,
+            },
+        )
+    }
+
+    #[test]
+    fn a_workspace_package_is_placed_in_the_store_and_linked_from_the_top() {
+        let t = app_tree(INJECTED_LOCK, &BTreeMap::new());
+        let store = ".pnpm/lib@file+packages+lib_react@18.3.1/node_modules/lib";
+        assert_eq!(
+            t.workspace_copies.get(store),
+            Some(&"packages/lib".to_string())
+        );
+        assert!(!t.copies.contains_key(store), "{:?}", t.copies);
+        assert_eq!(t.links.get("lib"), Some(&store.to_string()));
+        assert_eq!(
+            t.links
+                .get(".pnpm/lib@file+packages+lib_react@18.3.1/node_modules/ms"),
+            Some(&"../../ms@2.1.2/node_modules/ms".to_string())
+        );
+        assert_eq!(
+            t.links
+                .get(".pnpm/lib@file+packages+lib_react@18.3.1/node_modules/react"),
+            Some(&"../../react@18.3.1/node_modules/react".to_string())
+        );
+    }
+
+    #[test]
+    fn a_scoped_workspace_package_climbs_one_level_further() {
+        let t = app_tree(SCOPED_INJECTED_LOCK, &BTreeMap::new());
+        let store = ".pnpm/@scope+lib@file+packages+lib/node_modules/@scope/lib";
+        assert_eq!(
+            t.workspace_copies.get(store),
+            Some(&"packages/lib".to_string())
+        );
+        // The sibling link is named `ms`, one segment, so it climbs two
+        // levels as any unscoped sibling does: the depth that matters is the
+        // link's own name, not the name of the package beside it.
+        assert_eq!(
+            t.links
+                .get(".pnpm/@scope+lib@file+packages+lib/node_modules/ms"),
+            Some(&"../../ms@2.1.2/node_modules/ms".to_string())
+        );
+        assert_eq!(t.links.get("@scope/lib"), Some(&format!("../{store}")));
+    }
+
+    #[test]
+    fn a_workspace_packages_bins_come_from_its_manifest() {
+        let manifests = BTreeMap::from([(
+            "packages/lib".to_string(),
+            Manifest {
+                name: "lib".to_string(),
+                bin: BTreeMap::from([("libcli".to_string(), "cli.js".to_string())]),
+                peer_dependencies: BTreeSet::new(),
+                optional_peers: BTreeSet::new(),
+            },
+        )]);
+        let t = app_tree(INJECTED_LOCK, &manifests);
+        assert_eq!(
+            t.links.get(".bin/libcli"),
+            Some(
+                &"../.pnpm/lib@file+packages+lib_react@18.3.1/node_modules/lib/cli.js".to_string()
+            )
+        );
+        // With no manifest entry, it has no bins.
+        let bare = app_tree(INJECTED_LOCK, &BTreeMap::new());
+        assert!(!bare.links.keys().any(|k| k.contains(".bin/")), "{bare:?}");
     }
 
     /// `app` depends on `lib` (production), `tool` (dev) and `fsev`
@@ -1278,6 +1428,7 @@ snapshots:
                 nodes: &all_nodes(graph),
                 kinds,
                 hoist,
+                manifests: &BTreeMap::new(),
             },
         )
     }

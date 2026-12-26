@@ -23,6 +23,7 @@ pub struct Config {
     pub scripts: ScriptsConfig,
     pub buck: BuckConfig,
     pub store: StoreConfig,
+    pub workspace: WorkspaceConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -81,6 +82,15 @@ pub struct StoreConfig {
     pub hoist: bool,
 }
 
+/// Where workspace packages' files come from (design §5.6a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceConfig {
+    /// The name of the target that provides a workspace package's files.
+    pub package_target: String,
+    /// Importer key to full label, overriding the default.
+    pub targets: BTreeMap<String, String>,
+}
+
 // --- Raw (on-disk) shapes -------------------------------------------------
 
 pub(crate) fn default_third_party_dir() -> PathBuf {
@@ -120,6 +130,8 @@ struct RawConfig {
     buck: RawBuck,
     #[serde(default)]
     store: RawStore,
+    #[serde(default)]
+    workspace: RawWorkspace,
 }
 
 // `flatten` collects the scope keys, so `deny_unknown_fields` cannot be used here.
@@ -188,6 +200,28 @@ impl Default for RawBuck {
             node_toolchain: default_node_toolchain(),
             package_prefix: None,
             toolchain_bzl: None,
+        }
+    }
+}
+
+fn default_package_target() -> String {
+    "pkg".to_string()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWorkspace {
+    #[serde(default = "default_package_target")]
+    package_target: String,
+    #[serde(default)]
+    targets: BTreeMap<String, String>,
+}
+
+impl Default for RawWorkspace {
+    fn default() -> Self {
+        Self {
+            package_target: default_package_target(),
+            targets: BTreeMap::new(),
         }
     }
 }
@@ -272,7 +306,69 @@ impl Config {
             store: StoreConfig {
                 hoist: raw.store.hoist,
             },
+            workspace: WorkspaceConfig {
+                package_target: raw.workspace.package_target,
+                targets: raw.workspace.targets,
+            },
         })
+    }
+
+    /// The label of the target that provides `importer`'s files.
+    ///
+    /// A `[workspace.targets]` entry is returned verbatim. Otherwise it is
+    /// `//<package_prefix>/<lockfile dir>/<importer>:<package_target>`, with
+    /// the path normalized as a whole: `tools/pudu` + `../..` +
+    /// `packages/lib` is `//packages/lib`, and the root importer `.` adds
+    /// nothing. A path that is absolute, or that climbs above the cell root
+    /// at any point, has no default: [`LabelError::WorkspaceOutsideCell`].
+    pub(crate) fn workspace_target(
+        &self,
+        package_prefix: &Path,
+        importer: &str,
+    ) -> std::result::Result<String, LabelError> {
+        if let Some(label) = self.workspace.targets.get(importer) {
+            return Ok(label.clone());
+        }
+        let prefix = package_prefix_label(package_prefix).map_err(LabelError::Prefix)?;
+        let lockfile_dir = self.lockfile_path.parent().unwrap_or(Path::new(""));
+        let parts = [Path::new(&prefix), lockfile_dir, Path::new(importer)];
+
+        let mut normalized: Vec<String> = Vec::new();
+        let mut inside = true;
+        for component in parts.iter().flat_map(|part| part.components()) {
+            match component {
+                Component::Normal(name) => normalized.push(name.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                Component::ParentDir => inside &= normalized.pop().is_some(),
+                Component::RootDir | Component::Prefix(_) => inside = false,
+            }
+        }
+        if !inside {
+            // As written, for the message: the three parts, an absolute one
+            // displacing what precedes it.
+            let mut path = String::new();
+            for part in parts.iter().map(|p| p.to_string_lossy()) {
+                if part.is_empty() || part == "." {
+                    continue;
+                }
+                if part.starts_with('/') {
+                    path.clear();
+                }
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(&part);
+            }
+            return Err(LabelError::WorkspaceOutsideCell {
+                importer: importer.to_string(),
+                path,
+            });
+        }
+        Ok(format!(
+            "//{}:{}",
+            normalized.join("/"),
+            self.workspace.package_target
+        ))
     }
 
     /// The path from the Buck cell root to `base_dir`, the directory holding
@@ -435,6 +531,20 @@ impl Config {
             });
         }
 
+        for (importer, label) in &self.workspace.targets {
+            if !is_buck_label(label) {
+                errors.push(ConfigError::BadWorkspaceTarget {
+                    importer: importer.clone(),
+                    label: label.clone(),
+                });
+            }
+        }
+
+        let name = &self.workspace.package_target;
+        if name.is_empty() || name.contains(['/', ':']) || name.contains(char::is_whitespace) {
+            errors.push(ConfigError::BadWorkspacePackageTarget { name: name.clone() });
+        }
+
         if self.fixups.registry != FixupRegistry::None && self.fixups.registry_rev.is_none() {
             warnings.push(ConfigWarning::UnpinnedFixupRegistry);
         }
@@ -516,11 +626,18 @@ pub(crate) fn package_label(
     })
 }
 
-/// Which half of a package label was unusable, with the reason.
+/// Which part of a label was unusable, with the reason.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LabelError {
     Prefix(String),
     ThirdPartyDir(String),
+    /// A workspace package whose default label path, `<package_prefix>/
+    /// <lockfile dir>/<importer>` as written in `path`, is absolute or
+    /// climbs above the cell root.
+    WorkspaceOutsideCell {
+        importer: String,
+        path: String,
+    },
 }
 
 /// `third_party_dir` as a Buck label path, or the reason it cannot be one.
@@ -1267,6 +1384,181 @@ registry_rev = "deadbeef"
             "//a:.bzl",
         ] {
             assert!(!is_bzl_label(bad), "{bad}");
+        }
+    }
+
+    fn workspace_cfg(extra: &str) -> Config {
+        cfg(&format!(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n{extra}"
+        ))
+    }
+
+    #[test]
+    fn the_workspace_target_defaults_to_pkg_in_the_importers_package() {
+        let c = workspace_cfg("");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "packages/lib").unwrap(),
+            "//packages/lib:pkg"
+        );
+    }
+
+    #[test]
+    fn the_root_importer_is_the_cell_root_package() {
+        let c = workspace_cfg("");
+        assert_eq!(c.workspace_target(Path::new(""), ".").unwrap(), "//:pkg");
+    }
+
+    #[test]
+    fn a_package_prefix_and_a_lockfile_directory_lead_the_workspace_label() {
+        let c =
+            cfg("lockfile_path=\"js/pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n");
+        assert_eq!(
+            c.workspace_target(Path::new("apps/web"), "packages/lib")
+                .unwrap(),
+            "//apps/web/js/packages/lib:pkg"
+        );
+        assert_eq!(
+            c.workspace_target(Path::new("apps/web"), ".").unwrap(),
+            "//apps/web/js:pkg"
+        );
+    }
+
+    fn cfg_with_lockfile(lockfile_path: &str) -> Config {
+        cfg(&format!(
+            "lockfile_path=\"{lockfile_path}\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n"
+        ))
+    }
+
+    #[test]
+    fn a_lockfile_directory_that_climbs_is_normalized_into_the_label() {
+        // `pudu.toml` in `tools/pudu/`, the lockfile at the cell root.
+        let c = cfg_with_lockfile("../../pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new("tools/pudu"), "packages/lib")
+                .unwrap(),
+            "//packages/lib:pkg"
+        );
+        assert_eq!(
+            c.workspace_target(Path::new("tools/pudu"), ".").unwrap(),
+            "//:pkg"
+        );
+    }
+
+    #[test]
+    fn an_importer_above_the_lockfile_directory_is_normalized_into_the_label() {
+        let c = cfg_with_lockfile("js/pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "../lib").unwrap(),
+            "//lib:pkg"
+        );
+        assert_eq!(
+            c.workspace_target(Path::new("apps/web"), "../../shared")
+                .unwrap(),
+            "//apps/shared:pkg"
+        );
+    }
+
+    #[test]
+    fn a_workspace_path_that_leaves_the_cell_has_no_default_label() {
+        let outside = |importer: &str, path: &str| {
+            Err(LabelError::WorkspaceOutsideCell {
+                importer: importer.to_string(),
+                path: path.to_string(),
+            })
+        };
+        let c = workspace_cfg("");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "../shared"),
+            outside("../shared", "../shared")
+        );
+        // The lockfile's directory can leave the cell too, with or without
+        // a prefix to climb through.
+        let c = cfg_with_lockfile("../x/pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "packages/lib"),
+            outside("packages/lib", "../x/packages/lib")
+        );
+        let c = cfg_with_lockfile("../../../pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new("tools/pudu"), "packages/lib"),
+            outside("packages/lib", "tools/pudu/../../../packages/lib")
+        );
+        // Climbing out and back in is still out: the cell root's own name
+        // is not pudu's to guess.
+        let c = cfg_with_lockfile("js/pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "../../js/lib"),
+            outside("../../js/lib", "js/../../js/lib")
+        );
+        // An explicit target needs no derivation, so it still stands.
+        let c = workspace_cfg("[workspace.targets]\n\"../shared\" = \"//shared:pkg\"\n");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "../shared").unwrap(),
+            "//shared:pkg"
+        );
+    }
+
+    #[test]
+    fn an_absolute_lockfile_path_has_no_default_workspace_label() {
+        let c = cfg_with_lockfile("/abs/repo/pnpm-lock.yaml");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "packages/lib"),
+            Err(LabelError::WorkspaceOutsideCell {
+                importer: "packages/lib".to_string(),
+                path: "/abs/repo/packages/lib".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn package_target_renames_the_default() {
+        let c = workspace_cfg("[workspace]\npackage_target=\"files\"\n");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "packages/lib").unwrap(),
+            "//packages/lib:files"
+        );
+    }
+
+    #[test]
+    fn a_targets_entry_wins_verbatim() {
+        let c =
+            workspace_cfg("[workspace.targets]\n\"packages/lib\" = \"other//somewhere:thing\"\n");
+        assert_eq!(
+            c.workspace_target(Path::new("apps/web"), "packages/lib")
+                .unwrap(),
+            "other//somewhere:thing"
+        );
+        assert_eq!(
+            c.workspace_target(Path::new(""), "packages/app").unwrap(),
+            "//packages/app:pkg"
+        );
+    }
+
+    #[test]
+    fn a_targets_value_that_is_not_a_label_is_a_config_error() {
+        let d = tempdir_with_lockfile();
+        let c = workspace_cfg("[workspace.targets]\n\"packages/lib\" = \"packages/lib\"\n");
+        let (errors, _) = c.validate(d.path());
+        assert!(
+            errors.iter().any(|e| matches!(e,
+                ConfigError::BadWorkspaceTarget { importer, label }
+                    if importer == "packages/lib" && label == "packages/lib")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn an_unusable_package_target_name_is_a_config_error() {
+        let d = tempdir_with_lockfile();
+        for bad in ["", "a/b", "a:b", "a b"] {
+            let c = workspace_cfg(&format!("[workspace]\npackage_target={bad:?}\n"));
+            let (errors, _) = c.validate(d.path());
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e, ConfigError::BadWorkspacePackageTarget { .. })),
+                "{bad:?}: {errors:?}"
+            );
         }
     }
 }

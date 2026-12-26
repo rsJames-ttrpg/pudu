@@ -397,6 +397,33 @@ node_modules_tree = rule(
     },
 )
 
+def _workspace_package_impl(ctx):
+    """A workspace package's directory, as it would be published.
+
+    Each source sits at its path relative to the package, so `package.json`
+    is at the top when it is listed. `node_modules_tree` copies this directory
+    into the store as it copies an extracted archive; any other rule whose
+    default output is the package directory serves as well, so a package can
+    be a build result instead.
+
+    The files are copies, not symlinks. A symlinked source points out of the
+    tree into the working copy, Node realpaths through it, and a `require`
+    from the package then searches the working copy's `node_modules` rather
+    than the store's.
+    """
+    out = ctx.actions.copied_dir(
+        "package",
+        {src.short_path: src for src in ctx.attrs.srcs},
+    )
+    return [DefaultInfo(default_output = out)]
+
+workspace_package = rule(
+    impl = _workspace_package_impl,
+    attrs = {
+        "srcs": attrs.list(attrs.source(), default = []),
+    },
+)
+
 _BUILD_APP = r'''
 const fs = require("fs");
 const path = require("path");

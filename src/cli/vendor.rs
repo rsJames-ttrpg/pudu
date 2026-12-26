@@ -76,6 +76,11 @@ pub(crate) fn build_plan(
 
     for snapshot_key in matrix.platforms_by_node.keys() {
         let node = &graph.nodes[snapshot_key];
+        // An injected workspace package is built from the importer's own
+        // sources: nothing to fetch, and not an unsupported resolution.
+        if node.workspace.is_some() {
+            continue;
+        }
         let key = format!("{}@{}", node.name, node.version);
         // Peer instances of one package share a tarball, so the first
         // snapshot key to reach a given name@version settles it.
@@ -300,7 +305,7 @@ mod tests {
     use super::*;
     use crate::config::{
         BuckConfig, Config, FixupRegistry, FixupsConfig, Platform, RegistryConfig, ScriptsConfig,
-        StoreConfig,
+        StoreConfig, WorkspaceConfig,
     };
     use crate::lock::graph::{Graph, Node};
     use crate::lock::types::{PackageMeta, Resolution};
@@ -350,6 +355,10 @@ mod tests {
                 toolchain_bzl: None,
             },
             store: StoreConfig { hoist: true },
+            workspace: WorkspaceConfig {
+                package_target: "pkg".to_string(),
+                targets: BTreeMap::new(),
+            },
         }
     }
 
@@ -377,6 +386,7 @@ mod tests {
             optional: false,
             meta: m,
             edges: Vec::new(),
+            workspace: None,
         }
     }
 
@@ -532,6 +542,53 @@ mod tests {
         match as_vendor_error(&err) {
             VendorError::UnsupportedResolution { packages } => {
                 assert_eq!(packages, &["pkg@1.0.0 (directory)".to_string()]);
+            }
+            other => panic!("expected UnsupportedResolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_workspace_package_is_neither_fetched_nor_reported_unsupported() {
+        let mut n = node(
+            "lib",
+            "file:packages/lib",
+            meta(Resolution::Directory {
+                directory: "packages/lib".to_string(),
+                kind: "directory".to_string(),
+            }),
+        );
+        n.workspace = Some("packages/lib".to_string());
+        let g = graph(vec![("lib@file:packages/lib(react@18.3.1)", n)]);
+        let m = matrix(&["lib@file:packages/lib(react@18.3.1)"]);
+        let cfg = config(registry_config("https://registry.npmjs.org", &[]));
+
+        let plan = build_plan(&g, &m, &cfg).expect("a workspace package is not unsupported");
+        assert!(plan.expected.is_empty());
+    }
+
+    #[test]
+    fn a_directory_package_outside_the_workspace_is_still_unsupported() {
+        let g = graph(vec![(
+            "lib@file:elsewhere/lib",
+            node(
+                "lib",
+                "file:elsewhere/lib",
+                meta(Resolution::Directory {
+                    directory: "elsewhere/lib".to_string(),
+                    kind: "directory".to_string(),
+                }),
+            ),
+        )]);
+        let m = matrix(&["lib@file:elsewhere/lib"]);
+        let cfg = config(registry_config("https://registry.npmjs.org", &[]));
+
+        let err = build_plan(&g, &m, &cfg).unwrap_err();
+        match as_vendor_error(&err) {
+            VendorError::UnsupportedResolution { packages } => {
+                assert_eq!(
+                    packages,
+                    &["lib@file:elsewhere/lib (directory)".to_string()]
+                );
             }
             other => panic!("expected UnsupportedResolution, got {other:?}"),
         }

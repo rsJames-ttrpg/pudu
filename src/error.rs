@@ -270,6 +270,29 @@ pub enum ConfigError {
         help("add at least one `[platforms.<name>]` table")
     )]
     NoPlatforms,
+
+    #[error("`[workspace.targets]` value `{label}` for importer `{importer}` is not a Buck label")]
+    #[diagnostic(
+        code(pudu::config::bad_workspace_target),
+        help("name the target by full label, e.g. \"//packages/lib:pkg\"")
+    )]
+    BadWorkspaceTarget { importer: String, label: String },
+
+    #[error("`[workspace].package_target` value {name:?} cannot be a target name")]
+    #[diagnostic(
+        code(pudu::config::bad_workspace_package_target),
+        help("use a plain target name such as \"pkg\": not empty, with no `/`, `:` or whitespace")
+    )]
+    BadWorkspacePackageTarget { name: String },
+
+    #[error("`[workspace.targets]` names `{importer}`, which is not an importer in the lockfile")]
+    #[diagnostic(
+        code(pudu::config::unknown_workspace_importer),
+        help(
+            "a `[workspace.targets]` key is an importer key from `pnpm-lock.yaml`, such as \"packages/lib\"; remove the entry or correct the key"
+        )
+    )]
+    UnknownWorkspaceImporter { importer: String },
 }
 
 /// Non-fatal findings from [`crate::config::Config::validate`].
@@ -295,6 +318,108 @@ pub enum ConfigWarning {
         help("set `[fixups].registry_rev` so fixups resolve reproducibly")
     )]
     UnpinnedFixupRegistry,
+}
+
+// --- Workspace errors ------------------------------------------------------
+
+/// Failures reading a workspace package's `package.json`, and folding a
+/// link-form workspace dependency into a consumer's graph.
+#[derive(Debug, Error, Diagnostic)]
+pub enum WorkspaceError {
+    #[error("cannot read workspace package manifest {}", path.display())]
+    #[diagnostic(
+        code(pudu::workspace::manifest_unreadable),
+        help("every importer in the lockfile needs a `package.json` in its directory")
+    )]
+    ManifestUnreadable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("workspace package manifest {} is invalid: {reason}", path.display())]
+    #[diagnostic(
+        code(pudu::workspace::manifest_invalid),
+        help("a workspace package's `package.json` must be a JSON object with a `name`")
+    )]
+    ManifestInvalid { path: PathBuf, reason: String },
+
+    #[error(
+        "`{consumer}` provides `{peer}` at {consumer_version}, but its workspace dependency \
+         `{package}` also reaches `{peer}` at {package_version}"
+    )]
+    #[diagnostic(
+        code(pudu::workspace::peer_disagreement),
+        help(
+            "the tree would hold both versions of the peer. Either make the two versions \
+             agree, or set `injectWorkspacePackages: true` in `pnpm-workspace.yaml` and run \
+             `pnpm install` again"
+        )
+    )]
+    PeerDisagreement {
+        consumer: String,
+        package: String,
+        peer: String,
+        consumer_version: String,
+        package_version: String,
+    },
+
+    #[error(
+        "in the tree of `{importer}`, the workspace package `{package}` would get its peer \
+         `{peer}` from more than one place: {}",
+        shown_providers(.providers)
+    )]
+    #[diagnostic(
+        code(pudu::workspace::peer_providers_disagree),
+        help(
+            "pudu places one copy of a workspace package in a tree, so each of its peers can \
+             have one version there. Either make the versions agree, or set \
+             `injectWorkspacePackages: true` in `pnpm-workspace.yaml` and run `pnpm install` \
+             again"
+        )
+    )]
+    PeerProvidersDisagree {
+        /// The tree's importer.
+        importer: String,
+        package: String,
+        peer: String,
+        /// `(importer that provides it, version)`, one per version.
+        providers: Vec<(String, String)>,
+    },
+
+    #[error("no `package.json` was read for the workspace package `{importer}`")]
+    #[diagnostic(
+        code(pudu::workspace::missing_manifest),
+        help("this is a bug in pudu: every workspace package a tree reaches needs its manifest")
+    )]
+    MissingManifest { importer: String },
+
+    #[error(
+        "the workspace package `{importer}` would be the store entry `{key}`, which `{other}` \
+         already occupies"
+    )]
+    #[diagnostic(
+        code(pudu::workspace::store_collision),
+        help(
+            "two packages map to one virtual-store directory. Rename the workspace package, or \
+             set `injectWorkspacePackages: true` in `pnpm-workspace.yaml` and run `pnpm install` \
+             again"
+        )
+    )]
+    StoreCollision {
+        importer: String,
+        key: String,
+        other: String,
+    },
+}
+
+/// "`packages/a` provides 1.0.0, `packages/b` provides 2.0.0".
+fn shown_providers(providers: &[(String, String)]) -> String {
+    providers
+        .iter()
+        .map(|(provider, version)| format!("`{provider}` provides {version}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 // --- Lockfile errors -------------------------------------------------------
@@ -695,6 +820,28 @@ pub enum BuckError {
         package: String,
     },
 
+    #[error(
+        "workspace package `{importer}` is placed in a node_modules tree, but has no Buck target"
+    )]
+    #[diagnostic(
+        code(pudu::buckify::missing_workspace_target),
+        help(
+            "a workspace package's files come from a Buck target whose default output is the package directory. Name it in pudu.toml with `[workspace] package_target`, or `[workspace.targets]` for this importer."
+        )
+    )]
+    MissingWorkspaceTarget { importer: String },
+
+    #[error(
+        "cannot derive a Buck target for workspace package `{importer}`: `{path}` is not a path inside the cell"
+    )]
+    #[diagnostic(
+        code(pudu::buckify::workspace_package_outside_cell),
+        help(
+            "the default label is `//<package_prefix>/<lockfile directory>/<importer>:<package_target>`, with the path normalized. Here that path is absolute or climbs above the cell root. Correct `lockfile_path` or `[buck] package_prefix` in pudu.toml, or name this package's target under `[workspace.targets]`."
+        )
+    )]
+    WorkspacePackageOutsideCell { importer: String, path: String },
+
     #[error("cannot write {path}")]
     #[diagnostic(code(pudu::buckify::write_failed))]
     WriteFailed {
@@ -733,6 +880,9 @@ impl BuckError {
             // packages.toml came from `pudu vendor` and is stale against the
             // lockfile; the input is invalid, not pudu.
             BuckError::MissingPackage { .. } => ExitCode::InputInvalid,
+            // The label for a workspace package comes from pudu.toml.
+            BuckError::MissingWorkspaceTarget { .. }
+            | BuckError::WorkspacePackageOutsideCell { .. } => ExitCode::InputInvalid,
             // An I/O failure mid-write or mid-read is unexpected, like any
             // other I/O failure elsewhere in pudu.
             BuckError::WriteFailed { .. } | BuckError::ReadFailed { .. } => ExitCode::Internal,
@@ -1080,6 +1230,7 @@ typed_errors! {
     DeriveError => |_| ExitCode::InputInvalid,
     LockError => |_| ExitCode::InputInvalid,
     VendorError => VendorError::exit_code,
+    WorkspaceError => |_| ExitCode::InputInvalid,
 }
 
 /// The exit code an `anyhow` error from the CLI boundary maps to.
@@ -1332,6 +1483,15 @@ mod tests {
                 VendorError::NetworkDisabled {
                     key: "left-pad@1.3.0".to_string(),
                     url: "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz".to_string(),
+                }
+                .into(),
+                ExitCode::InputInvalid,
+            ),
+            (
+                "WorkspaceError",
+                WorkspaceError::ManifestInvalid {
+                    path: "packages/lib/package.json".into(),
+                    reason: "no `name`".into(),
                 }
                 .into(),
                 ExitCode::InputInvalid,
