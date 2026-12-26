@@ -1,0 +1,40 @@
+# pnpm 10.21.0: pnpm install --frozen-lockfile --ignore-scripts
+# from pnpm-lock.injected.yaml; injectWorkspacePackages: true, dedupeInjectedDeps: false, supportedArchitectures linux/x64/glibc
+bin	packages/app	lib-hello
+bin	packages/app	semver
+bin	packages/lib	semver
+hoist	app	../../../packages/app
+hoist	js-tokens	../js-tokens@4.0.0/node_modules/js-tokens
+hoist	lib	../lib@file+packages+lib_react@18.3.1/node_modules/lib
+hoist	loose-envify	../loose-envify@1.4.0/node_modules/loose-envify
+hoist	ms	../ms@2.1.3/node_modules/ms
+hoist	react	../react@18.3.1/node_modules/react
+hoist	semver	../semver@7.6.3/node_modules/semver
+hoist	use-sync-external-store	../use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store
+hoist	ws-util	../ws-util@file+packages+util/node_modules/ws-util
+store	js-tokens@4.0.0/node_modules/js-tokens	DIR
+store	lib@file+packages+lib_react@18.3.1/node_modules/lib	DIR
+store	lib@file+packages+lib_react@18.3.1/node_modules/ms	../../ms@2.1.3/node_modules/ms
+store	lib@file+packages+lib_react@18.3.1/node_modules/react	../../react@18.3.1/node_modules/react
+store	lib@file+packages+lib_react@18.3.1/node_modules/semver	../../semver@6.3.1/node_modules/semver
+store	lib@file+packages+lib_react@18.3.1/node_modules/use-sync-external-store	../../use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store
+store	lib@file+packages+lib_react@18.3.1/node_modules/ws-util	../../ws-util@file+packages+util/node_modules/ws-util
+store	loose-envify@1.4.0/node_modules/js-tokens	../../js-tokens@4.0.0/node_modules/js-tokens
+store	loose-envify@1.4.0/node_modules/loose-envify	DIR
+store	ms@2.1.3/node_modules/ms	DIR
+store	react@18.3.1/node_modules/loose-envify	../../loose-envify@1.4.0/node_modules/loose-envify
+store	react@18.3.1/node_modules/react	DIR
+store	semver@6.3.1/node_modules/semver	DIR
+store	semver@7.6.3/node_modules/semver	DIR
+store	use-sync-external-store@1.2.0_react@18.3.1/node_modules/react	../../react@18.3.1/node_modules/react
+store	use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store	DIR
+store	ws-util@file+packages+util/node_modules/ws-util	DIR
+top	packages/app	lib	../../../node_modules/.pnpm/lib@file+packages+lib_react@18.3.1/node_modules/lib
+top	packages/app	ms	../../../node_modules/.pnpm/ms@2.1.3/node_modules/ms
+top	packages/app	react	../../../node_modules/.pnpm/react@18.3.1/node_modules/react
+top	packages/app	semver	../../../node_modules/.pnpm/semver@7.6.3/node_modules/semver
+top	packages/lib	ms	../../../node_modules/.pnpm/ms@2.1.3/node_modules/ms
+top	packages/lib	react	../../../node_modules/.pnpm/react@18.3.1/node_modules/react
+top	packages/lib	semver	../../../node_modules/.pnpm/semver@6.3.1/node_modules/semver
+top	packages/lib	use-sync-external-store	../../../node_modules/.pnpm/use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store
+top	packages/lib	ws-util	../../../node_modules/.pnpm/ws-util@file+packages+util/node_modules/ws-util

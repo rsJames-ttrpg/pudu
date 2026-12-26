@@ -1,0 +1,9 @@
+{
+  "name": "app",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "lib": "workspace:*",
+    "react": "18.3.1"
+  }
+}
