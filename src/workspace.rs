@@ -20,6 +20,8 @@ pub struct Manifest {
     pub bin: BTreeMap<String, String>,
     /// Peer dependency names only.
     pub peer_dependencies: BTreeSet<String>,
+    /// The names `peerDependenciesMeta` marks `optional: true`.
+    pub optional_peers: BTreeSet<String>,
 }
 
 /// Read `<lockfile_dir>/<importer>/package.json`; the importer `.` is the
@@ -91,10 +93,22 @@ pub fn read_manifest(lockfile_dir: &Path, importer: &str) -> Result<Manifest, Wo
         .map(|peers| peers.keys().cloned().collect())
         .unwrap_or_default();
 
+    let optional_peers = object
+        .get("peerDependenciesMeta")
+        .and_then(Value::as_object)
+        .map(|meta| {
+            meta.iter()
+                .filter(|(_, m)| m.get("optional").and_then(Value::as_bool) == Some(true))
+                .map(|(peer, _)| peer.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(Manifest {
         name,
         bin,
         peer_dependencies,
+        optional_peers,
     })
 }
 
@@ -118,6 +132,17 @@ pub struct Folded {
     pub graph: Graph,
     /// Keys of the synthetic nodes.
     pub added: BTreeSet<String>,
+    /// The declared, non-optional peers of synthetic nodes that nothing in
+    /// the tree provides, sorted. Each is a link the tree lacks.
+    pub unlinked_peers: Vec<UnlinkedPeer>,
+}
+
+/// A peer a folded workspace package declares and gets no link for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnlinkedPeer {
+    /// The workspace package's importer key.
+    pub package: String,
+    pub peer: String,
 }
 
 /// Turn `importer`'s link-form workspace dependencies into the nodes the
@@ -127,19 +152,34 @@ pub struct Folded {
 /// Each workspace package reachable from `importer` becomes one node,
 /// `<manifest name>@file:<importer path>`, with no peer suffix. Its edges are
 /// its own importer entry's production and optional dependencies, except
-/// that each name in its manifest's `peerDependencies` that `importer` has a
-/// root for links to `importer`'s copy instead. Only `importer`'s own roots
-/// are retargeted; the graph's other importers are left as they are.
+/// for the names in its manifest's `peerDependencies`. Such a peer is
+/// linked to what the package would find by looking up from where it is
+/// linked, as pnpm resolves a peer:
+///
+/// 1. each package that links it shows it that package's own link of that
+///    name (a production or optional dependency, or a peer resolved by
+///    these rules); a linking package with none shows what it is shown
+///    itself, and `importer`, at the top, shows its root of that name, of
+///    any kind;
+/// 2. with nothing shown, the package's own production or optional entry
+///    stands;
+/// 3. with neither, there is no link, and unless the manifest marks the
+///    peer optional it is listed in [`Folded::unlinked_peers`].
+///
+/// Only `importer`'s own roots are retargeted; the graph's other importers
+/// are left as they are.
 ///
 /// When the graph already has a node under the key fold would synthesize and
 /// that node is the same workspace package (a lockfile mixing the forms,
 /// where an injected snapshot depends on it), that node is used as pnpm
 /// recorded it: the link targets it and nothing is added for it.
 ///
-/// Fails when the tree would hold two versions of one peer
-/// ([`WorkspaceError::PeerDisagreement`]), when a reached workspace package
-/// has no entry in `manifests`, or when a synthetic node would take a key or
-/// store directory another node already has.
+/// Fails when a package is shown two different things for one peer
+/// ([`WorkspaceError::PeerProvidersDisagree`]), when the tree would hold
+/// two versions of one peer ([`WorkspaceError::PeerDisagreement`]), when a
+/// reached workspace package has no entry in `manifests`, or when a
+/// synthetic node would take a key or store directory another node already
+/// has.
 pub fn fold(
     graph: &Graph,
     importer: &str,
@@ -155,18 +195,20 @@ pub fn fold(
             .iter()
             .map(|(key, node)| (node.target_name.clone(), key.clone()))
             .collect(),
-        pending: Vec::new(),
+        order: Vec::new(),
+        linkers: BTreeMap::new(),
+        peers: BTreeMap::new(),
     };
-    for root in roots_of(graph, importer) {
-        if let Some(linked) = &root.link {
-            folder.key_of(linked)?;
-        }
+    folder.discover()?;
+    let unlinked_peers = folder.resolve_peers()?;
+    for &package in &folder.order {
+        folder.check_peers(package)?;
     }
-    let mut added: BTreeMap<String, Node> = BTreeMap::new();
-    while let Some(package) = folder.pending.pop() {
-        let node = folder.synthesize(package)?;
-        added.insert(folder.keys[package].clone(), node);
-    }
+    let added: BTreeMap<String, Node> = folder
+        .order
+        .iter()
+        .map(|&package| (folder.keys[package].clone(), folder.synthesize(package)))
+        .collect();
 
     let mut out = graph.clone();
     for root in out.roots.iter_mut().filter(|r| r.importer == importer) {
@@ -179,6 +221,7 @@ pub fn fold(
     Ok(Folded {
         graph: out,
         added: added_keys,
+        unlinked_peers,
     })
 }
 
@@ -212,6 +255,20 @@ impl<'g> Dep<'g> {
     }
 }
 
+/// Where a folded workspace package is linked from, and so where a peer of
+/// its is looked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope<'g> {
+    /// The tree's importer, at the top of the tree.
+    Tree,
+    /// Another folded workspace package, by importer key.
+    Package(&'g str),
+}
+
+/// For one peer name: each folded package, with what its linkers show it
+/// and, for each such dependency, the lowest scope that provides it.
+type Shown<'g> = BTreeMap<&'g str, BTreeMap<Dep<'g>, Scope<'g>>>;
+
 fn roots_of<'g>(graph: &'g Graph, importer: &'g str) -> impl Iterator<Item = &'g Root> {
     graph.roots.iter().filter(move |r| r.importer == importer)
 }
@@ -231,22 +288,58 @@ struct Folder<'g> {
     /// The tree's importer.
     importer: &'g str,
     manifests: &'g BTreeMap<String, Manifest>,
-    /// Workspace importer → its synthetic node's key, assigned on first use
-    /// so a cycle of workspace packages terminates.
+    /// Workspace importer → its node's key: synthetic, or one pnpm recorded.
     keys: BTreeMap<&'g str, String>,
     /// Store directory name → the key that has it, for collision checks.
     target_names: BTreeMap<String, String>,
-    /// Workspace importers with a key but no node yet.
-    pending: Vec<&'g str>,
+    /// The workspace importers that get a synthetic node, nearest the
+    /// tree's importer first (breadth first, in root order).
+    order: Vec<&'g str>,
+    /// Each of `order` → where it is linked from.
+    linkers: BTreeMap<&'g str, BTreeSet<Scope<'g>>>,
+    /// Each of `order` → its declared peers that a linker provides, with
+    /// what is provided and by whom.
+    peers: BTreeMap<&'g str, BTreeMap<&'g str, (Dep<'g>, Scope<'g>)>>,
 }
 
 impl<'g> Folder<'g> {
-    /// The synthetic key for workspace importer `package`, queuing its node
-    /// the first time it is asked for.
-    fn key_of(&mut self, package: &'g str) -> Result<String, WorkspaceError> {
-        if let Some(key) = self.keys.get(package) {
-            return Ok(key.clone());
+    /// Find every workspace package the tree reaches, and who links each:
+    /// the importer's `link:` roots of any kind, then the production and
+    /// optional ones of each package found. Each package is visited once,
+    /// so a cycle of workspace packages terminates.
+    fn discover(&mut self) -> Result<(), WorkspaceError> {
+        let graph = self.graph;
+        for root in roots_of(graph, self.importer) {
+            if let Some(linked) = &root.link {
+                self.reach_package(linked, Scope::Tree)?;
+            }
         }
+        let mut next = 0;
+        while let Some(&package) = self.order.get(next) {
+            next += 1;
+            for root in roots_of(graph, package).filter(|r| installs(r).is_some()) {
+                if let Some(Dep::Importer(linked)) = Dep::of(root) {
+                    self.reach_package(linked, Scope::Package(package))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record that `from` links workspace importer `package`, giving it a
+    /// key the first time it is reached.
+    fn reach_package(&mut self, package: &'g str, from: Scope<'g>) -> Result<(), WorkspaceError> {
+        if !self.keys.contains_key(package) {
+            self.assign_key(package)?;
+        }
+        // A node pnpm recorded has no entry: it is used as written.
+        if let Some(linkers) = self.linkers.get_mut(package) {
+            linkers.insert(from);
+        }
+        Ok(())
+    }
+
+    fn assign_key(&mut self, package: &'g str) -> Result<(), WorkspaceError> {
         let manifest =
             self.manifests
                 .get(package)
@@ -265,8 +358,8 @@ impl<'g> Folder<'g> {
             .get(&key)
             .is_some_and(|n| n.workspace.as_deref() == Some(package))
         {
-            self.keys.insert(package, key.clone());
-            return Ok(key);
+            self.keys.insert(package, key);
+            return Ok(());
         }
         let target = target_name(&key);
         let other = if self.graph.nodes.contains_key(&key) {
@@ -282,54 +375,204 @@ impl<'g> Folder<'g> {
             });
         }
         self.target_names.insert(target, key.clone());
-        self.keys.insert(package, key.clone());
-        self.pending.push(package);
-        Ok(key)
+        self.keys.insert(package, key);
+        self.order.push(package);
+        self.linkers.insert(package, BTreeSet::new());
+        Ok(())
     }
 
-    fn resolve(&mut self, dep: Dep<'g>) -> Result<String, WorkspaceError> {
+    /// The key of the node `dep` is placed as. Every importer a `Dep` of
+    /// this tree names was given its key by `discover`.
+    fn key(&self, dep: Dep<'g>) -> String {
         match dep {
-            Dep::Node(key) => Ok(key.to_string()),
-            Dep::Importer(importer) => self.key_of(importer),
+            Dep::Node(key) => key.to_string(),
+            Dep::Importer(importer) => self.keys[importer].clone(),
         }
     }
 
-    /// The node for workspace importer `package`, whose key is assigned.
-    fn synthesize(&mut self, package: &'g str) -> Result<Node, WorkspaceError> {
-        let graph = self.graph;
+    fn scope_name(&self, scope: Scope<'g>) -> &'g str {
+        match scope {
+            Scope::Tree => self.importer,
+            Scope::Package(package) => package,
+        }
+    }
+
+    fn declares(&self, package: &str, peer: &str) -> bool {
+        self.manifests[package].peer_dependencies.contains(peer)
+    }
+
+    /// `package`'s own production or optional entry named `name`.
+    fn own(&self, package: &'g str, name: &str) -> Option<Dep<'g>> {
+        roots_of(self.graph, package)
+            .filter(|r| r.link_name == name && installs(r).is_some())
+            .find_map(Dep::of)
+    }
+
+    /// Settle every declared peer of every package in `order` (see
+    /// [`fold`]), filling `peers`. Returns the peers left without a link.
+    fn resolve_peers(&mut self) -> Result<Vec<UnlinkedPeer>, WorkspaceError> {
+        let manifests = self.manifests;
+        let names: BTreeSet<&'g str> = self
+            .order
+            .iter()
+            .flat_map(|&package| &manifests[package].peer_dependencies)
+            .map(String::as_str)
+            .collect();
+        let mut unlinked = Vec::new();
+        for name in names {
+            let (shown, own_stands) = self.provided(name);
+            for &package in &self.order {
+                if !self.declares(package, name) || own_stands.contains(package) {
+                    continue;
+                }
+                let mut answers = shown[package].iter();
+                match (answers.next(), answers.next()) {
+                    (None, _) => {
+                        if !manifests[package].optional_peers.contains(name) {
+                            unlinked.push(UnlinkedPeer {
+                                package: package.to_string(),
+                                peer: name.to_string(),
+                            });
+                        }
+                    }
+                    (Some((&dep, &from)), None) => {
+                        self.peers
+                            .entry(package)
+                            .or_default()
+                            .insert(name, (dep, from));
+                    }
+                    (Some(_), Some(_)) => {
+                        let mut providers: Vec<(String, String)> = shown[package]
+                            .iter()
+                            .map(|(dep, from)| {
+                                (self.scope_name(*from).to_string(), dep.shown(name))
+                            })
+                            .collect();
+                        providers.sort();
+                        return Err(WorkspaceError::PeerProvidersDisagree {
+                            importer: self.importer.to_string(),
+                            package: package.to_string(),
+                            peer: name.to_string(),
+                            providers,
+                        });
+                    }
+                }
+            }
+        }
+        unlinked.sort();
+        Ok(unlinked)
+    }
+
+    /// What each package's linkers show it under `name`, and the packages
+    /// that declare `name` a peer but whose own entry stands because they
+    /// are shown nothing.
+    ///
+    /// The second depends on the first and feeds back into it: a package
+    /// whose own entry stands shows that entry to what it links. So they
+    /// are settled one package at a time, nearest the importer first,
+    /// which is also what makes a cycle of such packages come out the same
+    /// way every time.
+    fn provided(&self, name: &str) -> (Shown<'g>, BTreeSet<&'g str>) {
+        let mut own_stands = BTreeSet::new();
+        loop {
+            let shown = self.provided_given(name, &own_stands);
+            let next = self.order.iter().copied().find(|&package| {
+                !own_stands.contains(package)
+                    && self.declares(package, name)
+                    && shown[package].is_empty()
+                    && self.own(package, name).is_some()
+            });
+            match next {
+                Some(package) => own_stands.insert(package),
+                None => return (shown, own_stands),
+            };
+        }
+    }
+
+    /// [`Folder::provided`]'s first half, given the second: the least fixed
+    /// point of "a package is shown what each of its linkers has under
+    /// `name`, or, from a linker with nothing of its own, what that linker
+    /// is shown".
+    fn provided_given(&self, name: &str, own_stands: &BTreeSet<&'g str>) -> Shown<'g> {
+        let top = roots_of(self.graph, self.importer)
+            .filter(|r| r.link_name == name)
+            .find_map(Dep::of);
+        // What `linker` has of its own to show: its entry. If it declares
+        // `name` a peer, that entry counts only where it stands; otherwise
+        // the linker passes on what it is shown, which is its resolved peer.
+        let has = |linker: &'g str| {
+            let peer = self.declares(linker, name) && !own_stands.contains(linker);
+            self.own(linker, name).filter(|_| !peer)
+        };
+        let mut shown: Shown<'g> = self
+            .order
+            .iter()
+            .map(|&package| (package, BTreeMap::new()))
+            .collect();
+        loop {
+            let mut changed = false;
+            for &package in &self.order {
+                let mut found: Vec<(Dep<'g>, Scope<'g>)> = Vec::new();
+                for &linker in &self.linkers[package] {
+                    match linker {
+                        Scope::Tree => found.extend(top.map(|dep| (dep, linker))),
+                        Scope::Package(from) => match has(from) {
+                            Some(dep) => found.push((dep, linker)),
+                            None => found.extend(shown[from].iter().map(|(d, s)| (*d, *s))),
+                        },
+                    }
+                }
+                let answers = shown.entry(package).or_default();
+                for (dep, from) in found {
+                    match answers.get_mut(&dep) {
+                        Some(provider) if *provider <= from => {}
+                        Some(provider) => {
+                            *provider = from;
+                            changed = true;
+                        }
+                        None => {
+                            answers.insert(dep, from);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                return shown;
+            }
+        }
+    }
+
+    /// The node for workspace importer `package`, one of `order`.
+    fn synthesize(&self, package: &'g str) -> Node {
         let manifest = &self.manifests[package];
 
         let mut edges: BTreeMap<String, Edge> = BTreeMap::new();
-        for root in roots_of(graph, package) {
+        for root in roots_of(self.graph, package) {
             let (Some(kind), Some(dep)) = (installs(root), Dep::of(root)) else {
                 continue;
             };
-            let target = self.resolve(dep)?;
             edges.insert(
                 root.link_name.clone(),
                 Edge {
                     link_name: root.link_name.clone(),
-                    target,
+                    target: self.key(dep),
                     kind,
                 },
             );
         }
-
-        let provided = self.provided(package);
-        self.check_peers(package, &provided)?;
-        for (peer, dep) in provided {
-            let target = self.resolve(dep)?;
+        for (&peer, &(dep, _)) in self.peers.get(package).into_iter().flatten() {
             edges.insert(
                 peer.to_string(),
                 Edge {
                     link_name: peer.to_string(),
-                    target,
+                    target: self.key(dep),
                     kind: EdgeKind::Prod,
                 },
             );
         }
 
-        Ok(Node {
+        Node {
             name: manifest.name.clone(),
             version: format!("file:{package}"),
             peers: Vec::new(),
@@ -352,25 +595,21 @@ impl<'g> Folder<'g> {
             },
             edges: edges.into_values().collect(),
             workspace: Some(package.to_string()),
-        })
+        }
     }
 
-    /// The peer check (spec §5.2): for each peer the tree's importer
-    /// provides, `package`'s own entry for that name (dev included) must be
-    /// the same one, or else out of reach of what `package` installs.
+    /// The peer check (spec §5.2): for each peer a linker provides,
+    /// `package`'s own entry for that name (dev included) must be the same
+    /// one, or else out of reach of what `package` installs.
     ///
     /// The walk starts from `package`'s production and optional roots less
-    /// the peers being replaced: those links will point at the importer's
+    /// the peers being replaced: those links will point at the provided
     /// copies, so `package`'s own entries for them are not placed on their
     /// account.
-    fn check_peers(
-        &self,
-        package: &'g str,
-        provided: &BTreeMap<&'g str, Dep<'g>>,
-    ) -> Result<(), WorkspaceError> {
+    fn check_peers(&self, package: &'g str) -> Result<(), WorkspaceError> {
         let graph = self.graph;
         let mut reachable: Option<BTreeSet<Dep<'g>>> = None;
-        for (&peer, &theirs) in provided {
+        for (&peer, &(theirs, from)) in self.peers.get(package).into_iter().flatten() {
             let Some(own) = roots_of(graph, package)
                 .filter(|r| r.link_name == peer)
                 .find_map(Dep::of)
@@ -384,7 +623,7 @@ impl<'g> Folder<'g> {
                 reachable.get_or_insert_with(|| self.reach(self.installed(package).collect()));
             if reachable.contains(&own) {
                 return Err(WorkspaceError::PeerDisagreement {
-                    consumer: self.importer.to_string(),
+                    consumer: self.scope_name(from).to_string(),
                     package: package.to_string(),
                     peer: peer.to_string(),
                     consumer_version: theirs.shown(peer),
@@ -395,34 +634,15 @@ impl<'g> Folder<'g> {
         Ok(())
     }
 
-    /// The peers of workspace importer `package` that the tree's importer
-    /// provides, under a root of any kind, with what it provides.
-    fn provided(&self, package: &str) -> BTreeMap<&'g str, Dep<'g>> {
-        let (graph, manifests) = (self.graph, self.manifests);
-        let Some(manifest) = manifests.get(package) else {
-            return BTreeMap::new();
-        };
-        manifest
-            .peer_dependencies
-            .iter()
-            .filter_map(|peer| {
-                let dep = roots_of(graph, self.importer)
-                    .filter(|r| r.link_name == *peer)
-                    .find_map(Dep::of)?;
-                Some((peer.as_str(), dep))
-            })
-            .collect()
-    }
-
     /// What workspace importer `package`'s own entry still links once
-    /// folded: its production and optional roots, less the peers the tree's
-    /// importer provides (those links point at the importer's copies, so
-    /// `package`'s own entries for them are not placed on their account).
-    fn installed(&self, package: &'g str) -> impl Iterator<Item = Dep<'g>> + use<'g> {
-        let provided = self.provided(package);
+    /// folded: its production and optional roots, less the peers a linker
+    /// provides (those links point at the provided copies, so `package`'s
+    /// own entries for them are not placed on their account).
+    fn installed(&self, package: &'g str) -> impl Iterator<Item = Dep<'g>> + use<'_, 'g> {
+        let provided = self.peers.get(package);
         roots_of(self.graph, package)
             .filter(|r| installs(r).is_some())
-            .filter(move |r| !provided.contains_key(r.link_name.as_str()))
+            .filter(move |r| !provided.is_some_and(|p| p.contains_key(r.link_name.as_str())))
             .filter_map(Dep::of)
     }
 
@@ -485,6 +705,20 @@ mod tests {
             m.peer_dependencies,
             BTreeSet::from(["react".to_string(), "react-dom".to_string()])
         );
+        assert!(m.optional_peers.is_empty());
+    }
+
+    #[test]
+    fn a_manifest_gives_the_peers_marked_optional() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "packages/lib",
+            r#"{"name":"lib","peerDependencies":{"a":"*","b":"*","c":"*"},
+                "peerDependenciesMeta":{"a":{"optional":true},"b":{"optional":false},"c":{}}}"#,
+        );
+        let m = read_manifest(d.path(), "packages/lib").unwrap();
+        assert_eq!(m.optional_peers, BTreeSet::from(["a".to_string()]));
     }
 
     #[test]
@@ -625,6 +859,7 @@ snapshots:
             name: name.to_string(),
             bin: BTreeMap::new(),
             peer_dependencies: peers.iter().map(|p| p.to_string()).collect(),
+            optional_peers: BTreeSet::new(),
         }
     }
 
@@ -806,6 +1041,7 @@ snapshots:
             f.graph.nodes[LIB].edges,
             vec![edge("react", "react@18.2.0")]
         );
+        assert_eq!(f.unlinked_peers, vec![unlinked("packages/lib", "left-pad")]);
     }
 
     /// The design spike's link-form workspace: app provides react 18.3.1;
@@ -1104,6 +1340,349 @@ snapshots:
                 if importer == "packages/lib" && key == LIB && other == LIB),
             "{err:?}"
         );
+    }
+
+    // --- peers of a workspace package reached through another -------------
+    //
+    // Each rule below is what pnpm 10.21.0 recorded for the same workspace
+    // with `injectWorkspacePackages: true` and `dedupeInjectedDeps: false`.
+
+    /// app → lib; lib depends on `ms` and links util; util declares `ms` a
+    /// peer and develops against it. `APP_DEPS` and `LIB_DEPS` are extra
+    /// dependency lines.
+    const NESTED: &str = r#"
+  packages/app:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: link:../lib}
+APP_DEPS  packages/lib:
+    dependencies:
+LIB_DEPS      util: {specifier: 'workspace:*', version: link:../util}
+  packages/util:
+    devDependencies:
+      ms: {specifier: 2.1.2, version: 2.1.2}
+"#;
+
+    const MS: &str = "      ms: {specifier: 2.1.2, version: 2.1.2}\n";
+
+    fn nested(app_deps: &str, lib_deps: &str) -> Graph {
+        graph(
+            &NESTED
+                .replace("APP_DEPS", app_deps)
+                .replace("LIB_DEPS", lib_deps),
+        )
+    }
+
+    fn lib_and_util(util_peers: &[&str]) -> BTreeMap<String, Manifest> {
+        manifests(&[
+            ("packages/lib", manifest("lib", &[])),
+            ("packages/util", manifest("util", util_peers)),
+        ])
+    }
+
+    fn unlinked(package: &str, peer: &str) -> UnlinkedPeer {
+        UnlinkedPeer {
+            package: package.to_string(),
+            peer: peer.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_nested_packages_peer_comes_from_the_package_that_links_it() {
+        let g = nested("", MS);
+        let f = fold(&g, "packages/app", &lib_and_util(&["ms"])).unwrap();
+        assert_eq!(f.graph.nodes[UTIL].edges, vec![edge("ms", "ms@2.1.2")]);
+        assert_eq!(
+            f.graph.nodes[LIB].edges,
+            vec![edge("ms", "ms@2.1.2"), edge("util", UTIL)]
+        );
+        assert_eq!(f.unlinked_peers, vec![]);
+    }
+
+    #[test]
+    fn a_nested_packages_peer_can_be_a_workspace_package_its_linker_depends_on() {
+        let g = graph(
+            r#"
+  packages/app:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: link:../lib}
+  packages/lib:
+    dependencies:
+      peerpkg: {specifier: 'workspace:*', version: link:../peerpkg}
+      util: {specifier: 'workspace:*', version: link:../util}
+  packages/peerpkg: {}
+  packages/util:
+    devDependencies:
+      peerpkg: {specifier: 'workspace:*', version: link:../peerpkg}
+"#,
+        );
+        let ms = manifests(&[
+            ("packages/lib", manifest("lib", &[])),
+            ("packages/peerpkg", manifest("peerpkg", &[])),
+            ("packages/util", manifest("util", &["peerpkg"])),
+        ]);
+        let f = fold(&g, "packages/app", &ms).unwrap();
+        assert_eq!(
+            f.graph.nodes[UTIL].edges,
+            vec![edge("peerpkg", "peerpkg@file:packages/peerpkg")]
+        );
+        assert_eq!(f.unlinked_peers, vec![]);
+    }
+
+    #[test]
+    fn the_nearest_provider_wins_over_the_trees_importer() {
+        // app has react 18.3.1 and lib its own 18.2.0: util, linked by lib,
+        // sees lib's, as it would in lib's `node_modules`.
+        let g = nested(
+            "      react: {specifier: 18.3.1, version: 18.3.1}\n",
+            "      react: {specifier: 18.2.0, version: 18.2.0}\n",
+        );
+        let f = fold(&g, "packages/app", &lib_and_util(&["react"])).unwrap();
+        assert_eq!(
+            f.graph.nodes[UTIL].edges,
+            vec![edge("react", "react@18.2.0")]
+        );
+    }
+
+    #[test]
+    fn a_peer_is_found_past_a_package_that_neither_has_nor_declares_it() {
+        // lib links util and has no `ms`; app does.
+        let g = nested(MS, "");
+        let f = fold(&g, "packages/app", &lib_and_util(&["ms"])).unwrap();
+        assert_eq!(f.graph.nodes[UTIL].edges, vec![edge("ms", "ms@2.1.2")]);
+        assert_eq!(f.graph.nodes[LIB].edges, vec![edge("util", UTIL)]);
+    }
+
+    #[test]
+    fn a_peer_nothing_provides_gets_no_link_and_is_reported() {
+        let g = nested("", "");
+        let f = fold(&g, "packages/app", &lib_and_util(&["ms"])).unwrap();
+        assert_eq!(f.graph.nodes[UTIL].edges, vec![]);
+        assert_eq!(f.unlinked_peers, vec![unlinked("packages/util", "ms")]);
+    }
+
+    #[test]
+    fn an_optional_peer_nothing_provides_is_not_reported() {
+        let g = nested("", "");
+        let mut ms = lib_and_util(&["ms"]);
+        let util = ms.get_mut("packages/util").unwrap();
+        util.optional_peers.insert("ms".to_string());
+        let f = fold(&g, "packages/app", &ms).unwrap();
+        assert_eq!(f.graph.nodes[UTIL].edges, vec![]);
+        assert_eq!(f.unlinked_peers, vec![]);
+    }
+
+    /// app links `a` and `b`, which both link util; util declares `react`
+    /// a peer. `A_DEPS` and `B_DEPS` are their own dependency lines.
+    const TWO_LINKERS: &str = r#"
+  packages/a:
+    dependencies:
+A_DEPS      util: {specifier: 'workspace:*', version: link:../util}
+  packages/app:
+    dependencies:
+      a: {specifier: 'workspace:*', version: link:../a}
+      b: {specifier: 'workspace:*', version: link:../b}
+  packages/b:
+    dependencies:
+B_DEPS      util: {specifier: 'workspace:*', version: link:../util}
+  packages/util: {}
+"#;
+
+    const REACT_2: &str = "      react: {specifier: 18.2.0, version: 18.2.0}\n";
+    const REACT_3: &str = "      react: {specifier: 18.3.1, version: 18.3.1}\n";
+
+    fn two_linkers(a_deps: &str, b_deps: &str) -> Result<Folded, WorkspaceError> {
+        let g = graph(
+            &TWO_LINKERS
+                .replace("A_DEPS", a_deps)
+                .replace("B_DEPS", b_deps),
+        );
+        let ms = manifests(&[
+            ("packages/a", manifest("a", &[])),
+            ("packages/b", manifest("b", &[])),
+            ("packages/util", manifest("util", &["react"])),
+        ]);
+        fold(&g, "packages/app", &ms)
+    }
+
+    #[test]
+    fn linking_packages_that_provide_different_versions_of_a_peer_are_an_error() {
+        let err = two_linkers(REACT_2, REACT_3).unwrap_err();
+        let WorkspaceError::PeerProvidersDisagree {
+            importer,
+            package,
+            peer,
+            providers,
+        } = &err
+        else {
+            panic!("{err:?}");
+        };
+        assert_eq!(importer, "packages/app");
+        assert_eq!(package, "packages/util");
+        assert_eq!(peer, "react");
+        assert_eq!(
+            providers,
+            &vec![
+                ("packages/a".to_string(), "18.2.0".to_string()),
+                ("packages/b".to_string(), "18.3.1".to_string()),
+            ]
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("`packages/a` provides 18.2.0, `packages/b` provides 18.3.1"),
+            "{message}"
+        );
+        let help = miette::Diagnostic::help(&err).unwrap().to_string();
+        assert!(help.contains("injectWorkspacePackages: true"), "{help}");
+    }
+
+    #[test]
+    fn linking_packages_that_agree_or_have_nothing_to_say_are_fine() {
+        let util = "util@file:packages/util";
+        let f = two_linkers(REACT_2, REACT_2).unwrap();
+        assert_eq!(
+            f.graph.nodes[util].edges,
+            vec![edge("react", "react@18.2.0")]
+        );
+        let f = two_linkers(REACT_2, "").unwrap();
+        assert_eq!(
+            f.graph.nodes[util].edges,
+            vec![edge("react", "react@18.2.0")]
+        );
+        assert_eq!(f.unlinked_peers, vec![]);
+    }
+
+    #[test]
+    fn the_trees_importer_and_a_linking_package_can_disagree_too() {
+        // app links util itself and provides react 18.3.1; lib links util
+        // and provides 18.2.0.
+        let g = nested(
+            "      react: {specifier: 18.3.1, version: 18.3.1}\n      \
+             util: {specifier: 'workspace:*', version: link:../util}\n",
+            REACT_2,
+        );
+        let err = fold(&g, "packages/app", &lib_and_util(&["react"])).unwrap_err();
+        let WorkspaceError::PeerProvidersDisagree { providers, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(
+            providers,
+            &vec![
+                ("packages/app".to_string(), "18.3.1".to_string()),
+                ("packages/lib".to_string(), "18.2.0".to_string()),
+            ]
+        );
+    }
+
+    /// app → lib → util. lib provides react 18.3.1; util declares it a
+    /// peer, develops against 18.2.0, and (`UTIL_DEPS`) may depend on it
+    /// through `react-dom`.
+    const NESTED_DISAGREEING: &str = r#"
+  packages/app:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: link:../lib}
+  packages/lib:
+    dependencies:
+      react: {specifier: 18.3.1, version: 18.3.1}
+      util: {specifier: 'workspace:*', version: link:../util}
+  packages/util:
+UTIL_DEPS    devDependencies:
+      react: {specifier: 18.2.0, version: 18.2.0}
+"#;
+
+    #[test]
+    fn a_nested_package_that_keeps_its_own_version_of_a_peer_is_an_error() {
+        let g = graph(&NESTED_DISAGREEING.replace(
+            "UTIL_DEPS",
+            "    dependencies:\n      \
+             react-dom: {specifier: 18.2.0, version: 18.2.0(react@18.2.0)}\n",
+        ));
+        let err = fold(&g, "packages/app", &lib_and_util(&["react"])).unwrap_err();
+        let WorkspaceError::PeerDisagreement {
+            consumer,
+            package,
+            peer,
+            consumer_version,
+            package_version,
+        } = &err
+        else {
+            panic!("{err:?}");
+        };
+        // The provider is the package whose copy util is linked to.
+        assert_eq!(consumer, "packages/lib");
+        assert_eq!(package, "packages/util");
+        assert_eq!(peer, "react");
+        assert_eq!(consumer_version, "18.3.1");
+        assert_eq!(package_version, "18.2.0");
+    }
+
+    #[test]
+    fn a_nested_package_that_only_develops_against_another_version_is_fine() {
+        let g = graph(&NESTED_DISAGREEING.replace("UTIL_DEPS", ""));
+        let f = fold(&g, "packages/app", &lib_and_util(&["react"])).unwrap();
+        assert_eq!(
+            f.graph.nodes[UTIL].edges,
+            vec![edge("react", "react@18.3.1")]
+        );
+    }
+
+    /// lib and util link each other and both declare `react` a peer.
+    /// `LIB_DEPS` and `UTIL_DEPS` are their own dependency lines.
+    const PEER_CYCLE: &str = r#"
+  packages/app:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: link:../lib}
+  packages/lib:
+    dependencies:
+LIB_DEPS      util: {specifier: 'workspace:*', version: link:../util}
+  packages/util:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: link:../lib}
+UTIL_DEPS"#;
+
+    #[test]
+    fn a_cycle_of_packages_that_all_lack_a_peer_terminates_with_both_reported() {
+        let g = graph(&PEER_CYCLE.replace("LIB_DEPS", "").replace("UTIL_DEPS", ""));
+        let ms = manifests(&[
+            ("packages/lib", manifest("lib", &["react"])),
+            ("packages/util", manifest("util", &["react"])),
+        ]);
+        let f = fold(&g, "packages/app", &ms).unwrap();
+        assert_eq!(f.graph.nodes[LIB].edges, vec![edge("util", UTIL)]);
+        assert_eq!(f.graph.nodes[UTIL].edges, vec![edge("lib", LIB)]);
+        assert_eq!(
+            f.unlinked_peers,
+            vec![
+                unlinked("packages/lib", "react"),
+                unlinked("packages/util", "react")
+            ]
+        );
+    }
+
+    #[test]
+    fn in_a_cycle_the_package_nearest_the_importer_provides_its_own_entry() {
+        // Both list `react` as a dependency and a peer, at different
+        // versions, and nothing outside the cycle provides it. lib is
+        // reached first, so its own entry stands and util is linked to it.
+        let g = graph(
+            &PEER_CYCLE
+                .replace("LIB_DEPS", REACT_2)
+                .replace("UTIL_DEPS", REACT_3),
+        );
+        let ms = manifests(&[
+            ("packages/lib", manifest("lib", &["react"])),
+            ("packages/util", manifest("util", &["react"])),
+        ]);
+        let f = fold(&g, "packages/app", &ms).unwrap();
+        assert_eq!(
+            f.graph.nodes[LIB].edges,
+            vec![edge("react", "react@18.2.0"), edge("util", UTIL)]
+        );
+        assert_eq!(
+            f.graph.nodes[UTIL].edges,
+            vec![edge("lib", LIB), edge("react", "react@18.2.0")]
+        );
+        assert_eq!(f.unlinked_peers, vec![]);
+        assert_eq!(fold(&g, "packages/app", &ms).unwrap(), f);
     }
 
     #[test]

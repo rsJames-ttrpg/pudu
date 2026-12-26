@@ -1,0 +1,88 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+  injectWorkspacePackages: true
+
+importers:
+
+  .: {}
+
+  packages/app:
+    dependencies:
+      lib:
+        specifier: workspace:*
+        version: file:packages/lib
+      ms:
+        specifier: 2.1.3
+        version: 2.1.3
+
+  packages/lib:
+    dependencies:
+      mid:
+        specifier: workspace:*
+        version: file:packages/mid(ms@2.1.2)
+      ms:
+        specifier: 2.1.2
+        version: 2.1.2
+      ws-util:
+        specifier: workspace:*
+        version: file:packages/util(ms@2.1.2)
+
+  packages/mid:
+    dependencies:
+      ws-util:
+        specifier: workspace:*
+        version: file:packages/util(ms@2.1.3)
+
+  packages/util:
+    devDependencies:
+      ms:
+        specifier: 2.1.2
+        version: 2.1.2
+
+packages:
+
+  lib@file:packages/lib:
+    resolution: {directory: packages/lib, type: directory}
+
+  mid@file:packages/mid:
+    resolution: {directory: packages/mid, type: directory}
+
+  ms@2.1.2:
+    resolution: {integrity: sha512-sGkPx+VjMtmA6MX27oA4FBFELFCZZ4S4XqeGOXCv68tT+jb3vk/RyaKWP0PTKyWtmLSM0b+adUTEvbs1PEaH2w==}
+
+  ms@2.1.3:
+    resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}
+
+  ws-util@file:packages/util:
+    resolution: {directory: packages/util, type: directory}
+    peerDependencies:
+      ms: ^2.1.0
+
+snapshots:
+
+  lib@file:packages/lib:
+    dependencies:
+      mid: file:packages/mid(ms@2.1.2)
+      ms: 2.1.2
+      ws-util: file:packages/util(ms@2.1.2)
+
+  mid@file:packages/mid(ms@2.1.2):
+    dependencies:
+      ws-util: file:packages/util(ms@2.1.2)
+    transitivePeerDependencies:
+      - ms
+
+  ms@2.1.2: {}
+
+  ms@2.1.3: {}
+
+  ws-util@file:packages/util(ms@2.1.2):
+    dependencies:
+      ms: 2.1.2
+
+  ws-util@file:packages/util(ms@2.1.3):
+    dependencies:
+      ms: 2.1.3

@@ -8,8 +8,9 @@
 //! ones some platform's tree places reach `BUCK` (design §6.4).
 //!
 //! Workspace packages (spec §5) are placed too: each importer's link-form
-//! workspace dependencies are folded into its own copy of the graph, and an
-//! injected-form one is already a node. Their files come from a Buck target
+//! workspace dependencies are folded into its own copy of the graph, kept
+//! only while that importer's trees are built, and an injected-form one is
+//! already a node. Their files come from a Buck target
 //! per package, and their bins from the package's own `package.json`.
 
 use std::borrow::Cow;
@@ -107,10 +108,9 @@ pub fn run(check: bool) -> Result<()> {
         }
     }
 
-    // Every workspace package some importer depends on: its Buck target,
-    // its manifest, and each importer's graph with its link-form workspace
-    // dependencies folded in. All of it can fail, and all of it is settled
-    // before a file is written.
+    // Every workspace package some importer depends on: its Buck target
+    // and its manifest. Both can fail, as can folding below, and all of it
+    // is settled before a file is written.
     let package_prefix = config.package_prefix(&base);
     let workspace_importers = workspace::workspace_importers(&graph);
     let workspace_targets = workspace_importers
@@ -129,10 +129,6 @@ pub fn run(check: bool) -> Result<()> {
             workspace::read_manifest(&lockfile_dir, importer).map(|m| (importer.clone(), m))
         })
         .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let folded = importers
-        .iter()
-        .map(|&importer| Ok((importer, fold(&graph, importer, &manifests)?)))
-        .collect::<Result<BTreeMap<_, _>, WorkspaceError>>()?;
 
     // Two trees per importer (design §6.2): every root kind, and the
     // production-only one that leaves out dev dependencies. Each is built
@@ -140,15 +136,30 @@ pub fn run(check: bool) -> Result<()> {
     // §6.1), which is also what the hoist plan sees as installed: pnpm
     // hands a hoisted name to the runner-up when the winner is skipped. A
     // folded importer's synthetic workspace nodes join every platform's set.
+    //
+    // An importer with link-form workspace dependencies gets its own copy
+    // of the graph, which lives for this one pass of the loop: only the
+    // trees are kept. Nothing is written until the loop is done, so a fold
+    // that fails for any importer still fails before the first file.
     let all_kinds = [RootKind::Prod, RootKind::Dev, RootKind::Optional];
     let prod_kinds = [RootKind::Prod, RootKind::Optional];
     let no_nodes = BTreeSet::new();
     let mut trees: BTreeMap<TreeId, BTreeMap<String, buck::store::Tree>> = BTreeMap::new();
-    for (&importer, folded) in &folded {
-        let (tree_graph, added) = match folded {
+    for &importer in &importers {
+        let folded = fold(&graph, importer, &manifests)?;
+        let (tree_graph, added) = match &folded {
             Some(f) => (&f.graph, &f.added),
             None => (&graph, &no_nodes),
         };
+        // A peer with no link builds green and fails only when Node runs,
+        // like a dropped `link:`, so each one is named.
+        for unlinked in folded.iter().flat_map(|f| &f.unlinked_peers) {
+            eprintln!(
+                "warning: importer {importer}: workspace package {} declares peer {}, which \
+                 nothing in this tree provides; it gets no link",
+                unlinked.package, unlinked.peer
+            );
+        }
         for (platform, view) in &matrix.views {
             let nodes: Cow<BTreeSet<String>> = if added.is_empty() {
                 Cow::Borrowed(&view.nodes)
