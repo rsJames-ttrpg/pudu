@@ -215,12 +215,11 @@ jobs:
             echo "the production tree of a dev-only importer is not empty"; exit 1
           fi
         working-directory: ${{ env.FIXTURE }}
-      - name: no tree is generated at the cell root
+      - name: the tree is generated under the prefix and nothing at the cell root
         if: matrix.fixture == '06-layout'
         run: |
-          if buck2 targets //third-party/js/...; then
-            echo "targets exist under //third-party/js without the prefix"; exit 1
-          fi
+          test ! -e third-party
+          buck2 targets "//$JS_PKG/..." | grep -q packages_app_node_modules
         working-directory: ${{ env.FIXTURE }}
       # 02-platform-optional: esbuild, a dev dependency with one native package
       # per platform. These builds take no --target-platforms: the fixture's
@@ -342,6 +341,7 @@ jobs:
   buck2-build-macos:
     name: buck2 build and run on macOS arm64 (02-platform-optional and 01-pure-js, native)
     runs-on: macos-latest
+    timeout-minutes: 20
     env:
       FIXTURE: tests/fixtures/buck/02-platform-optional
       PURE_JS: tests/fixtures/buck/01-pure-js
@@ -376,14 +376,15 @@ jobs:
         working-directory: ${{ env.FIXTURE }}
       - name: the native tree holds the darwin-arm64 esbuild and nothing for Linux
         # No --target-platforms: the prelude's default platform on this host
-        # is prelude//os:macos with prelude//cpu:arm64, which matches the
-        # darwin-arm64 arm of the tree's select().
+        # carries prelude//os/constraints:macos and
+        # prelude//cpu/constraints:arm64, which match the darwin-arm64 arm of
+        # the tree's select().
         run: |
           out=$(buck2 build //third-party/js:root_node_modules --show-full-output)
           out=${out#* }
           bin="$out/.pnpm/@esbuild+darwin-arm64@0.23.0/node_modules/@esbuild/darwin-arm64/bin/esbuild"
           test -f "$bin"
-          file -L "$bin" | grep -q arm64
+          file -bL "$bin" | grep -q arm64
           test -f "$out/.pnpm/esbuild@0.23.0/node_modules/@esbuild/darwin-arm64/package.json"
           if find "$out" -name '*linux*' | grep .; then
             echo "the macOS tree holds Linux entries"; exit 1

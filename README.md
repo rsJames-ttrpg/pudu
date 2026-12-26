@@ -384,7 +384,7 @@ In practice this costs little: esbuild, `@swc/core`, sharp, rollup, lightningcss
 
 ## Scope
 
-**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc; musl is partial until S5.6), macOS arm64 (macOS CI is S5.6), workspaces (one tree per importer, with the workspace packages it depends on placed in it), peer-dependency instances, scoped registries.
+**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc; musl is partial until S5.6), macOS arm64 (built and run under buck2 in CI), workspaces (one tree per importer, with the workspace packages it depends on placed in it), peer-dependency instances, scoped registries.
 
 **Not in v1:** Windows; npm/yarn/bun lockfiles; running lifecycle scripts; bundling, TypeScript compilation, or test-runner rules (pudu emits dependency targets, it is not `rules_js`); Bazel output.
 
