@@ -282,7 +282,7 @@ fn a_failing_step_fails_the_action_and_later_steps_do_not_run() {
         steps: json!([["tool", "fail"], ["tool", "write", "{root}/marker", "ran"]]),
         ..Spec::default()
     });
-    run.assert_failed_naming(&["tool fail", "3"]);
+    run.assert_failed_naming(&["tool fail", "status 3"]);
     assert!(
         !run.root.join("marker").exists(),
         "the step after a failure ran"
@@ -389,4 +389,88 @@ fn env_reaches_the_steps() {
     });
     run.assert_ok();
     assert_eq!(run.read("env"), "production");
+}
+
+/// An `out` that is not a clean relative path must fail before any step runs.
+fn assert_out_rejected(out: &str) {
+    let run = node_run(Spec {
+        steps: json!([["tool", "write", "{root}/marker", "ran"]]),
+        out,
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&["out", &format!("`{out}`")]);
+    assert!(
+        !run.root.join("marker").exists(),
+        "a step ran although out = {out:?} is not allowed"
+    );
+}
+
+#[test]
+fn an_out_of_dot_is_rejected_before_any_step_runs() {
+    assert_out_rejected(".");
+}
+
+#[test]
+fn an_out_that_escapes_the_working_directory_is_rejected() {
+    assert_out_rejected("../escape");
+    assert_out_rejected("a/../../escape");
+}
+
+#[test]
+fn an_absolute_out_is_rejected() {
+    assert_out_rejected("/etc");
+}
+
+#[test]
+fn an_empty_out_is_rejected() {
+    assert_out_rejected("");
+}
+
+#[test]
+fn the_working_directory_is_stable_under_buck_scratch_path() {
+    // The manifest names no scratch, so the root comes from BUCK_SCRATCH_PATH
+    // and the working directory under it must not be random.
+    let cwd_of_one_run = || {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fake_tree(&root.join("tree"));
+        let scratch = root.join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let manifest = root.join("manifest.json");
+        std::fs::write(
+            &manifest,
+            json!({
+                "srcs": {},
+                "node_modules": root.join("tree"),
+                "steps": [["tool", "cwd", "out/cwd"]],
+                "env": {},
+                "out": "out",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script = root.join("node_run.cjs");
+        std::fs::write(&script, NODE_RUN_CJS).unwrap();
+        let output = std::process::Command::new("node")
+            .arg(&script)
+            .arg(&manifest)
+            .arg(root.join("result"))
+            .env("BUCK_SCRATCH_PATH", &scratch)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let cwd = std::fs::read_to_string(root.join("result/cwd")).unwrap();
+        // The scratch directory itself differs between runs here; what
+        // Buck fixes is the path, so compare relative to it.
+        cwd.strip_prefix(scratch.to_str().unwrap())
+            .unwrap()
+            .to_owned()
+    };
+    let first = cwd_of_one_run();
+    assert_eq!(first, cwd_of_one_run());
+    assert_eq!(first, "/work");
 }

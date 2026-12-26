@@ -130,19 +130,17 @@ pub fn run(check: bool) -> Result<()> {
     // emitted lives here, not in validation.
     let generated = buck::generate(entries, &config.platforms, &trees, &config.third_party_dir)?;
 
+    // The summary counts what `BUCK` holds: `entries` also has rows no tree
+    // places, which get no `npm_package`.
+    let emitted = buck::emit::placed_packages(entries, &trees).len();
+
     if check {
         generated.check(&third_party_dir)?;
-        eprintln!(
-            "generated files are up to date ({} packages)",
-            entries.len()
-        );
+        eprintln!("generated files are up to date ({emitted} packages)");
         return Ok(());
     }
 
     generated.write(&third_party_dir)?;
-    eprintln!(
-        "wrote BUCK, pudu.bzl and config/BUCK ({} packages)",
-        entries.len()
-    );
+    eprintln!("wrote BUCK, pudu.bzl and config/BUCK ({emitted} packages)");
     Ok(())
 }

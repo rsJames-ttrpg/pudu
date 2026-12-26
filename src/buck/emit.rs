@@ -80,6 +80,11 @@ struct TreeTargets<'t> {
 
 impl<'t> TreeTargets<'t> {
     fn plan(id: &TreeId, per_platform: &'t BTreeMap<String, store::Tree>) -> Self {
+        debug_assert!(
+            !per_platform.is_empty(),
+            "{} has no per-platform trees; every tree is built once per configured platform",
+            id.describe()
+        );
         let public = id.target();
         // Distinct trees in first-seen order; each is named after the first
         // platform key (in key order) that produces it.
@@ -116,6 +121,25 @@ impl<'t> TreeTargets<'t> {
     }
 }
 
+/// The table rows some emitted tree places: the packages that get an
+/// `npm_package`. The table is lockfile-wide (`pudu vendor` fetches for every
+/// platform), so a package pruned everywhere, or reachable only through a
+/// pruned parent, has a row but no consumer. `buckify` reports this count.
+pub fn placed_packages<'a>(
+    entries: &'a BTreeMap<String, Entry>,
+    trees: &BTreeMap<TreeId, BTreeMap<String, store::Tree>>,
+) -> Vec<(&'a String, &'a Entry)> {
+    let placed: BTreeSet<&str> = trees
+        .values()
+        .flat_map(BTreeMap::values)
+        .flat_map(|t| t.copies.values().map(String::as_str))
+        .collect();
+    entries
+        .iter()
+        .filter(|(k, _)| placed.contains(k.as_str()))
+        .collect()
+}
+
 pub fn render(
     entries: &BTreeMap<String, Entry>,
     trees: &BTreeMap<TreeId, BTreeMap<String, store::Tree>>,
@@ -135,18 +159,7 @@ pub fn render(
     }
 
     // TD-S2-01: only packages some emitted tree places get an `npm_package`.
-    // The table is lockfile-wide (`pudu vendor` fetches for every platform),
-    // so a package pruned everywhere, or reachable only through a pruned
-    // parent, has a row but no consumer.
-    let placed: BTreeSet<&str> = trees
-        .values()
-        .flat_map(BTreeMap::values)
-        .flat_map(|t| t.copies.values().map(String::as_str))
-        .collect();
-    let packages: Vec<(&String, &Entry)> = entries
-        .iter()
-        .filter(|(k, _)| placed.contains(k.as_str()))
-        .collect();
+    let packages = placed_packages(entries, trees);
 
     let planned: Vec<(&TreeId, TreeTargets)> = trees
         .iter()
