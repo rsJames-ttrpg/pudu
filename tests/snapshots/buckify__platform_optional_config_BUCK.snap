@@ -8,6 +8,15 @@ expression: "std::fs::read_to_string(tp.join(\"config/BUCK\")).unwrap()"
 ##
 
 config_setting(
+    name = "darwin-arm64",
+    constraint_values = [
+        "prelude//cpu/constraints:arm64",
+        "prelude//os/constraints:macos",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+config_setting(
     name = "linux-arm64",
     constraint_values = [
         "prelude//cpu/constraints:arm64",

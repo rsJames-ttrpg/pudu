@@ -93,9 +93,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 05-workspace]
+        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 05-workspace, 06-layout]
+        include:
+          # pudu.toml below the cell root: `[buck] package_prefix` in it.
+          - fixture: 06-layout
+            package_prefix: apps/web
     env:
       FIXTURE: tests/fixtures/buck/${{ matrix.fixture }}
+      # Where pudu.toml is, and the Buck package of the generated tree. With
+      # no package_prefix they are the fixture root and third-party/js.
+      PUDU_DIR: tests/fixtures/buck/${{ matrix.fixture }}${{ matrix.package_prefix && format('/{0}', matrix.package_prefix) || '' }}
+      JS_PKG: ${{ matrix.package_prefix && format('{0}/', matrix.package_prefix) || '' }}third-party/js
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -123,14 +131,14 @@ jobs:
           git -C /tmp/buck2src sparse-checkout set prelude
           cp -r /tmp/buck2src/prelude "$FIXTURE/prelude"
       - name: pudu buckify
-        run: cargo run -- -C "$FIXTURE" buckify
+        run: cargo run -- -C "$PUDU_DIR" buckify
       - name: pudu buckify --check
         # Generated files are gitignored, so nothing else in CI proves the
         # emitter agrees with itself across runs. A nondeterministic emitter
         # must fail this job.
-        run: cargo run -- -C "$FIXTURE" buckify --check
+        run: cargo run -- -C "$PUDU_DIR" buckify --check
       - name: buck2 build
-        run: buck2 build //third-party/js/...
+        run: buck2 build "//$JS_PKG/..."
         working-directory: ${{ env.FIXTURE }}
       - name: the space-rooted package and a bin sub-target resolve
         if: matrix.fixture == '01-pure-js'
@@ -181,6 +189,37 @@ jobs:
           echo "$out"
           want=$(printf '%s\n' "lib ok" "util ok" "shared one copy" "versions ok" "peer ok" "bin ok")
           test "$out" = "$want"
+        working-directory: ${{ env.FIXTURE }}
+      # 06-layout: pudu.toml in apps/web below the cell root (package_prefix),
+      # NodeToolchainInfo from a shared file outside the tree (toolchain_bzl),
+      # a custom Node toolchain (node_toolchain), and an importer with only
+      # dev dependencies.
+      - name: buck2 run (prefixed tree, under the custom Node)
+        # ms ok: the app resolves its dependency through the prefixed tree.
+        # node custom: the launcher ran under root//build/node:custom, whose
+        # wrapper sets the marker, and not under a system node.
+        if: matrix.fixture == '06-layout'
+        run: |
+          out=$(buck2 run //apps/web/packages/app:main)
+          echo "$out"
+          echo "$out" | grep -qx "ms ok"
+          echo "$out" | grep -qx "node custom"
+        working-directory: ${{ env.FIXTURE }}
+      - name: the dev-only importer's production tree builds and is empty
+        if: matrix.fixture == '06-layout'
+        run: |
+          out=$(buck2 build //apps/web/third-party/js:packages_tools_node_modules_prod --show-full-output)
+          out=${out#* }
+          test -d "$out"
+          if find "$out" -mindepth 1 | grep .; then
+            echo "the production tree of a dev-only importer is not empty"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: the tree is generated under the prefix and nothing at the cell root
+        if: matrix.fixture == '06-layout'
+        run: |
+          test ! -e third-party
+          buck2 targets "//$JS_PKG/..." | grep -q packages_app_node_modules
         working-directory: ${{ env.FIXTURE }}
       # 02-platform-optional: esbuild, a dev dependency with one native package
       # per platform. These builds take no --target-platforms: the fixture's
@@ -298,3 +337,81 @@ jobs:
           test -f "$out/bundle.js"
           test "$(node "$out/bundle.js")" = 172800000
         working-directory: ${{ env.FIXTURE }}
+
+  buck2-build-macos:
+    name: buck2 build and run on macOS arm64 (02-platform-optional and 01-pure-js, native)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      FIXTURE: tests/fixtures/buck/02-platform-optional
+      PURE_JS: tests/fixtures/buck/01-pure-js
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: install buck2 (pinned release)
+        # The same pin as the Linux jobs, so they cannot drift apart.
+        run: |
+          command -v zstd || brew install zstd
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o buck2.zst https://github.com/facebook/buck2/releases/download/2026-08-22/buck2-aarch64-apple-darwin.zst
+          zstd -d buck2.zst -o "$HOME/.local/bin/buck2"
+          chmod +x "$HOME/.local/bin/buck2"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: vendor the prelude at the matching pin
+        run: |
+          git clone --depth 1 --branch 2026-08-22 --filter=blob:none --sparse \
+            https://github.com/facebook/buck2.git /tmp/buck2src
+          git -C /tmp/buck2src sparse-checkout set prelude
+          cp -r /tmp/buck2src/prelude "$FIXTURE/prelude"
+      - name: pudu buckify
+        run: cargo run -- -C "$FIXTURE" buckify
+      - name: pudu buckify --check
+        run: cargo run -- -C "$FIXTURE" buckify --check
+      - name: buck2 build
+        run: buck2 build //third-party/js/...
+        working-directory: ${{ env.FIXTURE }}
+      - name: the native tree holds the darwin-arm64 esbuild and nothing for Linux
+        # No --target-platforms: the prelude's default platform on this host
+        # carries prelude//os/constraints:macos and
+        # prelude//cpu/constraints:arm64, which match the darwin-arm64 arm of
+        # the tree's select().
+        run: |
+          out=$(buck2 build //third-party/js:root_node_modules --show-full-output)
+          out=${out#* }
+          bin="$out/.pnpm/@esbuild+darwin-arm64@0.23.0/node_modules/@esbuild/darwin-arm64/bin/esbuild"
+          test -f "$bin"
+          file -bL "$bin" | grep -q arm64
+          test -f "$out/.pnpm/esbuild@0.23.0/node_modules/@esbuild/darwin-arm64/package.json"
+          if find "$out" -name '*linux*' | grep .; then
+            echo "the macOS tree holds Linux entries"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: the bundle builds natively with the darwin-arm64 esbuild
+        run: |
+          out=$(buck2 build //:bundle --show-full-output)
+          out=${out#* }
+          test -f "$out/bundle.js"
+          test "$(node "$out/bundle.js")" = 172800000
+        working-directory: ${{ env.FIXTURE }}
+      # 01-pure-js: its trees are plain targets with no select(), so they
+      # build on any host; this is the `buck2 run` of a node_binary on macOS.
+      - name: 01-pure-js, the prelude, buckify and buckify --check
+        run: |
+          cp -r /tmp/buck2src/prelude "$PURE_JS/prelude"
+          cargo run -- -C "$PURE_JS" buckify
+          cargo run -- -C "$PURE_JS" buckify --check
+      - name: 01-pure-js, buck2 build
+        run: buck2 build //third-party/js/...
+        working-directory: ${{ env.PURE_JS }}
+      - name: 01-pure-js, buck2 run (the store must actually resolve)
+        run: |
+          out=$(buck2 run //packages/app:main)
+          echo "$out"
+          echo "$out" | grep -q "hello from pudu"
+          echo "$out" | grep -q "/.pnpm/debug@4.3.4/node_modules/debug/"
+          echo "$out" | grep -q "/.pnpm/ms@2.1.2/node_modules/ms/"
+        working-directory: ${{ env.PURE_JS }}
