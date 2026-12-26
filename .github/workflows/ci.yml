@@ -93,9 +93,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 05-workspace]
+        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 05-workspace, 06-layout]
+        include:
+          # pudu.toml below the cell root: `[buck] package_prefix` in it.
+          - fixture: 06-layout
+            package_prefix: apps/web
     env:
       FIXTURE: tests/fixtures/buck/${{ matrix.fixture }}
+      # Where pudu.toml is, and the Buck package of the generated tree. With
+      # no package_prefix they are the fixture root and third-party/js.
+      PUDU_DIR: tests/fixtures/buck/${{ matrix.fixture }}${{ matrix.package_prefix && format('/{0}', matrix.package_prefix) || '' }}
+      JS_PKG: ${{ matrix.package_prefix && format('{0}/', matrix.package_prefix) || '' }}third-party/js
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -123,14 +131,14 @@ jobs:
           git -C /tmp/buck2src sparse-checkout set prelude
           cp -r /tmp/buck2src/prelude "$FIXTURE/prelude"
       - name: pudu buckify
-        run: cargo run -- -C "$FIXTURE" buckify
+        run: cargo run -- -C "$PUDU_DIR" buckify
       - name: pudu buckify --check
         # Generated files are gitignored, so nothing else in CI proves the
         # emitter agrees with itself across runs. A nondeterministic emitter
         # must fail this job.
-        run: cargo run -- -C "$FIXTURE" buckify --check
+        run: cargo run -- -C "$PUDU_DIR" buckify --check
       - name: buck2 build
-        run: buck2 build //third-party/js/...
+        run: buck2 build "//$JS_PKG/..."
         working-directory: ${{ env.FIXTURE }}
       - name: the space-rooted package and a bin sub-target resolve
         if: matrix.fixture == '01-pure-js'
@@ -181,6 +189,38 @@ jobs:
           echo "$out"
           want=$(printf '%s\n' "lib ok" "util ok" "shared one copy" "versions ok" "peer ok" "bin ok")
           test "$out" = "$want"
+        working-directory: ${{ env.FIXTURE }}
+      # 06-layout: pudu.toml in apps/web below the cell root (package_prefix),
+      # NodeToolchainInfo from a shared file outside the tree (toolchain_bzl),
+      # a custom Node toolchain (node_toolchain), and an importer with only
+      # dev dependencies.
+      - name: buck2 run (prefixed tree, under the custom Node)
+        # ms ok: the app resolves its dependency through the prefixed tree.
+        # node custom: the launcher ran under root//build/node:custom, whose
+        # wrapper sets the marker, and not under a system node.
+        if: matrix.fixture == '06-layout'
+        run: |
+          out=$(buck2 run //apps/web/packages/app:main)
+          echo "$out"
+          echo "$out" | grep -qx "ms ok"
+          echo "$out" | grep -qx "node custom"
+        working-directory: ${{ env.FIXTURE }}
+      - name: the dev-only importer's production tree builds and is empty
+        if: matrix.fixture == '06-layout'
+        run: |
+          out=$(buck2 build //apps/web/third-party/js:packages_tools_node_modules_prod --show-full-output)
+          out=${out#* }
+          test -d "$out"
+          if find "$out" -mindepth 1 | grep .; then
+            echo "the production tree of a dev-only importer is not empty"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: no tree is generated at the cell root
+        if: matrix.fixture == '06-layout'
+        run: |
+          if buck2 targets //third-party/js/...; then
+            echo "targets exist under //third-party/js without the prefix"; exit 1
+          fi
         working-directory: ${{ env.FIXTURE }}
       # 02-platform-optional: esbuild, a dev dependency with one native package
       # per platform. These builds take no --target-platforms: the fixture's

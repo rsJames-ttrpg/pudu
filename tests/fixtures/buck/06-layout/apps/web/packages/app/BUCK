@@ -1,0 +1,9 @@
+load("//apps/web/third-party/js:pudu.bzl", "node_binary")
+
+node_binary(
+    name = "main",
+    main = "main.js",
+    srcs = ["main.js", "package.json"],
+    node_modules = "//apps/web/third-party/js:packages_app_node_modules",
+    visibility = ["PUBLIC"],
+)
