@@ -352,6 +352,39 @@ fn the_summary_counts_the_package_targets_emitted() {
     assert_eq!(count_in(&out.stderr), emitted);
 }
 
+/// An importer with no dependencies at all still gets both trees, each
+/// placing nothing: the README promises every importer its two targets, and a
+/// `node_run` in that package needs a tree to name.
+#[test]
+fn an_importer_with_no_dependencies_gets_both_trees_placing_nothing() {
+    let f = Fixture::new();
+    let lock_path = f.dir.path().join("pnpm-lock.yaml");
+    let lock = std::fs::read_to_string(&lock_path).unwrap().replacen(
+        "\npackages:\n",
+        "\n  packages/lib: {}\n\npackages:\n",
+        1,
+    );
+    std::fs::write(&lock_path, lock).unwrap();
+    f.cmd().arg("vendor").assert().success();
+    f.cmd().arg("buckify").assert().success();
+
+    let buck = f.read("BUCK");
+    for name in [
+        "packages_lib_node_modules",
+        "packages_lib_node_modules_prod",
+    ] {
+        let tree = buck
+            .split_once(&format!("node_modules_tree(\n    name = \"{name}\",\n"))
+            .map(|(_, rest)| rest.split_once("\n)\n").expect("the tree is closed").0)
+            .unwrap_or_else(|| panic!("{name} must be emitted: {buck}"));
+        assert!(
+            !tree.contains("copies") && !tree.contains("links"),
+            "{name} must place no package: {tree}"
+        );
+    }
+    f.cmd().args(["buckify", "--check"]).assert().success();
+}
+
 #[test]
 fn buckify_check_is_stable_with_per_platform_trees() {
     let f = Fixture::new();

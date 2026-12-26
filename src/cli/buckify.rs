@@ -66,12 +66,14 @@ pub fn run(check: bool) -> Result<()> {
         Loaded::Absent | Loaded::WrongVersion(_) => &empty,
     };
 
+    // Every importer the lockfile lists, including one with no dependencies
+    // at all: it has no roots, but still gets its two (empty) trees.
     let importers: std::collections::BTreeSet<&str> =
-        graph.roots.iter().map(|r| r.importer.as_str()).collect();
+        lockfile.importers.keys().map(String::as_str).collect();
 
     // `link:`, `file:` and `workspace:` roots point at another importer, not
     // at a registry package, and S5's store layout has nothing to point a
-    // symlink at. S5.5 resolves them. Dropped in silence they would be this
+    // symlink at. S5.6 resolves them. Dropped in silence they would be this
     // branch's defining hazard — a tree missing a top-level entry builds
     // green and fails only when Node runs — so each one is named here.
     for importer in &importers {
@@ -80,7 +82,7 @@ pub fn run(check: bool) -> Result<()> {
             eprintln!(
                 "warning: importer {importer}: {} depend(s) on another workspace \
                  package (link:/file:/workspace:) and are not yet materialized \
-                 in the generated node_modules tree (S5.5)",
+                 in the generated node_modules tree (S5.6)",
                 unresolved.join(", ")
             );
         }
