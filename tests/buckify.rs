@@ -893,6 +893,99 @@ fn the_layout_fixture_generates_prefixed_labels_and_the_custom_toolchain() {
     );
 }
 
+/// The text of the `node_modules_tree(` rule called `name`: from its `name =`
+/// line to the next blank line.
+fn tree_rule<'a>(buck: &'a str, name: &str) -> &'a str {
+    let start = buck
+        .find(&format!("name = \"{name}\""))
+        .unwrap_or_else(|| panic!("no rule named {name}: {buck}"));
+    let rest = &buck[start..];
+    &rest[..rest.find("\n\n").unwrap_or(rest.len())]
+}
+
+#[test]
+fn the_musl_fixture_splits_its_trees_by_libc() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/04-musl");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+
+    common::pudu(tmp.path()).arg("buckify").assert().success();
+
+    let tp = tmp.path().join("third-party/js");
+    let buck = std::fs::read_to_string(tp.join("BUCK")).unwrap();
+    let config = std::fs::read_to_string(tp.join("config/BUCK")).unwrap();
+
+    // The two platforms differ only in libc, so the config tests the abi.
+    assert!(
+        config.contains(r#""prelude//abi/constraints:gnu""#),
+        "{config}"
+    );
+    assert!(
+        config.contains(r#""prelude//abi/constraints:musl""#),
+        "{config}"
+    );
+
+    // The full tree chooses between one tree per platform.
+    for platform in ["linux-x64-gnu", "linux-x64-musl"] {
+        let arm =
+            format!(r#""//third-party/js/config:{platform}": ":root_node_modules--{platform}""#);
+        assert!(buck.contains(&arm), "missing the {platform} arm: {buck}");
+    }
+
+    // Each tree holds its own libc's binary and not the other's.
+    let gnu = tree_rule(&buck, "root_node_modules--linux-x64-gnu");
+    assert!(gnu.contains("rollup-linux-x64-gnu"), "{gnu}");
+    assert!(!gnu.contains("rollup-linux-x64-musl"), "{gnu}");
+    let musl = tree_rule(&buck, "root_node_modules--linux-x64-musl");
+    assert!(musl.contains("rollup-linux-x64-musl"), "{musl}");
+    assert!(!musl.contains("rollup-linux-x64-gnu"), "{musl}");
+
+    insta::assert_snapshot!("musl_BUCK", buck);
+    insta::assert_snapshot!("musl_config_BUCK", config);
+}
+
+#[test]
+fn the_musl_fixture_with_a_stock_lockfile_emits_one_tree() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/04-musl");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+
+    // A lockfile as pnpm writes it against the public registry: no `libc`.
+    let lock_path = tmp.path().join("pnpm-lock.yaml");
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    let kept: Vec<&str> = lock
+        .lines()
+        .filter(|l| !l.trim().starts_with("libc: ["))
+        .collect();
+    assert_eq!(
+        lock.lines().count() - kept.len(),
+        2,
+        "expected two libc lines"
+    );
+    std::fs::write(&lock_path, kept.join("\n") + "\n").unwrap();
+
+    common::pudu(tmp.path()).arg("buckify").assert().success();
+
+    let buck = std::fs::read_to_string(tmp.path().join("third-party/js/BUCK")).unwrap();
+    assert!(
+        !buck.contains("select("),
+        "one tree needs no select: {buck}"
+    );
+    assert!(
+        !buck.contains("--linux-x64-"),
+        "no per-platform trees: {buck}"
+    );
+    for pkg in [
+        "@rollup+rollup-linux-x64-gnu@4.40.0",
+        "@rollup+rollup-linux-x64-musl@4.40.0",
+    ] {
+        assert!(
+            buck.contains(pkg),
+            "the shared tree must hold {pkg}: {buck}"
+        );
+    }
+}
+
 #[test]
 fn the_platform_optional_fixture_emits_stable_output() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
