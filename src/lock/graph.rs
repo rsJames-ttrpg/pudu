@@ -118,30 +118,31 @@ fn is_link_version(version: &str) -> bool {
 
 /// Join `relative` onto the importer directory `base` and normalize, without
 /// touching the filesystem. `base` is an importer key (`.` for the root).
-/// The result is an importer key too: `.` for the lockfile directory itself.
-/// `None` when the path climbs above the lockfile directory.
+/// The result is an importer key too: `.` for the lockfile directory itself,
+/// and leading `..` components for a directory above it, which pnpm allows
+/// as an importer.
 ///
 /// ```text
-/// ("packages/app", "../lib") -> Some("packages/lib")
-/// ("packages/app", "../..")  -> Some(".")
-/// (".", "packages/lib")      -> Some("packages/lib")
-/// ("packages/app", "../../..") -> None
+/// ("packages/app", "../lib") -> "packages/lib"
+/// ("packages/app", "../..")  -> "."
+/// (".", "packages/lib")      -> "packages/lib"
+/// ("packages/app", "../../../shared") -> "../shared"
 /// ```
-pub fn normalize_importer_path(base: &str, relative: &str) -> Option<String> {
+pub fn normalize_importer_path(base: &str, relative: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for seg in base.split('/').chain(relative.split('/')) {
         match seg {
             "" | "." => {}
-            ".." => {
-                parts.pop()?;
+            ".." if parts.last().is_some_and(|p| *p != "..") => {
+                parts.pop();
             }
             other => parts.push(other),
         }
     }
     if parts.is_empty() {
-        Some(".".to_string())
+        ".".to_string()
     } else {
-        Some(parts.join("/"))
+        parts.join("/")
     }
 }
 
@@ -263,8 +264,10 @@ impl Graph {
             })?;
 
             let workspace = match &meta.resolution {
-                Resolution::Directory { directory, .. } => normalize_importer_path(".", directory)
-                    .filter(|d| lockfile.importers.contains_key(d)),
+                Resolution::Directory { directory, .. } => {
+                    Some(normalize_importer_path(".", directory))
+                        .filter(|d| lockfile.importers.contains_key(d))
+                }
                 _ => None,
             };
 
@@ -353,7 +356,7 @@ impl Graph {
                         let link = dep
                             .version
                             .strip_prefix("link:")
-                            .and_then(|rel| normalize_importer_path(importer, rel))
+                            .map(|rel| normalize_importer_path(importer, rel))
                             .filter(|k| lockfile.importers.contains_key(k));
                         (None, link)
                     } else {
@@ -681,19 +684,37 @@ snapshots:
     #[test]
     fn normalize_importer_path_joins_and_normalizes() {
         assert_eq!(
-            normalize_importer_path("packages/app", "../lib").as_deref(),
-            Some("packages/lib")
+            normalize_importer_path("packages/app", "../lib"),
+            "packages/lib"
         );
+        assert_eq!(normalize_importer_path("packages/app", "../.."), ".");
+        assert_eq!(normalize_importer_path(".", "packages/lib"), "packages/lib");
+    }
+
+    #[test]
+    fn a_path_above_the_lockfile_directory_keeps_its_leading_parent_components() {
+        assert_eq!(normalize_importer_path("packages/app", "../../.."), "..");
+        assert_eq!(normalize_importer_path(".", ".."), "..");
         assert_eq!(
-            normalize_importer_path("packages/app", "../..").as_deref(),
-            Some(".")
+            normalize_importer_path("packages/app", "../../../shared"),
+            "../shared"
         );
-        assert_eq!(
-            normalize_importer_path(".", "packages/lib").as_deref(),
-            Some("packages/lib")
-        );
-        assert_eq!(normalize_importer_path("packages/app", "../../.."), None);
-        assert_eq!(normalize_importer_path(".", ".."), None);
+        assert_eq!(normalize_importer_path("../a", "../b"), "../b");
+        assert_eq!(normalize_importer_path("../a", "../../b"), "../../b");
+    }
+
+    #[test]
+    fn a_link_to_an_importer_above_the_lockfile_directory_records_it() {
+        let lock = LINK_LOCK
+            .replace("LINK", "link:../../../shared")
+            .replace("  packages/lib:", "  ../shared:");
+        let g = build(&lock);
+        let r = g
+            .roots
+            .iter()
+            .find(|r| r.importer == "packages/app")
+            .unwrap();
+        assert_eq!(r.link.as_deref(), Some("../shared"));
     }
 
     #[test]

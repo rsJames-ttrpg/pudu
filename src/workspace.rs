@@ -26,8 +26,10 @@ pub struct Manifest {
 /// lockfile directory itself.
 ///
 /// `bin` follows the rules `tarball` applies to a registry package: the string
-/// form is named after the package without its scope, and a bin whose name
-/// pnpm would reject or whose path leaves the package is left out.
+/// form is named after the package without its scope. Where `tarball` leaves
+/// out a bin whose name pnpm would reject or whose path leaves the package,
+/// this is the user's own source, so such a bin (or one whose path is not a
+/// string) is [`WorkspaceError::ManifestInvalid`] instead.
 pub fn read_manifest(lockfile_dir: &Path, importer: &str) -> Result<Manifest, WorkspaceError> {
     let path = lockfile_dir.join(importer).join("package.json");
     let text =
@@ -49,23 +51,38 @@ pub fn read_manifest(lockfile_dir: &Path, importer: &str) -> Result<Manifest, Wo
     };
 
     let mut bin = BTreeMap::new();
-    let mut add = |bin_name: &str, rel: &str| {
-        if is_url_safe(bin_name)
-            && let Some(rel) = contained_path(rel)
-        {
-            bin.insert(bin_name.to_string(), rel);
+    let mut add = |bin_name: &str, rel: &Value| -> Result<(), WorkspaceError> {
+        let Some(rel) = rel.as_str() else {
+            return Err(invalid(format!(
+                "bin `{bin_name}`: its path is not a string"
+            )));
+        };
+        if !is_url_safe(bin_name) {
+            return Err(invalid(format!(
+                "bin `{bin_name}`: the name is not one pnpm can link"
+            )));
         }
+        let Some(contained) = contained_path(rel) else {
+            return Err(invalid(format!(
+                "bin `{bin_name}`: the path `{rel}` leaves the package"
+            )));
+        };
+        bin.insert(bin_name.to_string(), contained);
+        Ok(())
     };
     match object.get("bin") {
-        Some(Value::String(rel)) => add(command_name(&name), rel),
+        None => {}
+        Some(rel @ Value::String(_)) => add(command_name(&name), rel)?,
         Some(Value::Object(map)) => {
             for (raw, rel) in map {
-                if let Some(rel) = rel.as_str() {
-                    add(command_name(raw), rel);
-                }
+                add(command_name(raw), rel)?;
             }
         }
-        _ => {}
+        Some(_) => {
+            return Err(invalid(
+                "`bin` is neither a path nor an object of paths".to_string(),
+            ));
+        }
     }
 
     let peer_dependencies = object
@@ -485,6 +502,51 @@ mod tests {
             matches!(err, WorkspaceError::ManifestInvalid { .. }),
             "{err:?}"
         );
+    }
+
+    /// `read_manifest`'s error reason for `json` at `packages/lib`, which
+    /// must be `ManifestInvalid` naming that file.
+    fn invalid_reason(json: &str) -> String {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "packages/lib", json);
+        match read_manifest(d.path(), "packages/lib").unwrap_err() {
+            WorkspaceError::ManifestInvalid { path, reason } => {
+                assert_eq!(path, d.path().join("packages/lib/package.json"));
+                reason
+            }
+            err => panic!("{err:?}"),
+        }
+    }
+
+    #[test]
+    fn a_bin_name_pnpm_would_reject_is_invalid_and_named() {
+        let reason = invalid_reason(r#"{"name":"lib","bin":{"bad name":"cli.js"}}"#);
+        assert!(reason.contains("bin `bad name`"), "{reason}");
+    }
+
+    #[test]
+    fn a_string_bin_whose_derived_name_is_unsafe_is_invalid() {
+        let reason = invalid_reason(r#"{"name":"@scope/bad name","bin":"cli.js"}"#);
+        assert!(reason.contains("bin `bad name`"), "{reason}");
+    }
+
+    #[test]
+    fn a_bin_path_that_leaves_the_package_is_invalid_and_named() {
+        let reason = invalid_reason(r#"{"name":"lib","bin":{"lib":"../outside.js"}}"#);
+        assert!(reason.contains("bin `lib`"), "{reason}");
+        assert!(reason.contains("../outside.js"), "{reason}");
+    }
+
+    #[test]
+    fn a_bin_path_that_is_not_a_string_is_invalid_and_named() {
+        let reason = invalid_reason(r#"{"name":"lib","bin":{"lib":3}}"#);
+        assert!(reason.contains("bin `lib`"), "{reason}");
+    }
+
+    #[test]
+    fn a_bin_that_is_neither_a_path_nor_an_object_is_invalid() {
+        let reason = invalid_reason(r#"{"name":"lib","bin":["cli.js"]}"#);
+        assert!(reason.contains("`bin`"), "{reason}");
     }
 
     #[test]

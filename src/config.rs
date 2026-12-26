@@ -317,8 +317,9 @@ impl Config {
     ///
     /// A `[workspace.targets]` entry is returned verbatim. Otherwise it is
     /// `//<package_prefix>/<lockfile dir>/<importer>:<package_target>`, with
-    /// empty components dropped; the root importer `.` adds nothing.
-    #[allow(dead_code)] // consumed by the buckify wiring in a later task
+    /// empty components dropped; the root importer `.` adds nothing. An
+    /// importer with a `..` component (one outside the lockfile's directory)
+    /// has no default: [`LabelError::ImporterOutside`].
     pub(crate) fn workspace_target(
         &self,
         package_prefix: &Path,
@@ -326,6 +327,12 @@ impl Config {
     ) -> std::result::Result<String, LabelError> {
         if let Some(label) = self.workspace.targets.get(importer) {
             return Ok(label.clone());
+        }
+        if Path::new(importer)
+            .components()
+            .any(|c| c == Component::ParentDir)
+        {
+            return Err(LabelError::ImporterOutside(importer.to_string()));
         }
         let prefix = package_prefix_label(package_prefix).map_err(LabelError::Prefix)?;
         let lockfile_dir = self.lockfile_path.parent().unwrap_or(Path::new(""));
@@ -597,11 +604,14 @@ pub(crate) fn package_label(
     })
 }
 
-/// Which half of a package label was unusable, with the reason.
+/// Which part of a label was unusable, with the reason.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LabelError {
     Prefix(String),
     ThirdPartyDir(String),
+    /// A workspace importer key with a `..` component, which no default
+    /// label can express.
+    ImporterOutside(String),
 }
 
 /// `third_party_dir` as a Buck label path, or the reason it cannot be one.
@@ -1384,6 +1394,21 @@ registry_rev = "deadbeef"
         assert_eq!(
             c.workspace_target(Path::new("apps/web"), ".").unwrap(),
             "//apps/web/js:pkg"
+        );
+    }
+
+    #[test]
+    fn an_importer_outside_the_lockfile_directory_has_no_default_label() {
+        let c = workspace_cfg("");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "../shared"),
+            Err(LabelError::ImporterOutside("../shared".to_string()))
+        );
+        // An explicit target needs no derivation, so it still stands.
+        let c = workspace_cfg("[workspace.targets]\n\"../shared\" = \"//shared:pkg\"\n");
+        assert_eq!(
+            c.workspace_target(Path::new(""), "../shared").unwrap(),
+            "//shared:pkg"
         );
     }
 
