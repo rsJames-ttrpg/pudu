@@ -1,0 +1,46 @@
+load("@prelude//platforms:defs.bzl", "execution_platform", "host_configuration")
+
+# Target platform for glibc Linux on x86_64. The musl rollup binary is left
+# out of the tree built under it.
+platform(
+    name = "linux-x64-gnu",
+    constraint_values = [
+        "prelude//abi/constraints:gnu",
+        "prelude//cpu/constraints:x86_64",
+        "prelude//os/constraints:linux",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+# Target platform for musl Linux on x86_64. The glibc rollup binary is left
+# out of the tree built under it.
+platform(
+    name = "linux-x64-musl",
+    constraint_values = [
+        "prelude//abi/constraints:musl",
+        "prelude//cpu/constraints:x86_64",
+        "prelude//os/constraints:linux",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+# The constraints the execution platform below reports for the build machine.
+config_setting(
+    name = "linux-gnu",
+    constraint_values = [
+        "prelude//abi/constraints:gnu",
+        "prelude//os/constraints:linux",
+    ],
+)
+
+# The build machine. node_run takes its node_modules tree as an execution
+# dependency, and both arms of the tree's select() require an abi value, which
+# prelude//platforms:default does not carry. So the execution platform must
+# state the abi (gnu) explicitly.
+execution_platform(
+    name = "host-gnu",
+    cpu_configuration = host_configuration.cpu,
+    os_configuration = ":linux-gnu",
+    use_windows_path_separators = False,
+    visibility = ["PUBLIC"],
+)
