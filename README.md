@@ -37,7 +37,7 @@ pudu buckify              # emit BUCK + pudu.bzl + config/BUCK
 buck2 build //third-party/js/...
 ```
 
-Re-run `pudu vendor && pudu buckify` whenever `pnpm-lock.yaml` changes. `pudu buckify` prints the number of packages in `packages.toml`; `BUCK` can hold fewer `npm_package` targets, because a package no tree places (for example one pruned on every configured platform) gets no target.
+Re-run `pudu vendor && pudu buckify` whenever `pnpm-lock.yaml` changes. `pudu buckify` prints the number of `npm_package` targets it emitted. `packages.toml` can hold more rows, because a package no tree places (for example one pruned on every configured platform) gets no target.
 
 ## How it works
 
@@ -111,8 +111,8 @@ node_run(
 ```
 
 - Each step is a list: the first element names a bin in the tree's `.bin`, the rest are its arguments. Steps run in order in one action, under the toolchain's Node and with no shell, and a non-zero exit fails the build. A bin that is not a Node script is not supported. `env` adds environment variables.
-- `node_modules` is an *execution* dependency, so the tools come from the tree for the machine running the build, whatever platform the result is configured for (see the next section). This relies on the project's execution platform being the build machine's: `.buckconfig` needs `[build] execution_platforms = prelude//platforms:default`, as the fixtures have.
-- The steps see a `node_modules` that is a directory of links into the tree. A tool that writes to the top level of `node_modules` (`node_modules/.cache`, `node_modules/.vite-temp`) writes into scratch, and the cached tree stays untouched. A tool that writes *inside a package directory* still reaches the tree.
+- `node_modules` is an *execution* dependency, so the tools come from the tree for the machine running the build, whatever platform the result is configured for (see the next section). This relies on the project's execution platform being the build machine's: `.buckconfig` needs `[build] execution_platforms = prelude//platforms:default`, as the fixtures have. `out` must be a relative path inside the working directory (not empty, `.`, absolute, or containing `..`).
+- The steps see a `node_modules` that is a directory of links into the tree. A tool that writes a new entry at the top level of `node_modules` (`node_modules/.cache`, `node_modules/.vite-temp`) writes into scratch, and the cached tree stays untouched. `.bin` and `.pnpm` are linked whole, so a write under `node_modules/.bin/` or `node_modules/.pnpm/`, or inside a package directory, still reaches the tree.
 - `node_run` does not put the tree's `.bin` or the toolchain's Node on `PATH`; a step reaches other tools only through its own first element.
 
 ### Building for another architecture
@@ -146,7 +146,7 @@ configured_alias(
 )
 ```
 
-`buck2 build //:prod-tree-arm64` builds the arm64 production tree on any host; `//:bundle-arm64` runs the x86_64 esbuild on an x86_64 machine to produce the same JavaScript. For ordinary host builds no flag is needed: Buck2's default target platform carries the host's `os` and `cpu`, which is what each tree's `select()` tests.
+`buck2 build //:prod-tree-arm64` builds the arm64 production tree on any host; `//:bundle-arm64` runs the x86_64 esbuild on an x86_64 machine to produce the same JavaScript. For ordinary host builds no flag is needed, provided `.buckconfig` names a default target platform: `[parser] target_platform_detector_spec = target:root//...->prelude//platforms:default` (next to `[build] execution_platforms = prelude//platforms:default`, as the fixtures have). That platform carries the host's `os` and `cpu`, which is what each tree's `select()` tests; without it a build has no configured target platform and the no-default `select()` fails.
 
 The default platform carries no libc (`abi`) constraint. If the platforms in `pudu.toml` declare `libc` and their trees differ, the build needs a target platform that also carries the matching `prelude//abi/constraints:...` value (pass `--target-platforms`, or use a `configured_alias` as above). Two platforms in `pudu.toml` that pudu cannot tell apart in `select()` are rejected by `pudu config check`.
 
@@ -162,7 +162,7 @@ npm's three platform fields map 1:1 onto constraint settings that already ship i
 
 So pudu selects on the prelude's own constraints and generates the `config_setting` targets that combine them — no invented constraint universe, no wiring file, nothing to paste into your root `PACKAGE`.
 
-Because `prelude//platforms:default` already sets `os` and `cpu` from the host, a glibc-only configuration needs **zero setup** for host builds. The `abi` constraint is emitted only when it's actually discriminating — when you've configured two platforms differing solely by libc, i.e. you actually want Alpine.
+Because `prelude//platforms:default` already sets `os` and `cpu` from the host, a glibc-only configuration needs **no platform wiring** for host builds, as long as `.buckconfig` makes that the default target platform (`[parser] target_platform_detector_spec = target:root//...->prelude//platforms:default`, as the fixtures have). The `abi` constraint is emitted only when it's actually discriminating — when you've configured two platforms differing solely by libc, i.e. you actually want Alpine.
 
 ## Configuration
 

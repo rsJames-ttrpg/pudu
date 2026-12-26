@@ -189,7 +189,7 @@ Debt filed: TD-S5-01 … TD-S5-07 in [`../TECH_DEBT.md`](../TECH_DEBT.md).
 - `04-musl`: a platform pair differing only by libc, emitting the abi constraint on both.
 - macOS arm64 e2e in CI.
 - The remote-execution round trip of an output holding symlinks and hardlinks (TD-S5-01).
-- Smaller S5.5 follow-ups (TD-S5.5-02, -04, -06, -09, -10): `node_run` putting the tree's `.bin` and the toolchain's Node on `PATH`, protecting the whole tree from writes and running a non-Node bin; `node_binary` and `node_test` getting the same writable `node_modules`; and the first local check of the native arm64 job.
+- Smaller S5.5 follow-ups (TD-S5.5-02, -04, -06, -08, -09, -10): `node_run` putting the tree's `.bin` and the toolchain's Node on `PATH`, protecting the whole tree from writes and running a non-Node bin; `node_binary` and `node_test` getting the same writable `node_modules`; the hoisting oracle gaining a workspace that pins the ordering rules it cannot distinguish today (TD-S5.5-08); and the first local check of the native arm64 job.
 
 **Exit criteria:**
 - `05-workspace` emits one tree per importer, including a `link:` dependency between importers, and `buck2 run` resolves through it.
