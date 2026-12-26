@@ -174,7 +174,7 @@ node_modules/
 - There is one copy of each third-party package in a tree, shared by the importer and every workspace package in it. A bin the package declares in `package.json` is linked into `.bin` like any other.
 - The package keeps its own tree as an importer. In `packages/app`'s `_prod` tree it appears only if `app` reaches it from a production or optional dependency.
 
-**Where the files come from.** A workspace package's files come from a Buck target in the package's own directory, named `pkg` by default (`//packages/lib:pkg`). The target's default output is one directory laid out as the package would be published, with `package.json` at its top. `workspace_package` builds that directory from source files, at their paths relative to the package:
+**Where the files come from.** A workspace package's files come from a Buck target in the package's own directory, named `pkg` by default. The default label is `//<package_prefix>/<lockfile directory>/<importer>:<package_target>`, which is `//packages/lib:pkg` when `pudu.toml` and the lockfile are at the cell root. The target's default output is one directory laid out as the package would be published, with `package.json` at its top. `workspace_package` builds that directory from source files, at their paths relative to the package:
 
 ```python
 # packages/lib/BUCK
@@ -201,7 +201,7 @@ genrule(
 )
 ```
 
-The two `[workspace]` keys in `pudu.toml` are optional. `package_target` renames the target for every package. `[workspace.targets]` names a full label for one importer, which a package with a different layout needs. The default label's path is normalized, so a `..` in `lockfile_path` or in an importer's path is resolved (`pudu.toml` in `tools/pudu/` with `lockfile_path = "../../pnpm-lock.yaml"` still gives `//packages/lib:pkg`). A package whose path is absolute or climbs above the cell root has no default label: `buckify` fails with `pudu::buckify::workspace_package_outside_cell` unless `[workspace.targets]` names its target:
+The two `[workspace]` keys in `pudu.toml` are optional. `package_target` renames the target for every package; it is a target name, so it cannot be empty or contain `/`, `:` or whitespace. `[workspace.targets]` names a full label for one importer, which a package with a different layout needs; the value must be a Buck target label (`//packages/lib:dist`, `cell//path:name`). The default label's path is normalized, so a `..` in `lockfile_path` or in an importer's path is resolved (`pudu.toml` in `tools/pudu/` with `lockfile_path = "../../pnpm-lock.yaml"` still gives `//packages/lib:pkg`). A package whose path is absolute or climbs above the cell root has no default label: `buckify` fails with `pudu::buckify::workspace_package_outside_cell` unless `[workspace.targets]` names its target:
 
 ```toml
 [workspace]
@@ -215,7 +215,15 @@ pudu cannot check that the target exists. If it does not, Buck reports an unknow
 
 **What pudu reads from the source.** `pudu buckify` reads each package's source `package.json` for `name`, `bin` and `peerDependencies`. A missing or invalid file, or a malformed `bin`, is an error that names the file. If the target is a build result that writes its own `package.json`, keep it in step with the source one: the source file is the one pudu trusts, and `pudu buckify --check` notices a change to it. If the package's target is itself built with a tree that contains the consumer, Buck reports a dependency cycle.
 
-**Two lockfile forms.** pnpm writes a dependency between importers either as `link:../lib` or, with `injectWorkspacePackages: true`, as `file:packages/lib(...)`, a package of its own. pudu supports both, and a lockfile that mixes them: pnpm's default `dedupeInjectedDeps` writes `link:` again where injecting would change nothing, so setting `injectWorkspacePackages: true` alone does not always give the injected form. The injected form is exact, because the lockfile already describes the tree. For `link:`, pudu builds the same package itself and links it to the importer's copy of each peer it declares. If the package's own, different version of a peer would still be in the tree, `buckify` fails with `pudu::workspace::peer_disagreement` and writes nothing. Either make the two versions agree, or set `injectWorkspacePackages: true` and run `pnpm install` again.
+**Two lockfile forms.** pnpm writes a dependency between importers either as `link:../lib` or, with `injectWorkspacePackages: true`, as `file:packages/lib(...)`, a package of its own. pudu supports both, and a lockfile that mixes them: pnpm's default `dedupeInjectedDeps` writes `link:` again where injecting would change nothing, so setting `injectWorkspacePackages: true` alone does not always give the injected form. The injected form is exact, because the lockfile already describes the tree. For `link:`, pudu builds the same package itself. Each peer the package declares in `peerDependencies` is linked to what the package finds by looking up from where it is linked, as pnpm resolves a peer: the copy the linking package has (its own dependency, or its own resolved peer), and past a linking package that has none, up to the importer's own dependency of that name. With nothing found, the package's own production or optional dependency of that name stands.
+
+Three things can go wrong, and `buckify` reports each:
+
+- The package's own, different version of a peer would still be in the tree: `pudu::workspace::peer_disagreement`, and nothing is written.
+- The package is linked from several places that provide different versions of a peer: `pudu::workspace::peer_providers_disagree`, and nothing is written. pnpm would place the package once per version; pudu places it once per tree.
+- Nothing provides the peer: `warning: importer <importer>: workspace package <package> declares peer <name>, which nothing in this tree provides; it gets no link`. The tree is still written. A peer marked optional in `peerDependenciesMeta` is not reported.
+
+For the two errors, either make the versions agree, or set `injectWorkspacePackages: true` and run `pnpm install` again.
 
 A `link:` to a directory that is not an importer in the lockfile is left out of the tree, and `buckify` warns.
 
