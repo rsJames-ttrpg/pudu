@@ -234,6 +234,60 @@ _NODE_ATTRS = {
 node_binary = rule(impl = _node_binary_impl, attrs = _NODE_ATTRS)
 
 node_test = rule(impl = _node_test_impl, attrs = _NODE_ATTRS)
+
+_NODE_RUN = r'''
+"##,
+    include_str!("scripts/node_run.cjs"),
+    r##"'''
+
+def _node_run_impl(ctx):
+    """Build steps (a bundler, a type checker) run against a node_modules tree.
+
+    `node_modules` is an `exec_dep`: under a `configured_alias` to arm64 a
+    tree's per-platform `alias` still resolves for the machine running the
+    action, so an arm64 image built on x86_64 runs x86_64 native build tools.
+    A hand-written `genrule` that symlinks the tree in gets the target
+    platform's tree, and lets the tools write into it.
+
+    The steps run in a scratch directory inside the action: the sources
+    copied in at their package-relative paths, and a `node_modules` that is a
+    real directory of links to the tree's top-level entries. A tool that
+    writes `node_modules/.cache` writes into scratch; the tree is untouched.
+    Steps, environment and paths travel as a JSON manifest, and each step is
+    run by the toolchain's Node with no shell.
+    """
+    tree = ctx.attrs.node_modules[DefaultInfo].default_outputs[0]
+    out = ctx.actions.declare_output("out", ctx.attrs.out)
+    runner = ctx.actions.write("node_run.cjs", _NODE_RUN)
+    manifest = ctx.actions.write_json(
+        "node_run_manifest.json",
+        {
+            "srcs": {src.short_path: src for src in ctx.attrs.srcs},
+            "node_modules": tree,
+            "steps": ctx.attrs.steps,
+            "env": ctx.attrs.env,
+            "out": ctx.attrs.out,
+        },
+        with_inputs = True,
+    )
+    node = ctx.attrs._node_toolchain[NodeToolchainInfo].node
+    ctx.actions.run(
+        cmd_args(node, runner, manifest, out.as_output()),
+        category = "node_run",
+    )
+    return [DefaultInfo(default_output = out)]
+
+node_run = rule(
+    impl = _node_run_impl,
+    attrs = {
+        "srcs": attrs.list(attrs.source()),
+        "node_modules": attrs.exec_dep(),
+        "steps": attrs.list(attrs.list(attrs.string())),
+        "env": attrs.dict(attrs.string(), attrs.string(), default = {}),
+        "out": attrs.string(),
+        "_node_toolchain": attrs.toolchain_dep(default = "toolchains//:node"),
+    },
+)
 "##
 );
 
@@ -248,6 +302,10 @@ pub const BUILD_TREE_CJS: &str = include_str!("scripts/build_tree.cjs");
 /// The app builder, spliced into `pudu.bzl` and written by `node_binary` and
 /// `node_test` as `build_app.cjs`.
 pub const BUILD_APP_CJS: &str = include_str!("scripts/build_app.cjs");
+
+/// The build-step runner, spliced into `pudu.bzl` and written by `node_run`
+/// as `node_run.cjs`.
+pub const NODE_RUN_CJS: &str = include_str!("scripts/node_run.cjs");
 
 pub fn render() -> String {
     format!("{}{}", crate::buck::HEADER, BODY)
@@ -278,7 +336,7 @@ mod tests {
     /// sequence would end the string early and the file would not parse.
     #[test]
     fn no_script_contains_a_starlark_triple_quote() {
-        for script in [EXTRACT_CJS, BUILD_TREE_CJS, BUILD_APP_CJS] {
+        for script in [EXTRACT_CJS, BUILD_TREE_CJS, BUILD_APP_CJS, NODE_RUN_CJS] {
             assert!(!script.contains("'''"));
         }
     }
@@ -357,7 +415,7 @@ mod tests {
     #[test]
     fn every_script_sits_in_a_raw_string() {
         let s = render();
-        for name in ["_EXTRACT", "_BUILD_TREE", "_BUILD_APP"] {
+        for name in ["_EXTRACT", "_BUILD_TREE", "_BUILD_APP", "_NODE_RUN"] {
             assert!(s.contains(&format!("{name} = r'''\n")), "{name}");
         }
     }
@@ -473,6 +531,35 @@ mod tests {
             !s.contains(r#"format = "{}/" + ctx.attrs.main"#),
             "the unquoted form must not come back"
         );
+    }
+
+    /// The whole point of `node_run` (spec §7.2): its tree is configured for
+    /// the machine running the action, so an arm64 build on x86_64 still runs
+    /// x86_64 native build tools. A plain `attrs.dep()` would follow the
+    /// target platform through a `configured_alias` (spec §15 finding 2).
+    #[test]
+    fn pudu_bzl_defines_node_run_with_an_exec_dep() {
+        let s = render();
+        let rule = s
+            .split_once("def _node_run_impl(ctx):")
+            .expect("node_run's implementation must be defined")
+            .1;
+        let attrs = rule
+            .split_once("node_run = rule(")
+            .expect("node_run must be a rule")
+            .1;
+        assert!(attrs.contains("\"node_modules\": attrs.exec_dep(),"));
+        assert!(attrs.contains("\"steps\": attrs.list(attrs.list(attrs.string())),"));
+        assert!(
+            attrs.contains("\"env\": attrs.dict(attrs.string(), attrs.string(), default = {}),")
+        );
+        assert!(attrs.contains("\"out\": attrs.string(),"));
+        assert!(attrs.contains("\"srcs\": attrs.list(attrs.source()),"));
+        assert!(rule.contains("ctx.actions.write(\"node_run.cjs\", _NODE_RUN)"));
+        assert!(rule.contains("ctx.attrs._node_toolchain[NodeToolchainInfo].node"));
+        assert!(rule.contains("with_inputs = True"));
+        // Sources map to paths by `short_path`, as `node_binary`'s do.
+        assert!(rule.contains("{src.short_path: src for src in ctx.attrs.srcs}"));
     }
 
     #[test]

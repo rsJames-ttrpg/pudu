@@ -1,0 +1,11 @@
+{
+  "name": "platform-optional",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "ms": "2.1.2"
+  },
+  "devDependencies": {
+    "esbuild": "0.23.0"
+  }
+}

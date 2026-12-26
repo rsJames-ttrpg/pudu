@@ -287,3 +287,15 @@ fn a_missing_config_is_not_reported_as_a_count_of_errors_in_it() {
     assert!(stderr.contains("cannot read"), "{stderr}");
     assert!(!stderr.contains("error(s) in pudu.toml"), "{stderr}");
 }
+
+#[test]
+fn config_check_names_both_indistinguishable_platforms() {
+    let d = project(Some(
+        "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.linux-x64]\nos=\"linux\"\ncpu=\"x64\"\n[platforms.linux-x64-musl]\nos=\"linux\"\ncpu=\"x64\"\nlibc=\"musl\"\n",
+    ));
+    let out = pudu(d.path()).args(["config", "check"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("`linux-x64`"), "{stderr}");
+    assert!(stderr.contains("`linux-x64-musl`"), "{stderr}");
+}
