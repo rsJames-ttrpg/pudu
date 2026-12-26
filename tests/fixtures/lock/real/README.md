@@ -129,6 +129,50 @@ They also carry no `libc` field and no negation — see the platform matching
 survey §2 for why no public-registry install can produce either. That coverage
 comes from `tests/platform_fuzz.rs` instead.
 
+## Hoisting oracles (S5.5)
+
+`oracle/hoist-<platform>.txt` is the content of pnpm's private hoisted
+directory, `node_modules/.pnpm/node_modules/`, after the same pinned install
+as `<platform>.txt`; `oracle/hoist-prod-<platform>.txt` is the same after a
+`--prod` install. One line per entry, `<alias>\t<store dir>/node_modules/<name>`
+(the symlink target with its leading `../` stripped). Workspace packages, which
+pnpm hoists by name and link outside `.pnpm/`, are written with the target
+`WORKSPACE`. `tests/hoist_oracle.rs` asserts `hoist_plan` reproduces each,
+less the `WORKSPACE` lines and less `engine-excluded.txt`.
+
+| platform | full | prod |
+|---|---|---|
+| linux-x64-gnu | 303 | 15 |
+| linux-x64-musl | 303 | 15 |
+| linux-arm64-gnu | 303 | 15 |
+| darwin-arm64 | 302 | 15 |
+
+Each count includes the two `WORKSPACE` lines (`@fixture/app`, `@fixture/lib`).
+
+Captured with **pnpm 10.21.0** and **node v24.6.0** by
+`oracle/capture-hoist.sh`. The script refuses to write anything unless each
+full install's `.pnpm/` listing is byte-identical to the committed
+`<platform>.txt`, so these files cannot silently come from a different pnpm
+than the pruning oracles.
+
+### What the hoisting oracles cannot catch
+
+Mutation testing showed these oracles are weak on ordering. Each of the
+following ports passes all eight of them:
+
+- sorting by snapshot key instead of pnpm's directory id;
+- walking a node's edges in plain link-name order instead of production
+  edges first, then optional;
+- a breadth-first, shortest-distance depth instead of pnpm's walker order;
+- lowercasing the pre-claimed names;
+- letting a skipped package claim its alias.
+
+Only leaving out the depth -1 node (other importers' direct dependencies
+hoisted first) reddens them. The fixture has too few same-alias collisions
+at equal depth for the rest to show. Each of those mutations is caught by a
+unit test in `src/buck/store.rs` instead, so, as with the S1 listing, **a
+green oracle does not prove the port intact; both layers must stay.**
+
 ### Differential fuzz
 
 `tests/platform_fuzz.rs` checks `admits` against pnpm's real `checkPlatform`

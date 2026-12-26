@@ -1,0 +1,11 @@
+load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")
+
+system_genrule_toolchain(
+    name = "genrule",
+    visibility = ["PUBLIC"],
+)
+
+# --- begin pudu-managed (do not edit inside this block) ---
+load("@root//third-party/js:toolchains.bzl", "system_node_toolchain")
+system_node_toolchain(name = "node", visibility = ["PUBLIC"])
+# --- end pudu-managed ---

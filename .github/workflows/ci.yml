@@ -45,6 +45,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: cargo build
         run: cargo build --all-targets
       - name: cargo test
@@ -76,6 +79,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - name: cargo test (ignored live-registry oracle)
         run: cargo test --test vendor_oracle -- --ignored --nocapture
       - name: cargo test (ignored buckify scale run)
@@ -84,6 +90,12 @@ jobs:
   buck2-build:
     name: buck2 build and run (generated output)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [01-pure-js, 03-peer-instances]
+    env:
+      FIXTURE: tests/fixtures/buck/${{ matrix.fixture }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -104,23 +116,25 @@ jobs:
           git clone --depth 1 --branch 2026-08-22 --filter=blob:none --sparse \
             https://github.com/facebook/buck2.git /tmp/buck2src
           git -C /tmp/buck2src sparse-checkout set prelude
-          cp -r /tmp/buck2src/prelude tests/fixtures/buck/01-pure-js/prelude
+          cp -r /tmp/buck2src/prelude "$FIXTURE/prelude"
       - name: pudu buckify
-        run: cargo run -- -C tests/fixtures/buck/01-pure-js buckify
+        run: cargo run -- -C "$FIXTURE" buckify
       - name: pudu buckify --check
         # Generated files are gitignored, so nothing else in CI proves the
         # emitter agrees with itself across runs. A nondeterministic emitter
         # must fail this job.
-        run: cargo run -- -C tests/fixtures/buck/01-pure-js buckify --check
+        run: cargo run -- -C "$FIXTURE" buckify --check
       - name: buck2 build
         run: buck2 build //third-party/js/...
-        working-directory: tests/fixtures/buck/01-pure-js
-      - name: the root and bin sub-targets resolve
+        working-directory: ${{ env.FIXTURE }}
+      - name: the space-rooted package and a bin sub-target resolve
+        if: matrix.fixture == '01-pure-js'
         run: |
-          buck2 build '//third-party/js:@types+node@22.20.0[root]'
+          buck2 build '//third-party/js:@types+node@22.20.0'
           buck2 build '//third-party/js:semver@7.6.3[bin/semver]'
-        working-directory: tests/fixtures/buck/01-pure-js
+        working-directory: ${{ env.FIXTURE }}
       - name: buck2 run (the store must actually resolve)
+        if: matrix.fixture == '01-pure-js'
         # `buck2 build` is not a sufficient gate for this stage. A dangling
         # node_modules symlink, a tree missing from the RunInfo hidden set,
         # and a wrong relative_to depth all BUILD CLEAN and fail only when
@@ -131,4 +145,19 @@ jobs:
           echo "$out" | grep -q "hello from pudu"
           echo "$out" | grep -q "/.pnpm/debug@4.3.4/node_modules/debug/"
           echo "$out" | grep -q "/.pnpm/ms@2.1.2/node_modules/ms/"
-        working-directory: tests/fixtures/buck/01-pure-js
+        working-directory: ${{ env.FIXTURE }}
+      - name: buck2 run (peer instances, ESM root and the hoisted directory)
+        # Each line is a defect that builds clean and fails only when Node
+        # runs: the root's peer-suffixed instance linked to react 18 (peer ok),
+        # a "type": "module" root reinterpreting pudu's builder scripts or an
+        # archive that will not extract (pngjs ok, and the build before it),
+        # and js-tokens, a dependency of loose-envify only, resolving from
+        # react's store directory solely through .pnpm/node_modules (hoist ok).
+        if: matrix.fixture == '03-peer-instances'
+        run: |
+          out=$(buck2 run //:main)
+          echo "$out"
+          echo "$out" | grep -qx "peer ok"
+          echo "$out" | grep -qx "pngjs ok"
+          echo "$out" | grep -qx "hoist ok"
+        working-directory: ${{ env.FIXTURE }}

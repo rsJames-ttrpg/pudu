@@ -79,3 +79,10 @@ sha256 = "376d2ca2c941fc5a37e9ac3ec65302e5e421e2cc1ee3dee57a854d2bd9bee125"
 size = 27678
 root = "package"
 bin = { semver = "bin/semver.js" }
+
+["undici-types@6.21.0"]
+url = "https://registry.npmjs.org/undici-types/-/undici-types-6.21.0.tgz"
+sha512 = "sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ=="
+sha256 = "cfa1a9a5e18988850e548f4f6b629c58da32dc32bebb116e58ea301e516fd16d"
+size = 21020
+root = "package"

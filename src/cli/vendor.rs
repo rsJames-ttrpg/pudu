@@ -300,6 +300,7 @@ mod tests {
     use super::*;
     use crate::config::{
         BuckConfig, Config, FixupRegistry, FixupsConfig, Platform, RegistryConfig, ScriptsConfig,
+        StoreConfig,
     };
     use crate::lock::graph::{Graph, Node};
     use crate::lock::types::{PackageMeta, Resolution};
@@ -346,6 +347,7 @@ mod tests {
                 file_name: "BUCK".to_string(),
                 node_toolchain: "toolchains//:node".to_string(),
             },
+            store: StoreConfig { hoist: true },
         }
     }
 
