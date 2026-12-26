@@ -313,7 +313,8 @@ pub enum ConfigWarning {
 
 // --- Workspace errors ------------------------------------------------------
 
-/// Failures reading a workspace package's `package.json`.
+/// Failures reading a workspace package's `package.json`, and folding a
+/// link-form workspace dependency into a consumer's graph.
 #[derive(Debug, Error, Diagnostic)]
 pub enum WorkspaceError {
     #[error("cannot read workspace package manifest {}", path.display())]
@@ -333,6 +334,51 @@ pub enum WorkspaceError {
         help("a workspace package's `package.json` must be a JSON object with a `name`")
     )]
     ManifestInvalid { path: PathBuf, reason: String },
+
+    #[error(
+        "`{consumer}` provides `{peer}` at {consumer_version}, but its workspace dependency \
+         `{package}` also reaches `{peer}` at {package_version}"
+    )]
+    #[diagnostic(
+        code(pudu::workspace::peer_disagreement),
+        help(
+            "the tree would hold both versions of the peer. Either make the two versions \
+             agree, or set `injectWorkspacePackages: true` in `pnpm-workspace.yaml` and run \
+             `pnpm install` again"
+        )
+    )]
+    PeerDisagreement {
+        consumer: String,
+        package: String,
+        peer: String,
+        consumer_version: String,
+        package_version: String,
+    },
+
+    #[error("no `package.json` was read for the workspace package `{importer}`")]
+    #[diagnostic(
+        code(pudu::workspace::missing_manifest),
+        help("this is a bug in pudu: every workspace package a tree reaches needs its manifest")
+    )]
+    MissingManifest { importer: String },
+
+    #[error(
+        "the workspace package `{importer}` would be the store entry `{key}`, which `{other}` \
+         already occupies"
+    )]
+    #[diagnostic(
+        code(pudu::workspace::store_collision),
+        help(
+            "two packages map to one virtual-store directory. Rename the workspace package, or \
+             set `injectWorkspacePackages: true` in `pnpm-workspace.yaml` and run `pnpm install` \
+             again"
+        )
+    )]
+    StoreCollision {
+        importer: String,
+        key: String,
+        other: String,
+    },
 }
 
 // --- Lockfile errors -------------------------------------------------------
