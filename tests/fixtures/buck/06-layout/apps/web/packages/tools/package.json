@@ -1,0 +1,8 @@
+{
+  "name": "tools",
+  "version": "0.0.0",
+  "private": true,
+  "devDependencies": {
+    "ms": "2.1.2"
+  }
+}

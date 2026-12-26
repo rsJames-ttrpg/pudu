@@ -26,7 +26,7 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 - **S5.6a — workspace packages.** A package one importer depends on from the same workspace is placed in that importer's `node_modules` tree, from either lockfile form, and checked against a real pnpm install.
 
-**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. The rest of S5.6 (musl, CI coverage, `node_run` hardening, build cost) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. The rest of S5.6 (musl, `node_run` hardening, build cost) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Install
 
@@ -384,7 +384,7 @@ In practice this costs little: esbuild, `@swc/core`, sharp, rollup, lightningcss
 
 ## Scope
 
-**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc; musl is partial until S5.6), macOS arm64 (macOS CI is S5.6), workspaces (one tree per importer, with the workspace packages it depends on placed in it), peer-dependency instances, scoped registries.
+**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc; musl is partial until S5.6), macOS arm64 (built and run under buck2 in CI), workspaces (one tree per importer, with the workspace packages it depends on placed in it), peer-dependency instances, scoped registries.
 
 **Not in v1:** Windows; npm/yarn/bun lockfiles; running lifecycle scripts; bundling, TypeScript compilation, or test-runner rules (pudu emits dependency targets, it is not `rules_js`); Bazel output.
 

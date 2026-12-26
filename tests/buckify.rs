@@ -832,6 +832,68 @@ fn the_workspace_fixture_emits_stable_output() {
 }
 
 #[test]
+fn the_layout_fixture_generates_prefixed_labels_and_the_custom_toolchain() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/06-layout");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+
+    // pudu.toml sits two levels below the cell root.
+    let web = tmp.path().join("apps/web");
+    common::pudu(&web).arg("buckify").assert().success();
+
+    let tp = web.join("third-party/js");
+    let buck = std::fs::read_to_string(tp.join("BUCK")).unwrap();
+    let bzl = std::fs::read_to_string(tp.join("pudu.bzl")).unwrap();
+
+    // `[buck] package_prefix`: every label carries the path from the cell root.
+    assert!(
+        buck.contains(r#"load("//apps/web/third-party/js:pudu.bzl""#),
+        "the load label must carry the prefix: {buck}"
+    );
+    assert!(
+        buck.contains(r#""//apps/web/third-party/js:ms@2.1.2""#),
+        "package labels must carry the prefix: {buck}"
+    );
+    assert!(
+        !buck.contains(r#""//third-party/js"#),
+        "an unprefixed label leaked: {buck}"
+    );
+
+    // `[buck] toolchain_bzl` and `[buck] node_toolchain`: the provider comes
+    // from the shared file and every rule defaults to the custom toolchain.
+    assert!(
+        bzl.contains(r#"load("//build/node:toolchains.bzl", "NodeToolchainInfo")"#),
+        "NodeToolchainInfo must be loaded from the shared file"
+    );
+    assert!(
+        bzl.contains(r#"attrs.toolchain_dep(default = "root//build/node:custom")"#),
+        "the rules must default to the custom toolchain"
+    );
+    for (name, text) in [("BUCK", &buck), ("pudu.bzl", &bzl)] {
+        assert!(
+            !text.contains("toolchains//:node"),
+            "{name} names the default toolchain, which this cell does not define"
+        );
+    }
+
+    // The dev-only importer's production tree places nothing.
+    assert!(
+        buck.contains(
+            "node_modules_tree(\n    name = \"packages_tools_node_modules_prod\",\n    \
+             visibility = [\"PUBLIC\"],\n)\n"
+        ),
+        "packages_tools_node_modules_prod must be an empty tree: {buck}"
+    );
+
+    insta::assert_snapshot!("layout_BUCK", buck);
+    insta::assert_snapshot!(
+        "layout_config_BUCK",
+        std::fs::read_to_string(tp.join("config/BUCK")).unwrap()
+    );
+}
+
+#[test]
 fn the_platform_optional_fixture_emits_stable_output() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/buck/02-platform-optional");
@@ -857,6 +919,7 @@ fn the_platform_optional_fixture_emits_stable_output() {
     assert_eq!(
         arms,
         [
+            r#""//third-party/js/config:darwin-arm64": ":root_node_modules--darwin-arm64","#,
             r#""//third-party/js/config:linux-arm64": ":root_node_modules--linux-arm64","#,
             r#""//third-party/js/config:linux-x64": ":root_node_modules--linux-x64","#,
         ],

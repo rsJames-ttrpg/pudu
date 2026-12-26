@@ -194,16 +194,17 @@ Debt filed: TD-S5.5-01 … TD-S5.5-14 in [`../TECH_DEBT.md`](../TECH_DEBT.md).
 
 ### S5.6 — Workspaces, musl, and the remaining platforms
 
-S5.6 is split into five pieces, each with its own spec and pull request: workspaces (S5.6a, done: [spec](./2026-12-26-pudu-s5.6a-workspaces-design.md)), CI coverage, musl, `node_run` hardening, and build cost.
+S5.6 is split into five pieces, each with its own spec and pull request: workspaces (S5.6a, done: [spec](./2026-12-26-pudu-s5.6a-workspaces-design.md)), CI coverage (S5.6b, done: [spec](./2026-12-26-pudu-s5.6b-ci-coverage-design.md), [plan](../plans/2026-12-26-pudu-s5.6b-ci-coverage.md)), musl, `node_run` hardening, and build cost.
 
 **Scope:** What S5.5 left out because neither real project needed it.
 
 - **Done in S5.6a:** `05-workspace`: one `node_modules_tree` per importer over a shared store, including a `link:` dependency between importers. (`link:` roots had no target and a `file:` tarball specifier was mistaken for an importer link; TD-S1-04, closed.)
 - **Done in S5.6a:** per-importer hoisting checked against pnpm's workspace-wide hoist (TD-S5.5-01, closed; the one case it does not cover is in the S5.6a rows).
 - `04-musl`: a platform pair differing only by libc, emitting the abi constraint on both.
-- macOS arm64 e2e in CI.
+- **Done in S5.6b:** macOS arm64 is exercised in CI. `buck2-build-macos` builds `02-platform-optional` natively on a `macos-latest` runner with the pinned buck2 and prelude, checks that the tree holds the darwin-arm64 esbuild and nothing for Linux, and builds and runs the bundle; it then `buck2 run`s `01-pure-js`'s `node_binary`, whose trees have no `select()`, and checks that `debug` and `ms` resolve from the store.
+- **Done in S5.6b:** `06-layout`, in the `buck2-build` matrix: `[buck] package_prefix`, `[buck] toolchain_bzl`, a custom `[buck] node_toolchain`, and an importer with only dev dependencies whose production tree builds empty under Buck (TD-S5.5-11, closed).
 - The remote-execution round trip of an output holding symlinks and hardlinks (TD-S5-01).
-- Smaller S5.5 follow-ups (TD-S5.5-02, -04, -06, -08, -09, -10, -11, -12, -13, -14, -15, -16, -17): `node_run` putting the tree's `.bin` and the toolchain's Node on `PATH`, protecting the whole tree from writes and running a non-Node bin; `node_binary` and `node_test` getting the same writable `node_modules`; the hoisting oracle gaining a workspace that pins the ordering rules it cannot distinguish today (TD-S5.5-08); and re-checking the CI buck2 jobs when the buck2 pin is bumped (TD-S5.5-10). The acceptance run adds these follow-ups: a CI fixture for the empty-tree case (TD-S5.5-11), building the host tree once instead of twice (TD-S5.5-12), Buck using pudu's vendor cache (TD-S5.5-13), and tree-build failures that say why (TD-S5.5-14). The final review adds: an execution platform for `node_run` when trees are split by libc, which `04-musl` should exercise (TD-S5.5-15); a package depending on another version of itself under its own name, which fails the tree build with `EEXIST` (TD-S5.5-16); and a test, not only the acceptance run, for which package wins a hoisted `.bin` name (TD-S5.5-17).
+- Smaller S5.5 follow-ups (TD-S5.5-02, -04, -06, -08, -09, -10, -12, -13, -14, -15, -16, -17): `node_run` putting the tree's `.bin` and the toolchain's Node on `PATH`, protecting the whole tree from writes and running a non-Node bin; `node_binary` and `node_test` getting the same writable `node_modules`; the hoisting oracle gaining a workspace that pins the ordering rules it cannot distinguish today (TD-S5.5-08); and re-checking the CI buck2 jobs when the buck2 pin is bumped (TD-S5.5-10). The acceptance run adds these follow-ups: a CI fixture for the empty-tree case (TD-S5.5-11, closed in S5.6b), building the host tree once instead of twice (TD-S5.5-12), Buck using pudu's vendor cache (TD-S5.5-13), and tree-build failures that say why (TD-S5.5-14). The final review adds: an execution platform for `node_run` when trees are split by libc, which `04-musl` should exercise (TD-S5.5-15); a package depending on another version of itself under its own name, which fails the tree build with `EEXIST` (TD-S5.5-16); and a test, not only the acceptance run, for which package wins a hoisted `.bin` name (TD-S5.5-17).
 
 **Exit criteria:**
 - `05-workspace` emits one tree per importer, including a `link:` dependency between importers, and `buck2 run` resolves through it.
@@ -355,7 +356,8 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S5 | [2026-09-10-pudu-s5-store-layout-design.md](./2026-09-10-pudu-s5-store-layout-design.md) | [2026-09-11-pudu-s5-store-layout.md](../plans/2026-09-11-pudu-s5-store-layout.md) | ✅ shipped (14 commits, 447 tests) |
 | S5.5 | [2026-12-25-pudu-s5.5-real-projects-arm64-design.md](./2026-12-25-pudu-s5.5-real-projects-arm64-design.md) | [2026-12-25-pudu-s5.5-real-projects-arm64.md](../plans/2026-12-25-pudu-s5.5-real-projects-arm64.md) | ✅ shipped |
 | S5.6a | [2026-12-26-pudu-s5.6a-workspaces-design.md](./2026-12-26-pudu-s5.6a-workspaces-design.md) | [2026-12-26-pudu-s5.6a-workspaces.md](../plans/2026-12-26-pudu-s5.6a-workspaces.md) | ✅ done (first of five S5.6 pieces) |
-| S5.6b–S9 | (not yet written) | (not yet written) | ⬜ planned |
+| S5.6b | [2026-12-26-pudu-s5.6b-ci-coverage-design.md](./2026-12-26-pudu-s5.6b-ci-coverage-design.md) | [2026-12-26-pudu-s5.6b-ci-coverage.md](../plans/2026-12-26-pudu-s5.6b-ci-coverage.md) | ✅ done (second of five S5.6 pieces) |
+| S5.6c–S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
 
