@@ -1,0 +1,14 @@
+{
+  "name": "lib",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "react-dom": "18.2.0"
+  },
+  "peerDependencies": {
+    "react": "^18.0.0"
+  },
+  "devDependencies": {
+    "react": "18.2.0"
+  }
+}
