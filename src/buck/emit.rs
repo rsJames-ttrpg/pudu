@@ -284,7 +284,11 @@ fn render_tree(out: &mut String, name: &str, tree: &store::Tree, third_party_lab
     // `npm_package` already defaults to inside the macro, and matching it
     // keeps one story for the whole generated file; `node_modules_tree`
     // is a rule, not a macro, so it has to be stated here. A per-platform
-    // tree stays PUBLIC too, so a cross-build can name one directly.
+    // tree is PUBLIC only because the alias that selects it must see it.
+    // Its `--<platform>` name is not a stable handle: it exists only for
+    // the first platform of each distinct tree and goes away when the trees
+    // become identical. A cross-build names the alias through a
+    // `configured_alias`.
     out.push_str("    visibility = [\"PUBLIC\"],\n");
     out.push_str(")\n");
 }

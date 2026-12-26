@@ -29,8 +29,8 @@ use crate::packages::Entry;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Tree {
     /// Destination path in the tree → package key (`<name>@<version>`, the
-    /// `packages.toml` key) whose `[root]` is copied there. Several peer
-    /// instances of one package share that one archive.
+    /// `packages.toml` key) whose extracted package is copied there. Several
+    /// peer instances of one package share that one extraction.
     pub copies: BTreeMap<String, String>,
     /// Destination path in the tree → relative symlink target.
     pub links: BTreeMap<String, String>,
@@ -119,7 +119,7 @@ fn reachable(
 ///
 /// A `link:`, `file:` or `workspace:` root names another importer rather than
 /// a registry package, so its `Root::target` is `None` and there is nothing
-/// to point a symlink at. Resolving those is S5.5's job. Until then `build`
+/// to point a symlink at. Resolving those is S5.6's job. Until then `build`
 /// simply omits them, which is the branch's defining hazard in miniature: the
 /// tree is missing a top-level entry, `buck2 build` is perfectly green, and
 /// the failure surfaces only when Node runs, as a `MODULE_NOT_FOUND` naming a
