@@ -194,13 +194,13 @@ Debt filed: TD-S5.5-01 … TD-S5.5-14 in [`../TECH_DEBT.md`](../TECH_DEBT.md).
 
 ### S5.6 — Workspaces, musl, and the remaining platforms
 
-S5.6 is split into five pieces, each with its own spec and pull request: workspaces (S5.6a, done: [spec](./2026-12-26-pudu-s5.6a-workspaces-design.md)), CI coverage (S5.6b, done: [spec](./2026-12-26-pudu-s5.6b-ci-coverage-design.md), [plan](../plans/2026-12-26-pudu-s5.6b-ci-coverage.md)), musl, `node_run` hardening, and build cost.
+S5.6 is split into five pieces, each with its own spec and pull request: workspaces (S5.6a, done: [spec](./2026-12-26-pudu-s5.6a-workspaces-design.md)), CI coverage (S5.6b, done: [spec](./2026-12-26-pudu-s5.6b-ci-coverage-design.md), [plan](../plans/2026-12-26-pudu-s5.6b-ci-coverage.md)), musl (S5.6c, done: [spec](./2026-12-26-pudu-s5.6c-musl-design.md), [plan](../plans/2026-12-26-pudu-s5.6c-musl.md)), `node_run` hardening, and build cost.
 
 **Scope:** What S5.5 left out because neither real project needed it.
 
 - **Done in S5.6a:** `05-workspace`: one `node_modules_tree` per importer over a shared store, including a `link:` dependency between importers. (`link:` roots had no target and a `file:` tarball specifier was mistaken for an importer link; TD-S1-04, closed.)
 - **Done in S5.6a:** per-importer hoisting checked against pnpm's workspace-wide hoist (TD-S5.5-01, closed; the one case it does not cover is in the S5.6a rows).
-- `04-musl`: a platform pair differing only by libc, emitting the abi constraint on both.
+- **Done in S5.6c:** `04-musl`, in the `buck2-build` matrix: a platform pair differing only by libc, with the abi constraint on both and a lockfile that carries `libc`. CI checks that the glibc tree holds the gnu rollup and no musl one, that the musl tree (built with `--target-platforms`) holds the musl rollup and no gnu one, and that `node_run` bundles through the execution platform's tree for both `//:bundle` and the musl-configured `//:bundle-musl`, using a fixture-defined execution platform that carries the abi constraint (TD-S5.5-15). No musl host is run.
 - **Done in S5.6b:** macOS arm64 is exercised in CI. `buck2-build-macos` builds `02-platform-optional` natively on a `macos-latest` runner with the pinned buck2 and prelude, checks that the tree holds the darwin-arm64 esbuild and nothing for Linux, and builds and runs the bundle; it then `buck2 run`s `01-pure-js`'s `node_binary`, whose trees have no `select()`, and checks that `debug` and `ms` resolve from the store.
 - **Done in S5.6b:** `06-layout`, in the `buck2-build` matrix: `[buck] package_prefix`, `[buck] toolchain_bzl`, a custom `[buck] node_toolchain`, and an importer with only dev dependencies whose production tree builds empty under Buck (TD-S5.5-11, closed).
 - The remote-execution round trip of an output holding symlinks and hardlinks (TD-S5-01).
@@ -357,7 +357,8 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S5.5 | [2026-12-25-pudu-s5.5-real-projects-arm64-design.md](./2026-12-25-pudu-s5.5-real-projects-arm64-design.md) | [2026-12-25-pudu-s5.5-real-projects-arm64.md](../plans/2026-12-25-pudu-s5.5-real-projects-arm64.md) | ✅ shipped |
 | S5.6a | [2026-12-26-pudu-s5.6a-workspaces-design.md](./2026-12-26-pudu-s5.6a-workspaces-design.md) | [2026-12-26-pudu-s5.6a-workspaces.md](../plans/2026-12-26-pudu-s5.6a-workspaces.md) | ✅ done (first of five S5.6 pieces) |
 | S5.6b | [2026-12-26-pudu-s5.6b-ci-coverage-design.md](./2026-12-26-pudu-s5.6b-ci-coverage-design.md) | [2026-12-26-pudu-s5.6b-ci-coverage.md](../plans/2026-12-26-pudu-s5.6b-ci-coverage.md) | ✅ done (second of five S5.6 pieces) |
-| S5.6c–S9 | (not yet written) | (not yet written) | ⬜ planned |
+| S5.6c | [2026-12-26-pudu-s5.6c-musl-design.md](./2026-12-26-pudu-s5.6c-musl-design.md) | [2026-12-26-pudu-s5.6c-musl.md](../plans/2026-12-26-pudu-s5.6c-musl.md) | ✅ done (third of five S5.6 pieces) |
+| S5.6d–S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
 

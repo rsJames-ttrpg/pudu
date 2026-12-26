@@ -26,7 +26,7 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 - **S5.6a — workspace packages.** A package one importer depends on from the same workspace is placed in that importer's `node_modules` tree, from either lockfile form, and checked against a real pnpm install.
 
-**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. The rest of S5.6 (musl, `node_run` hardening, build cost) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. The rest of S5.6 (`node_run` hardening, build cost) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Install
 
@@ -321,6 +321,37 @@ configured_alias(
 
 The default platform carries no libc (`abi`) constraint. If the platforms in `pudu.toml` declare `libc` and their trees differ, the build needs a target platform that also carries the matching `prelude//abi/constraints:...` value (pass `--target-platforms`, or use a `configured_alias` as above). That fixes the target-configured tree only: `node_run` resolves its tree for the execution platform, which must also carry constraints matching one arm, so it needs a project-defined execution platform with the host's `os`, `cpu` and the matching `abi` constraint named in `[build] execution_platforms` in place of `prelude//platforms:default`, which carries no `abi` value (TD-S5.5-15). Two platforms in `pudu.toml` that pudu cannot tell apart in `select()` are rejected by `pudu config check`.
 
+For a glibc build machine, the execution platform and the line that names it look like this (the full working setup is `tests/fixtures/buck/04-musl`):
+
+```python
+# platforms/BUCK
+load("@prelude//platforms:defs.bzl", "execution_platform", "host_configuration")
+
+config_setting(
+    name = "linux-gnu",
+    constraint_values = [
+        "prelude//abi/constraints:gnu",
+        "prelude//os/constraints:linux",
+    ],
+)
+
+execution_platform(
+    name = "host-gnu",
+    cpu_configuration = host_configuration.cpu,
+    os_configuration = ":linux-gnu",
+    use_windows_path_separators = False,
+    visibility = ["PUBLIC"],
+)
+```
+
+```ini
+# .buckconfig
+[build]
+execution_platforms = root//platforms:host-gnu
+```
+
+pnpm run against the public registry records no `libc` for the gnu and musl variants of a package, so with such a lockfile a glibc and a musl platform share one tree holding both variants, and need none of this wiring. The split by libc arises only when the lockfile carries `libc`, as it does when a registry serves full package metadata.
+
 ### Platforms
 
 npm's three platform fields map 1:1 onto constraint settings that already ship in the Buck2 prelude:
@@ -384,7 +415,7 @@ In practice this costs little: esbuild, `@swc/core`, sharp, rollup, lightningcss
 
 ## Scope
 
-**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc; musl is partial until S5.6), macOS arm64 (built and run under buck2 in CI), workspaces (one tree per importer, with the workspace packages it depends on placed in it), peer-dependency instances, scoped registries.
+**Supported:** pnpm lockfile v9 (pnpm 9 and 10), Linux x64/arm64 (glibc and musl, split by libc when the lockfile records it; built under buck2 in CI by cross-configuration, no musl host is run), macOS arm64 (built and run under buck2 in CI), workspaces (one tree per importer, with the workspace packages it depends on placed in it), peer-dependency instances, scoped registries.
 
 **Not in v1:** Windows; npm/yarn/bun lockfiles; running lifecycle scripts; bundling, TypeScript compilation, or test-runner rules (pudu emits dependency targets, it is not `rules_js`); Bazel output.
 

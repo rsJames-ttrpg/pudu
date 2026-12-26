@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 05-workspace, 06-layout]
+        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 04-musl, 05-workspace, 06-layout]
         include:
           # pudu.toml below the cell root: `[buck] package_prefix` in it.
           - fixture: 06-layout
@@ -189,6 +189,47 @@ jobs:
           echo "$out"
           want=$(printf '%s\n' "lib ok" "util ok" "shared one copy" "versions ok" "peer ok" "bin ok")
           test "$out" = "$want"
+        working-directory: ${{ env.FIXTURE }}
+      # 04-musl: rollup, with one native package per platform and libc. The
+      # lockfile carries `libc`, so pudu splits the tree by libc. The fixture's
+      # .buckconfig names a glibc target platform, and an execution platform
+      # (//platforms:host-gnu) that carries the abi value both arms of the
+      # tree's select() need. The musl checks cross-configure on this glibc
+      # runner; no musl host is run.
+      - name: the glibc tree holds the gnu rollup and no musl one
+        if: matrix.fixture == '04-musl'
+        run: |
+          out=$(buck2 build //third-party/js:root_node_modules --show-full-output)
+          out=${out#* }
+          test -d "$out/.pnpm/@rollup+rollup-linux-x64-gnu@4.40.0"
+          if find "$out" -name '*linux-x64-musl*' | grep .; then
+            echo "the glibc tree holds musl entries"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: the musl tree holds the musl rollup and no gnu one
+        if: matrix.fixture == '04-musl'
+        run: |
+          out=$(buck2 build --target-platforms //platforms:linux-x64-musl //third-party/js:root_node_modules --show-full-output)
+          out=${out#* }
+          test -d "$out/.pnpm/@rollup+rollup-linux-x64-musl@4.40.0"
+          if find "$out" -name '*linux-x64-gnu*' | grep .; then
+            echo "the musl tree holds glibc entries"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: node_run runs rollup through the execution platform's tree
+        # //:bundle-musl is configured for musl and still runs the build
+        # machine's glibc rollup: node_run takes its tree as an exec_dep. One
+        # build per target, since --show-full-output prints a line for each.
+        if: matrix.fixture == '04-musl'
+        run: |
+          out=$(buck2 build //:bundle --show-full-output)
+          out=${out#* }
+          test -f "$out/bundle.js"
+          grep -q 'answer = 42' "$out/bundle.js"
+          out=$(buck2 build //:bundle-musl --show-full-output)
+          out=${out#* }
+          test -f "$out/bundle.js"
+          grep -q 'answer = 42' "$out/bundle.js"
         working-directory: ${{ env.FIXTURE }}
       # 06-layout: pudu.toml in apps/web below the cell root (package_prefix),
       # NodeToolchainInfo from a shared file outside the tree (toolchain_bzl),
