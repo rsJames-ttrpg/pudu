@@ -125,19 +125,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
-          - aarch64-apple-darwin
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-latest
-        # A pull request builds the Linux targets only.
-        exclude: ${{ fromJSON(needs.plan.outputs.kind == 'pr' && '[{"target":"aarch64-apple-darwin"}]' || '[]') }}
+        # The whole matrix is one include list chosen here: a pull request
+        # builds the two Linux targets only, every other run all three. (An
+        # `exclude` cannot do this, since `include` entries are applied after
+        # it and would add the excluded leg straight back.)
+        include: >-
+          ${{ fromJSON(needs.plan.outputs.kind == 'pr'
+          && '[{"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest"},
+               {"target":"aarch64-unknown-linux-musl","os":"ubuntu-24.04-arm"}]'
+          || '[{"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest"},
+               {"target":"aarch64-unknown-linux-musl","os":"ubuntu-24.04-arm"},
+               {"target":"aarch64-apple-darwin","os":"macos-latest"}]') }}
     env:
       TARGET: ${{ matrix.target }}
       BIN: target/${{ matrix.target }}/release/pudu
