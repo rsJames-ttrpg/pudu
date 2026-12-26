@@ -1,0 +1,57 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+  injectWorkspacePackages: true
+
+importers:
+
+  .: {}
+
+  packages/@scope/lib:
+    dependencies:
+      '@scope/util':
+        specifier: workspace:*
+        version: file:packages/@scope/util(ms@2.1.2)
+      ms:
+        specifier: 2.1.2
+        version: 2.1.2
+
+  packages/@scope/util:
+    dependencies:
+      ms:
+        specifier: ^2.1.0
+        version: 2.1.2
+
+  packages/app:
+    dependencies:
+      '@scope/lib':
+        specifier: workspace:*
+        version: file:packages/@scope/lib
+
+packages:
+
+  '@scope/lib@file:packages/@scope/lib':
+    resolution: {directory: packages/@scope/lib, type: directory}
+
+  '@scope/util@file:packages/@scope/util':
+    resolution: {directory: packages/@scope/util, type: directory}
+    peerDependencies:
+      ms: ^2.1.0
+
+  ms@2.1.2:
+    resolution: {integrity: sha512-sGkPx+VjMtmA6MX27oA4FBFELFCZZ4S4XqeGOXCv68tT+jb3vk/RyaKWP0PTKyWtmLSM0b+adUTEvbs1PEaH2w==}
+
+snapshots:
+
+  '@scope/lib@file:packages/@scope/lib':
+    dependencies:
+      '@scope/util': file:packages/@scope/util(ms@2.1.2)
+      ms: 2.1.2
+
+  '@scope/util@file:packages/@scope/util(ms@2.1.2)':
+    dependencies:
+      ms: 2.1.2
+
+  ms@2.1.2: {}

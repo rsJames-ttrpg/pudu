@@ -30,6 +30,7 @@ use pudu::workspace::{Manifest, fold, read_manifest, workspace_importers};
 const FIXTURE: &str = "tests/fixtures/buck/05-workspace";
 const PEER_DISAGREEMENT: &str = "tests/fixtures/lock/peer-disagreement";
 const MIXED_FORMS: &str = "tests/fixtures/lock/mixed-forms";
+const SCOPED_DIR: &str = "tests/fixtures/lock/scoped-dir";
 /// The fixture's one platform, as `pudu.toml` names it.
 const PLATFORM: &str = "linux-x64";
 const IMPORTERS: [&str; 4] = [".", "packages/app", "packages/lib", "packages/util"];
@@ -590,6 +591,62 @@ fn a_lockfile_mixing_the_forms_builds_every_tree() {
         .filter(|d| d.starts_with("react@"))
         .collect();
     assert_eq!(reacts, BTreeSet::from(["react@18.2.0"]));
+}
+
+/// A lockfile pnpm 10.21.0 wrote, fully injected, for a workspace laid out
+/// as `packages/@scope/<name>`: every `file:` value has an `@` in its path.
+#[test]
+fn workspace_packages_in_a_scoped_directory_are_placed() {
+    let (graph, manifests) = lock_only(SCOPED_DIR);
+    let ws = Workspace {
+        nodes: graph.nodes.keys().cloned().collect(),
+        graph,
+        manifests,
+        entries: BTreeMap::new(),
+        hoist: false,
+    };
+    let lib = "@scope+lib@file+packages+@scope+lib";
+    let util = "@scope+util@file+packages+@scope+util_ms@2.1.2";
+
+    let app = ws.tree("packages/app", false);
+    assert_eq!(
+        app.workspace_copies,
+        BTreeMap::from([
+            (
+                format!(".pnpm/{lib}/node_modules/@scope/lib"),
+                "packages/@scope/lib".to_string()
+            ),
+            (
+                format!(".pnpm/{util}/node_modules/@scope/util"),
+                "packages/@scope/util".to_string()
+            ),
+        ])
+    );
+    assert_eq!(
+        app.copies.keys().collect::<Vec<_>>(),
+        [".pnpm/ms@2.1.2/node_modules/ms"]
+    );
+    assert_eq!(
+        app.links,
+        BTreeMap::from([
+            (
+                "@scope/lib".to_string(),
+                format!("../.pnpm/{lib}/node_modules/@scope/lib")
+            ),
+            (
+                format!(".pnpm/{lib}/node_modules/@scope/util"),
+                format!("../../../{util}/node_modules/@scope/util")
+            ),
+            (
+                format!(".pnpm/{lib}/node_modules/ms"),
+                "../../ms@2.1.2/node_modules/ms".to_string()
+            ),
+            (
+                format!(".pnpm/{util}/node_modules/ms"),
+                "../../ms@2.1.2/node_modules/ms".to_string()
+            ),
+        ])
+    );
 }
 
 // ---------------------------------------------------------------------------
