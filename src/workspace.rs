@@ -279,17 +279,7 @@ impl<'g> Folder<'g> {
             );
         }
 
-        // Peers the tree's importer provides, under a root of any kind.
-        let provided: BTreeMap<&'g str, Dep<'g>> = manifest
-            .peer_dependencies
-            .iter()
-            .filter_map(|peer| {
-                let dep = roots_of(graph, self.importer)
-                    .filter(|r| r.link_name == *peer)
-                    .find_map(Dep::of)?;
-                Some((peer.as_str(), dep))
-            })
-            .collect();
+        let provided = self.provided(package);
         self.check_peers(package, &provided)?;
         for (peer, dep) in provided {
             let target = self.resolve(dep)?;
@@ -354,13 +344,8 @@ impl<'g> Folder<'g> {
             if own == theirs {
                 continue;
             }
-            let reachable = reachable.get_or_insert_with(|| {
-                let start = roots_of(graph, package)
-                    .filter(|r| installs(r).is_some())
-                    .filter(|r| !provided.contains_key(r.link_name.as_str()))
-                    .filter_map(Dep::of);
-                reach(graph, start)
-            });
+            let reachable =
+                reachable.get_or_insert_with(|| self.reach(self.installed(package).collect()));
             if reachable.contains(&own) {
                 return Err(WorkspaceError::PeerDisagreement {
                     consumer: self.importer.to_string(),
@@ -373,31 +358,59 @@ impl<'g> Folder<'g> {
         }
         Ok(())
     }
-}
 
-/// Everything reachable from `start`, through snapshot edges and through
-/// workspace importers' production and optional roots.
-fn reach<'g>(graph: &'g Graph, start: impl Iterator<Item = Dep<'g>>) -> BTreeSet<Dep<'g>> {
-    let mut seen: BTreeSet<Dep<'g>> = BTreeSet::new();
-    let mut stack: Vec<Dep<'g>> = start.collect();
-    while let Some(dep) = stack.pop() {
-        if !seen.insert(dep) {
-            continue;
-        }
-        match dep {
-            Dep::Node(key) => {
-                if let Some(node) = graph.nodes.get(key) {
-                    stack.extend(node.edges.iter().map(|e| Dep::Node(&e.target)));
-                }
-            }
-            Dep::Importer(importer) => stack.extend(
-                roots_of(graph, importer)
-                    .filter(|r| installs(r).is_some())
-                    .filter_map(Dep::of),
-            ),
-        }
+    /// The peers of workspace importer `package` that the tree's importer
+    /// provides, under a root of any kind, with what it provides.
+    fn provided(&self, package: &str) -> BTreeMap<&'g str, Dep<'g>> {
+        let (graph, manifests) = (self.graph, self.manifests);
+        let Some(manifest) = manifests.get(package) else {
+            return BTreeMap::new();
+        };
+        manifest
+            .peer_dependencies
+            .iter()
+            .filter_map(|peer| {
+                let dep = roots_of(graph, self.importer)
+                    .filter(|r| r.link_name == *peer)
+                    .find_map(Dep::of)?;
+                Some((peer.as_str(), dep))
+            })
+            .collect()
     }
-    seen
+
+    /// What workspace importer `package`'s own entry still links once
+    /// folded: its production and optional roots, less the peers the tree's
+    /// importer provides (those links point at the importer's copies, so
+    /// `package`'s own entries for them are not placed on their account).
+    fn installed(&self, package: &'g str) -> impl Iterator<Item = Dep<'g>> + use<'g> {
+        let provided = self.provided(package);
+        roots_of(self.graph, package)
+            .filter(|r| installs(r).is_some())
+            .filter(move |r| !provided.contains_key(r.link_name.as_str()))
+            .filter_map(Dep::of)
+    }
+
+    /// Everything reachable from `start` in the folded tree: through
+    /// snapshot edges, and into a workspace package through what it
+    /// `installed`.
+    fn reach(&self, start: Vec<Dep<'g>>) -> BTreeSet<Dep<'g>> {
+        let mut seen: BTreeSet<Dep<'g>> = BTreeSet::new();
+        let mut stack = start;
+        while let Some(dep) = stack.pop() {
+            if !seen.insert(dep) {
+                continue;
+            }
+            match dep {
+                Dep::Node(key) => {
+                    if let Some(node) = self.graph.nodes.get(key) {
+                        stack.extend(node.edges.iter().map(|e| Dep::Node(&e.target)));
+                    }
+                }
+                Dep::Importer(importer) => stack.extend(self.installed(importer)),
+            }
+        }
+        seen
+    }
 }
 
 #[cfg(test)]
@@ -795,6 +808,46 @@ snapshots:
         assert_eq!(
             f.graph.nodes[LIB].edges,
             vec![edge("ms", "ms@2.1.2"), edge("react", "react@18.3.1")]
+        );
+    }
+
+    #[test]
+    fn a_peer_replaced_in_a_workspace_package_further_down_is_not_a_disagreement() {
+        // lib develops against react 18.2.0 and links util, which lists
+        // react 18.2.0 as a production dependency. Both peer `react`, so in
+        // the folded tree both link app's 18.3.1 and 18.2.0 is never placed.
+        let g = graph(
+            r#"
+  packages/app:
+    dependencies:
+      lib: {specifier: 'workspace:*', version: link:../lib}
+      react: {specifier: 18.3.1, version: 18.3.1}
+  packages/lib:
+    dependencies:
+      util: {specifier: 'workspace:*', version: link:../util}
+    devDependencies:
+      react: {specifier: 18.2.0, version: 18.2.0}
+  packages/util:
+    dependencies:
+      react: {specifier: 18.2.0, version: 18.2.0}
+"#,
+        );
+        let f = fold(
+            &g,
+            "packages/app",
+            &manifests(&[
+                ("packages/lib", manifest("lib", &["react"])),
+                ("packages/util", manifest("util", &["react"])),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            f.graph.nodes[LIB].edges,
+            vec![edge("react", "react@18.3.1"), edge("util", UTIL)]
+        );
+        assert_eq!(
+            f.graph.nodes[UTIL].edges,
+            vec![edge("react", "react@18.3.1")]
         );
     }
 
