@@ -1,0 +1,32 @@
+load("//third-party/js:pudu.bzl", "node_run")
+
+# esbuild is a dev dependency with a native binary per platform. node_run takes
+# its tree as an execution dependency, so the bundle is built with the build
+# machine's esbuild whatever platform the bundle is configured for.
+node_run(
+    name = "bundle",
+    srcs = ["src/index.js", "package.json"],
+    node_modules = "//third-party/js:root_node_modules",
+    steps = [["esbuild", "src/index.js", "--bundle", "--outfile=out/bundle.js"]],
+    out = "out",
+)
+
+# The cross-build: everything below is configured for linux-arm64, whatever
+# machine builds it.
+configured_alias(
+    name = "bundle-arm64",
+    actual = ":bundle",
+    platform = "//platforms:linux-arm64",
+)
+
+configured_alias(
+    name = "tree-arm64",
+    actual = "//third-party/js:root_node_modules",
+    platform = "//platforms:linux-arm64",
+)
+
+configured_alias(
+    name = "prod-tree-arm64",
+    actual = "//third-party/js:root_node_modules_prod",
+    platform = "//platforms:linux-arm64",
+)

@@ -547,6 +547,61 @@ fn the_peer_instances_fixture_emits_stable_output() {
     );
 }
 
+#[test]
+fn the_platform_optional_fixture_emits_stable_output() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/buck/02-platform-optional");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+
+    common::pudu(tmp.path()).arg("buckify").assert().success();
+
+    let tp = tmp.path().join("third-party/js");
+    let buck = std::fs::read_to_string(tp.join("BUCK")).unwrap();
+
+    // esbuild's native package differs per platform, so the full tree is an
+    // alias choosing between one tree per platform, with no default arm.
+    let alias = buck
+        .split_once("alias(\n    name = \"root_node_modules\",\n")
+        .map(|(_, rest)| rest.split_once("\n)\n").expect("the alias is closed").0)
+        .unwrap_or_else(|| panic!("root_node_modules must be an alias: {buck}"));
+    let arms: Vec<&str> = alias
+        .lines()
+        .filter(|l| l.contains("\"//third-party/js/config:"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        arms,
+        [
+            r#""//third-party/js/config:linux-arm64": ":root_node_modules--linux-arm64","#,
+            r#""//third-party/js/config:linux-x64": ":root_node_modules--linux-x64","#,
+        ],
+        "the alias must have exactly one arm per platform: {alias}"
+    );
+    assert!(!alias.contains("DEFAULT"), "no DEFAULT arm: {alias}");
+
+    // esbuild is a dev dependency: the production tree places nothing of it,
+    // neither the package nor its platform binaries.
+    let prod = buck
+        .split_once("    name = \"root_node_modules_prod\",\n")
+        .map(|(_, rest)| rest.split_once("\n)\n").expect("the tree is closed").0)
+        .unwrap_or_else(|| panic!("root_node_modules_prod must be emitted: {buck}"));
+    assert!(
+        prod.contains("\"ms\": "),
+        "ms is a production dependency: {prod}"
+    );
+    assert!(
+        !prod.contains("esbuild"),
+        "the production tree must not place esbuild: {prod}"
+    );
+
+    insta::assert_snapshot!("platform_optional_BUCK", buck);
+    insta::assert_snapshot!(
+        "platform_optional_config_BUCK",
+        std::fs::read_to_string(tp.join("config/BUCK")).unwrap()
+    );
+}
+
 /// Runs `buckify` with `third_party_dir` set to `raw` and asserts it is
 /// rejected as `InputInvalid` (exit 3) with the `unusable_third_party_dir`
 /// diagnostic code, and that nothing is written.
