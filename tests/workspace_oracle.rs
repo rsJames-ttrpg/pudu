@@ -37,16 +37,17 @@ const ALL_KINDS: [RootKind; 3] = [RootKind::Prod, RootKind::Dev, RootKind::Optio
 const PROD_KINDS: [RootKind; 2] = [RootKind::Prod, RootKind::Optional];
 
 /// Hoisted aliases where pudu's per-tree plan and pnpm's workspace-wide one
-/// legitimately point at different store directories, as
-/// `(importer, prod, alias, reason)`. pnpm plans the hoisted directory once
-/// over every importer's direct dependencies, so another importer can claim
-/// an alias first; pudu plans each tree over its own importer alone.
+/// legitimately differ, as `(importer, prod, alias, reason)`: one side hoists
+/// the alias and the other does not, or they point at different store
+/// directories. pnpm plans the hoisted directory once over every importer's
+/// direct dependencies, so another importer can claim an alias first; pudu
+/// plans each tree over its own importer alone.
 ///
-/// Empty on this fixture: where both hoist an alias to a directory the tree
-/// places, they agree. pnpm hoists more (`ms`, `react`, `semver`, `lib`, and
-/// `app` out of the store), but those are names pudu pre-claims for the
-/// tree's own importer or packages the tree does not place, so they are not
-/// compared.
+/// One cause is a checked rule in the test rather than entries here: pudu
+/// pre-claims the importer's own direct dependency names, pnpm only the root
+/// importer's, so pnpm hoists names such as `ms`, `react`, `semver` and `lib`
+/// for `packages/app` that pudu leaves to the top-level links. With that
+/// rule, the list is empty on this fixture.
 const HOISTING_DIFFERS: &[(&str, bool, &str, &str)] = &[];
 
 // ---------------------------------------------------------------------------
@@ -93,6 +94,16 @@ fn store_relative(target: &str) -> &str {
     &target[at + ".pnpm/".len()..]
 }
 
+/// A top-level entry's target as compared: [`store_relative`], or `DIR`
+/// for a real directory, which no pudu tree has at its top level.
+fn top_target(target: &str) -> &str {
+    if target == "DIR" {
+        target
+    } else {
+        store_relative(target)
+    }
+}
+
 /// The store directory a sibling or hoisted link points at:
 /// `../../<dir>/node_modules/<name>` gives `<dir>`.
 fn target_dir(target: &str) -> &str {
@@ -119,7 +130,7 @@ fn install(prod: bool) -> Install {
                 out.top
                     .entry(importer.to_string())
                     .or_default()
-                    .insert(name.to_string(), store_relative(target).to_string());
+                    .insert(name.to_string(), top_target(target).to_string());
             }
             ["bin", importer, name] => {
                 out.bins
@@ -154,6 +165,7 @@ impl Install {
             .get(importer)
             .into_iter()
             .flatten()
+            .filter(|(_, target)| *target != "DIR")
             .map(|(_, target)| target_dir(target).to_string())
             .collect();
         while let Some(dir) = stack.pop() {
@@ -365,7 +377,30 @@ fn injected_trees_match_a_real_install() {
 
         let want_dirs = oracle.reachable_dirs(importer);
         let want_dirs: BTreeSet<&str> = want_dirs.iter().map(String::as_str).collect();
-        assert_eq!(placed_dirs(&tree), want_dirs, "{what}: store directories");
+        let placed = placed_dirs(&tree);
+        assert_eq!(placed, want_dirs, "{what}: store directories");
+
+        // The other direction: every entry pnpm put in a directory this tree
+        // places, pudu puts there too, so a dropped copy or sibling link
+        // fails even though the directory set still matches.
+        for (path, entry) in &oracle.store {
+            let dir = path.split_once('/').unwrap().0;
+            if !placed.contains(dir) {
+                continue;
+            }
+            let dest = format!(".pnpm/{path}");
+            match entry {
+                StoreEntry::Dir => assert!(
+                    tree.copies.contains_key(&dest) || tree.workspace_copies.contains_key(&dest),
+                    "{what}: pnpm has a package at {dest}, pudu copies none there"
+                ),
+                StoreEntry::Link(target) => assert_eq!(
+                    got.siblings.get(path.as_str()).copied(),
+                    Some(target.as_str()),
+                    "{what}: pnpm links {dest} -> {target}"
+                ),
+            }
+        }
     }
 }
 
@@ -388,9 +423,14 @@ fn canonical(path: &str) -> String {
 
 fn canonical_tree(tree: &Tree) -> [BTreeMap<String, String>; 3] {
     let map = |m: &BTreeMap<String, String>| {
-        m.iter()
+        let out = m
+            .iter()
             .map(|(k, v)| (canonical(k), canonical(v)))
-            .collect::<BTreeMap<_, _>>()
+            .collect::<BTreeMap<_, _>>();
+        // Two instances of one workspace package would merge here and hide
+        // a difference; this fixture has one per tree.
+        assert_eq!(out.len(), m.len(), "canonical names merged entries: {m:#?}");
+        out
     };
     [
         map(&tree.copies),
@@ -428,33 +468,57 @@ fn link_form_trees_equal_injected_trees() {
 fn hoisted_aliases_agree_with_pnpm_where_they_can() {
     let ws = workspace("oracle/pnpm-lock.injected.yaml");
     let mut differs: Vec<(&str, bool, String)> = Vec::new();
-    let mut compared = 0;
+    let mut agreed = 0;
+    let mut preclaimed_count = 0;
     for (importer, prod) in each_tree() {
         let what = label(importer, prod);
+        let kinds: &[RootKind] = if prod { &PROD_KINDS } else { &ALL_KINDS };
         let oracle = install(prod);
         let tree = ws.tree(importer, prod);
         let placed = placed_dirs(&tree);
-        for (alias, target) in links(&tree).hoisted {
+        let ours = links(&tree).hoisted;
+        for (alias, target) in &ours {
             assert!(
                 placed.contains(target_dir(target)),
                 "{what}: pudu hoists {alias} -> {target}, a directory the tree does not place"
             );
-            let Some(theirs) = oracle.hoist.get(alias) else {
-                continue;
-            };
-            // pnpm's target leaves the store (a workspace package it links
-            // by name) or names a directory this tree does not place: the
-            // two cannot be compared.
-            if theirs.starts_with("../../") || !placed.contains(target_dir(theirs)) {
-                continue;
-            }
-            compared += 1;
-            if theirs != target {
-                differs.push((importer, prod, alias.to_string()));
+        }
+        // pnpm's entries this tree could have: inside the store (one that
+        // climbs out is a workspace package linked by name) and in a
+        // directory the tree places.
+        let theirs: BTreeMap<&str, &str> = oracle
+            .hoist
+            .iter()
+            .filter(|(_, t)| !t.starts_with("../../") && placed.contains(target_dir(t)))
+            .map(|(a, t)| (a.as_str(), t.as_str()))
+            .collect();
+        // The importer's own direct dependency names, which pudu pre-claims
+        // in its tree's plan (`hoist_into`), where pnpm pre-claims only the
+        // root importer's (its `currentSpecifiers`).
+        let own_roots: BTreeSet<&str> = ws
+            .graph
+            .roots
+            .iter()
+            .filter(|r| r.importer == importer && kinds.contains(&r.kind))
+            .map(|r| r.link_name.as_str())
+            .collect();
+
+        let aliases: BTreeSet<&str> = ours.keys().chain(theirs.keys()).copied().collect();
+        for alias in aliases {
+            match (ours.get(alias), theirs.get(alias)) {
+                (Some(a), Some(b)) if a == b => agreed += 1,
+                // Pre-claimed by pudu for this importer: a direct dependency
+                // the importer already links at its top level.
+                (None, Some(_)) if own_roots.contains(alias) => preclaimed_count += 1,
+                _ => differs.push((importer, prod, alias.to_string())),
             }
         }
     }
-    assert!(compared > 0, "no hoisted alias was compared with pnpm's");
+    assert!(agreed > 0, "no hoisted alias agreed with pnpm's");
+    assert!(
+        preclaimed_count > 0,
+        "the pre-claim rule explained nothing; drop it or re-check the data"
+    );
     let allowed: Vec<(&str, bool, String)> = HOISTING_DIFFERS
         .iter()
         .map(|(importer, prod, alias, _)| (*importer, *prod, alias.to_string()))
