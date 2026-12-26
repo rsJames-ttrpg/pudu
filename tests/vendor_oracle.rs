@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use pudu::buck::bzl::EXTRACT_CJS;
 use pudu::cache::Cache;
-use pudu::tarball::file_list;
+use pudu::tarball::{archive_files, file_list};
 
 #[derive(serde::Deserialize)]
 struct OracleEntry {
@@ -233,6 +233,11 @@ fn files_under(root: &Path) -> BTreeSet<String> {
 /// reads the same archives through the `tar` crate. Two readers of one
 /// format can disagree, and the real fixture's few hundred tarballs are the
 /// widest sample of what publishers actually emit.
+///
+/// Three lists must agree: what the extractor writes, `file_list` (its rules
+/// over the `tar` crate), and `archive_files` (the list vendor's bin and
+/// install-script rules read). And every bin vendor recorded must be a file
+/// the extractor wrote.
 #[test]
 #[ignore = "downloads several hundred tarballs from registry.npmjs.org"]
 fn the_node_extractor_and_the_rust_reader_agree_on_every_tarball() {
@@ -250,15 +255,29 @@ fn the_node_extractor_and_the_rust_reader_agree_on_every_tarball() {
     std::fs::write(&script, EXTRACT_CJS).unwrap();
 
     let mut disagreements: Vec<String> = Vec::new();
+    let mut bins_checked = 0;
     for (i, (key, entry)) in table.entries.iter().enumerate() {
         let archive = cache.path_for(key, &entry.sha512).unwrap();
-        let want = match file_list(&std::fs::read(&archive).unwrap()) {
+        let bytes = std::fs::read(&archive).unwrap();
+        let want = match file_list(&bytes) {
             Ok(files) => files,
             Err(e) => {
                 disagreements.push(format!("{key}: the Rust reader failed: {e}"));
                 continue;
             }
         };
+        // The list `vendor`'s bin and install-script rules actually read.
+        match archive_files(&bytes) {
+            Ok(seen) if seen != want => {
+                let only_vendor: Vec<_> = seen.difference(&want).collect();
+                let only_list: Vec<_> = want.difference(&seen).collect();
+                disagreements.push(format!(
+                    "{key}: only vendor's reader: {only_vendor:?}; only file_list: {only_list:?}"
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => disagreements.push(format!("{key}: vendor's reader failed: {e}")),
+        }
 
         let manifest = work.path().join(format!("{i}.json"));
         let bins: Vec<&String> = entry.bin.values().collect();
@@ -283,6 +302,16 @@ fn the_node_extractor_and_the_rust_reader_agree_on_every_tarball() {
         }
 
         let got = files_under(&out);
+        // A recorded bin the extraction lacks is a `.bin` link or `[bin/x]`
+        // projection that dangles, and builds clean.
+        for (name, path) in &entry.bin {
+            bins_checked += 1;
+            if !got.contains(path) {
+                disagreements.push(format!(
+                    "{key}: bin `{name}` -> `{path}` is recorded but not extracted"
+                ));
+            }
+        }
         if got != want {
             let only_node: Vec<_> = got.difference(&want).collect();
             let only_rust: Vec<_> = want.difference(&got).collect();
@@ -292,6 +321,7 @@ fn the_node_extractor_and_the_rust_reader_agree_on_every_tarball() {
         }
     }
 
+    assert!(bins_checked > 0, "no recorded bin was checked");
     assert!(
         disagreements.is_empty(),
         "{} of {} tarball(s) read differently:\n{}",
