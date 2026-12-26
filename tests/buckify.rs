@@ -259,6 +259,152 @@ fn the_configured_node_toolchain_reaches_every_generated_rule() {
     );
 }
 
+/// Append a `[buck]` table to the fixture's `pudu.toml`.
+fn with_buck_table(f: &Fixture, body: &str) {
+    let toml = f.dir.path().join("pudu.toml");
+    let config = std::fs::read_to_string(&toml).unwrap() + "\n[buck]\n" + body + "\n";
+    std::fs::write(&toml, config).unwrap();
+}
+
+/// Every label pudu writes for its own package, in the three places it
+/// writes one: the `load`, a tree's package labels, a `select()`'s platform
+/// settings.
+fn assert_labels_rooted_at(buck: &str, package: &str) {
+    assert!(
+        buck.contains(&format!("load(\"//{package}:pudu.bzl\"")),
+        "{buck}"
+    );
+    assert!(
+        buck.contains(&format!("\"//{package}:left-pad@1.3.0\"")),
+        "{buck}"
+    );
+    assert!(
+        buck.contains(&format!("\"//{package}/config:darwin-arm64\"")),
+        "{buck}"
+    );
+    let stray = buck
+        .lines()
+        .filter(|l| l.contains("\"//") && !l.contains(&format!("\"//{package}")))
+        .collect::<Vec<_>>();
+    assert!(stray.is_empty(), "labels outside //{package}: {stray:#?}");
+}
+
+/// A `pudu.toml` below the Buck cell root: the files stay where they were,
+/// and every label gains the path from the cell root.
+#[test]
+fn a_package_prefix_leads_every_emitted_label_and_moves_no_file() {
+    let f = Fixture::new();
+    with_buck_table(&f, "package_prefix = \"apps/web\"");
+    f.cmd().arg("vendor").assert().success();
+    f.cmd().arg("buckify").assert().success();
+
+    assert_labels_rooted_at(&f.read("BUCK"), "apps/web/third-party/js");
+    assert!(!f.dir.path().join("apps").exists());
+    f.cmd().args(["buckify", "--check"]).assert().success();
+}
+
+/// `buckify --check` compares against what this config would generate, so a
+/// prefix added after the fact makes the files on disk stale.
+#[test]
+fn check_notices_a_package_prefix_the_files_were_not_generated_with() {
+    let f = Fixture::new();
+    f.cmd().arg("vendor").assert().success();
+    f.cmd().arg("buckify").assert().success();
+    with_buck_table(&f, "package_prefix = \"apps/web\"");
+    f.cmd().args(["buckify", "--check"]).assert().failure();
+}
+
+/// With no `package_prefix`, the nearest `.buckconfig` at or above
+/// `pudu.toml` is the cell root.
+#[test]
+fn the_package_prefix_is_detected_from_the_nearest_buckconfig() {
+    let f = Fixture::new();
+    let cell = tempfile::tempdir().unwrap();
+    std::fs::write(cell.path().join(".buckconfig"), "[cells]\nroot = .\n").unwrap();
+    let project = cell.path().join("apps/web");
+    std::fs::create_dir_all(&project).unwrap();
+    for file in ["pudu.toml", "pnpm-lock.yaml"] {
+        std::fs::copy(f.dir.path().join(file), project.join(file)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let mut c = common::pudu(&project);
+        c.env("PUDU_CACHE_DIR", f.cache.path());
+        c.args(args).assert().success();
+    };
+    run(&["vendor"]);
+    run(&["buckify"]);
+    let buck = std::fs::read_to_string(project.join("third-party/js/BUCK")).unwrap();
+    assert_labels_rooted_at(&buck, "apps/web/third-party/js");
+
+    // The explicit option wins, the empty string included: a directory that
+    // is its own cell without a `.buckconfig` of its own says so this way.
+    let toml = project.join("pudu.toml");
+    let config = std::fs::read_to_string(&toml).unwrap() + "\n[buck]\npackage_prefix = \"\"\n";
+    std::fs::write(&toml, config).unwrap();
+    run(&["buckify"]);
+    let buck = std::fs::read_to_string(project.join("third-party/js/BUCK")).unwrap();
+    assert_labels_rooted_at(&buck, "third-party/js");
+}
+
+/// A `.buckconfig` beside `pudu.toml` is the ordinary single-cell layout:
+/// no prefix.
+#[test]
+fn a_buckconfig_beside_pudu_toml_means_no_prefix() {
+    let f = Fixture::new();
+    std::fs::write(f.dir.path().join(".buckconfig"), "[cells]\nroot = .\n").unwrap();
+    f.cmd().arg("vendor").assert().success();
+    f.cmd().arg("buckify").assert().success();
+    assert_labels_rooted_at(&f.read("BUCK"), "third-party/js");
+}
+
+#[test]
+fn an_unusable_package_prefix_is_rejected_before_anything_is_written() {
+    for bad in ["/abs", "../up", "./here", "trailing/"] {
+        let f = Fixture::new();
+        f.cmd().arg("vendor").assert().success();
+        with_buck_table(&f, &format!("package_prefix = \"{bad}\""));
+        let out = f.cmd().arg("buckify").output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{bad}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unusable_package_prefix"),
+            "{bad}: {stderr}"
+        );
+        assert!(!f.path("pudu.bzl").exists(), "{bad}");
+    }
+}
+
+/// Two trees that each load their own `toolchains.bzl` have two distinct
+/// `NodeToolchainInfo` types; naming one shared file lets one toolchain
+/// target serve both.
+#[test]
+fn a_shared_toolchain_bzl_is_what_pudu_bzl_loads_the_provider_from() {
+    let f = Fixture::new();
+    with_buck_table(&f, "toolchain_bzl = \"//build/node:toolchains.bzl\"");
+    f.cmd().arg("vendor").assert().success();
+    f.cmd().arg("buckify").assert().success();
+
+    let bzl = f.read("pudu.bzl");
+    assert!(
+        bzl.contains("load(\"//build/node:toolchains.bzl\", \"NodeToolchainInfo\")"),
+        "{bzl}"
+    );
+    assert!(!bzl.contains("load(\":toolchains.bzl\""), "{bzl}");
+}
+
+#[test]
+fn a_toolchain_bzl_that_is_not_a_bzl_label_is_rejected() {
+    for bad in ["toolchains.bzl", "//build/node:node", "//build/node:.bzl"] {
+        let f = Fixture::new();
+        f.cmd().arg("vendor").assert().success();
+        with_buck_table(&f, &format!("toolchain_bzl = \"{bad}\""));
+        let out = f.cmd().arg("buckify").output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{bad}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("bad_toolchain_bzl"), "{bad}: {stderr}");
+    }
+}
+
 #[test]
 fn buckify_writes_three_files_and_a_second_run_is_byte_identical() {
     let f = Fixture::new();

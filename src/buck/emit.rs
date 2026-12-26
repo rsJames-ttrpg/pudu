@@ -373,7 +373,7 @@ mod tests {
     /// that notices is the slow buck2 CI job. This notices in milliseconds.
     #[test]
     fn every_symbol_the_buck_file_loads_is_defined_by_pudu_bzl() {
-        let bzl = crate::buck::bzl::render("toolchains//:node");
+        let bzl = crate::buck::bzl::render("toolchains//:node", None);
         for symbol in LOADED_SYMBOLS {
             assert!(
                 bzl.contains(&format!("def {symbol}("))
