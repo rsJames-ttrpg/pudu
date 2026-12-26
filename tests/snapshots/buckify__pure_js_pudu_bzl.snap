@@ -552,6 +552,18 @@ if (
   process.exit(1);
 }
 
+// Every step starts with the name of a bin. A step that does not (empty, or
+// an empty name) is refused before anything is created or run, as `out` is.
+manifest.steps.forEach((step, i) => {
+  if (!Array.isArray(step) || typeof step[0] !== "string" || step[0] === "") {
+    console.error(
+      `node_run: step ${i + 1} is ${JSON.stringify(step)}; a step's first element ` +
+        `must be the name of a bin in node_modules/.bin`,
+    );
+    process.exit(1);
+  }
+});
+
 // The working directory is scratch, never the tree and never an output, and
 // is removed afterwards, so the action declares exactly one output. Under
 // Buck's `BUCK_SCRATCH_PATH` it has a fixed name, so a tool that embeds its
@@ -629,7 +641,9 @@ try {
   for (const [rel, src] of Object.entries(manifest.srcs)) {
     const d = path.join(work, rel);
     fs.mkdirSync(path.dirname(d), { recursive: true });
-    fs.copyFileSync(str(src), d);
+    // A source may be a directory: another target's output (a codegen step,
+    // another `node_run`). Dereferenced, as `out` is below.
+    fs.cpSync(str(src), d, { recursive: true, dereference: true });
   }
   const nodeModules = path.join(work, "node_modules");
   linkTree(path.resolve(str(manifest.node_modules)), nodeModules);
