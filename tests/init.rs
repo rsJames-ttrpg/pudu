@@ -487,6 +487,108 @@ fn load_label_has_no_prefix_at_the_lockfile_directory() {
     assert!(!stderr.contains("cell root"), "{stderr}");
 }
 
+/// A `.buckconfig` above init's directory marks the cell root: the prefix
+/// is recorded, `toolchains/` goes beside the `.buckconfig`, and the load
+/// label in it names the real directory. No guess is made from the lockfile.
+#[test]
+fn a_buckconfig_above_marks_the_cell_root() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(d.path().join(".buckconfig"), "[cells]\nroot = .\n").unwrap();
+    let nested = d.path().join("apps/web");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+    let out = pudu(&nested).arg("init").output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{stderr}");
+
+    let cfg = fs::read_to_string(nested.join("pudu.toml")).unwrap();
+    assert!(cfg.contains("package_prefix = \"apps/web\""), "{cfg}");
+    assert!(!nested.join("toolchains").exists());
+    let buck = fs::read_to_string(d.path().join("toolchains/BUCK")).unwrap();
+    assert!(
+        buck.contains("load(\"@root//apps/web/third-party/js:toolchains.bzl\""),
+        "{buck}"
+    );
+    assert!(
+        stderr.contains("pudu::init::cell_root_detected"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cell_root_guess"), "{stderr}");
+
+    let check = pudu(&nested).args(["config", "check"]).output().unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+/// The ordinary layout — `.buckconfig` beside `pudu.toml` — records no
+/// prefix and says nothing about cell roots.
+#[test]
+fn a_buckconfig_beside_init_records_no_prefix() {
+    let d = workspace(true);
+    fs::write(d.path().join(".buckconfig"), "[cells]\nroot = .\n").unwrap();
+    let out = pudu(d.path()).arg("init").output().unwrap();
+    assert!(out.status.success());
+    let cfg = fs::read_to_string(d.path().join("pudu.toml")).unwrap();
+    assert!(!cfg.contains("package_prefix"), "{cfg}");
+    assert!(d.path().join("toolchains/BUCK").exists());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("cell root"), "{stderr}");
+}
+
+/// A shared `toolchains.bzl`: the option is recorded, no local copy is
+/// written, and `toolchains/BUCK` is left exactly as it was.
+#[test]
+fn a_shared_toolchain_bzl_writes_no_local_copy_and_no_toolchain_block() {
+    let d = workspace(true);
+    fs::create_dir_all(d.path().join("toolchains")).unwrap();
+    fs::write(d.path().join("toolchains/BUCK"), "# mine\n").unwrap();
+
+    let out = pudu(d.path())
+        .args(["init", "--toolchain-bzl", "//build/node:toolchains.bzl"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let cfg = fs::read_to_string(d.path().join("pudu.toml")).unwrap();
+    assert!(
+        cfg.contains("toolchain_bzl  = \"//build/node:toolchains.bzl\""),
+        "{cfg}"
+    );
+    assert!(!d.path().join("third-party/js/toolchains.bzl").exists());
+    assert!(d.path().join("third-party/js/BUCK").exists());
+    assert_eq!(
+        fs::read_to_string(d.path().join("toolchains/BUCK")).unwrap(),
+        "# mine\n"
+    );
+
+    let check = pudu(d.path()).args(["config", "check"]).output().unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[test]
+fn a_toolchain_bzl_flag_that_is_not_a_bzl_label_writes_nothing() {
+    let d = workspace(true);
+    let out = pudu(d.path())
+        .args(["init", "--toolchain-bzl", "//build/node:node"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!d.path().join("pudu.toml").exists());
+    assert!(!d.path().join("third-party").exists());
+}
+
 /// M4: "wrote third-party/js" must not be printed when every file in it was
 /// skipped as already present.
 #[test]

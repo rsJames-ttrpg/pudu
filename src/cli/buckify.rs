@@ -130,12 +130,17 @@ pub fn run(check: bool) -> Result<()> {
     // config.rs permits any of those (nothing there requires relative or
     // normalized), so the guarantee that an unparseable label is never
     // emitted lives here, not in validation.
+    let package_prefix = config.package_prefix(&std::env::current_dir()?);
     let generated = buck::generate(
         entries,
         &config.platforms,
         &trees,
-        &config.third_party_dir,
-        &config.buck.node_toolchain,
+        &buck::Labels {
+            package_prefix: &package_prefix,
+            third_party_dir: &config.third_party_dir,
+            node_toolchain: &config.buck.node_toolchain,
+            toolchain_bzl: config.buck.toolchain_bzl.as_deref(),
+        },
     )?;
 
     // The summary counts what `BUCK` holds: `entries` also has rows no tree

@@ -139,32 +139,40 @@ pub fn generate(
     entries: &BTreeMap<String, Entry>,
     platforms: &BTreeMap<String, Platform>,
     trees: &BTreeMap<emit::TreeId, BTreeMap<String, store::Tree>>,
-    third_party_dir: &Path,
-    node_toolchain: &str,
+    labels: &Labels,
 ) -> Result<Generated, BuckError> {
-    let label =
-        normalized_label(third_party_dir).map_err(|reason| BuckError::UnusableThirdPartyDir {
-            path: third_party_dir.to_path_buf(),
-            reason,
+    use crate::config::LabelError;
+    let label = crate::config::package_label(labels.package_prefix, labels.third_party_dir)
+        .map_err(|e| match e {
+            LabelError::Prefix(reason) => BuckError::UnusablePackagePrefix {
+                path: labels.package_prefix.to_path_buf(),
+                reason,
+            },
+            LabelError::ThirdPartyDir(reason) => BuckError::UnusableThirdPartyDir {
+                path: labels.third_party_dir.to_path_buf(),
+                reason,
+            },
         })?;
     Ok(Generated {
         buck: emit::render(entries, trees, &label)?,
-        bzl: bzl::render(node_toolchain),
+        bzl: bzl::render(labels.node_toolchain, labels.toolchain_bzl),
         config: config::render(platforms),
     })
 }
 
-/// `third_party_dir` as a Buck label path, or the reason it cannot be one.
-///
-/// The predicate itself lives in [`crate::config::third_party_dir_label`] —
-/// `third_party_dir` is a config field, and `buck` already depends on
-/// `config` types rather than the reverse. `Config::validate` runs this same
-/// check so `pudu init` and `pudu config check` catch an unusable
-/// `third_party_dir` before any file is written; this call stays as defense
-/// in depth, since `buck::generate` must not assume validation ran (both
-/// `load_lenient` and `load_validated` exist).
-fn normalized_label(path: &Path) -> Result<String, String> {
-    crate::config::third_party_dir_label(path)
+/// What the generated files need to know about where they sit in the Buck
+/// cell, all of it from `pudu.toml`.
+pub struct Labels<'a> {
+    /// From the cell root to the directory holding `pudu.toml`; empty when
+    /// they are the same. See [`crate::config::Config::package_prefix`].
+    pub package_prefix: &'a Path,
+    /// From `pudu.toml` to the generated package.
+    pub third_party_dir: &'a Path,
+    /// `[buck] node_toolchain`.
+    pub node_toolchain: &'a str,
+    /// `[buck] toolchain_bzl`; `None` is the `toolchains.bzl` beside
+    /// `pudu.bzl`.
+    pub toolchain_bzl: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -187,7 +195,35 @@ mod tests {
         }
     }
 
-    // --- normalized_label ---------------------------------------------
+    // --- the package label ----------------------------------------------
+
+    /// `generate` checks the label itself rather than trusting validation to
+    /// have run (`load_lenient` exists alongside `load_validated`).
+    fn normalized_label(path: &Path) -> Result<String, crate::config::LabelError> {
+        crate::config::package_label(Path::new(""), path)
+    }
+
+    #[test]
+    fn a_package_prefix_leads_the_label() {
+        assert_eq!(
+            crate::config::package_label(Path::new("apps/web"), Path::new("third-party/js"))
+                .unwrap(),
+            "apps/web/third-party/js"
+        );
+    }
+
+    #[test]
+    fn an_unusable_package_prefix_is_rejected_as_the_prefix() {
+        for bad in ["/abs", "../up", "./here", "trailing/"] {
+            assert!(
+                matches!(
+                    crate::config::package_label(Path::new(bad), Path::new("third-party/js")),
+                    Err(crate::config::LabelError::Prefix(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn an_ordinary_relative_path_is_accepted() {

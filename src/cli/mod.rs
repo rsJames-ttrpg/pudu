@@ -43,6 +43,12 @@ pub enum Commands {
         /// Overwrite existing files.
         #[arg(long)]
         force: bool,
+        /// Load `NodeToolchainInfo` from this `.bzl` label rather than a
+        /// `toolchains.bzl` written beside the generated files, so several
+        /// pudu trees can share one Node toolchain. Nothing is written to
+        /// `toolchains/BUCK`.
+        #[arg(long, value_name = "LABEL")]
+        toolchain_bzl: Option<String>,
         /// Directory to scaffold (default: current directory).
         path: Option<PathBuf>,
     },
@@ -116,7 +122,11 @@ impl Cli {
         let no_network = self.no_network;
         let verbose = self.verbose > 0;
         match self.command {
-            Commands::Init { force, path } => init::run(force, path),
+            Commands::Init {
+                force,
+                toolchain_bzl,
+                path,
+            } => init::run(force, toolchain_bzl, path),
             Commands::Config { command } => match command {
                 ConfigCommands::Check { format } => config_check::run(format),
             },

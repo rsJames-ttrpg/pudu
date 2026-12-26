@@ -108,8 +108,15 @@ allow = []                                    # lifecycle-script allowlist; empt
 hoist = true                                  # emit pnpm's .pnpm/node_modules (default)
 
 [buck]
-file_name = "BUCK"
+file_name      = "BUCK"
+node_toolchain = "toolchains//:node"          # the Node every generated rule runs under
+package_prefix = "apps/web"                   # optional: path from the Buck cell root to this file's directory
+toolchain_bzl  = "//build/node:toolchains.bzl"  # optional: where pudu.bzl loads NodeToolchainInfo from
 ```
+
+`package_prefix` lets `pudu.toml` sit below the cell root, so a repository with several lockfiles needs no cell per lockfile: every emitted label is `//<package_prefix>/<third_party_dir>:…`, while files are still written relative to `pudu.toml`. When the key is absent the cell root is taken to be the nearest directory at or above `pudu.toml` holding a `.buckconfig` (no prefix if there is none); an explicit value, the empty string included, wins. It obeys the same rules as `third_party_dir`: relative, normalized, no `.` or `..`.
+
+`toolchain_bzl` exists because each generated tree otherwise loads `NodeToolchainInfo` from its own `toolchains.bzl`, giving two trees two distinct provider types that no single toolchain target can satisfy. With it set, `pudu.bzl` loads the provider from that label, and `pudu init --toolchain-bzl` writes neither a local `toolchains.bzl` nor a block in `toolchains/BUCK`.
 
 Platform entries carry **two duties**: the `os` / `cpu` / `libc` values are matched literally against the corresponding npm `packages:` fields to prune optional dependencies (§5), and they are translated into Buck constraint labels to generate `config_setting` targets (§7). Both duties are served by one derived mapping — there is no string-keyed join between config and emitted Buck, which is the failure mode discussed in §7.
 
