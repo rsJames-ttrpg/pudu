@@ -10,6 +10,13 @@ expression: buck
 load("//third-party/js:pudu.bzl", "node_modules_tree", "npm_package")
 
 npm_package(
+    name = "@esbuild+darwin-arm64@0.23.0",
+    url = "https://registry.npmjs.org/@esbuild/darwin-arm64/-/darwin-arm64-0.23.0.tgz",
+    sha256 = "3d0de9bf160bd35790611665d1e1028302fbc1dda35a8284fb8d81cef548dd8e",
+    size = 4043524,
+)
+
+npm_package(
     name = "@esbuild+linux-arm64@0.23.0",
     url = "https://registry.npmjs.org/@esbuild/linux-arm64/-/linux-arm64-0.23.0.tgz",
     sha256 = "846a92e5a4196a59f7f6572dd6b3f75056af73e1230e8598ecaef2395c3a65fc",
@@ -36,6 +43,23 @@ npm_package(
     url = "https://registry.npmjs.org/ms/-/ms-2.1.2.tgz",
     sha256 = "1157a6e30d3ffe1b9fcaf3a39caf159f8dc981199a3380c78ddd89f73bcefb48",
     size = 3017,
+)
+
+node_modules_tree(
+    name = "root_node_modules--darwin-arm64",
+    copies = {
+        ".pnpm/@esbuild+darwin-arm64@0.23.0/node_modules/@esbuild/darwin-arm64": "//third-party/js:@esbuild+darwin-arm64@0.23.0",
+        ".pnpm/esbuild@0.23.0/node_modules/esbuild": "//third-party/js:esbuild@0.23.0",
+        ".pnpm/ms@2.1.2/node_modules/ms": "//third-party/js:ms@2.1.2",
+    },
+    links = {
+        ".bin/esbuild": "../.pnpm/esbuild@0.23.0/node_modules/esbuild/bin/esbuild",
+        ".pnpm/esbuild@0.23.0/node_modules/@esbuild/darwin-arm64": "../../../@esbuild+darwin-arm64@0.23.0/node_modules/@esbuild/darwin-arm64",
+        ".pnpm/node_modules/@esbuild/darwin-arm64": "../../@esbuild+darwin-arm64@0.23.0/node_modules/@esbuild/darwin-arm64",
+        "esbuild": ".pnpm/esbuild@0.23.0/node_modules/esbuild",
+        "ms": ".pnpm/ms@2.1.2/node_modules/ms",
+    },
+    visibility = ["PUBLIC"],
 )
 
 node_modules_tree(
@@ -75,6 +99,7 @@ node_modules_tree(
 alias(
     name = "root_node_modules",
     actual = select({
+        "//third-party/js/config:darwin-arm64": ":root_node_modules--darwin-arm64",
         "//third-party/js/config:linux-arm64": ":root_node_modules--linux-arm64",
         "//third-party/js/config:linux-x64": ":root_node_modules--linux-x64",
     }),

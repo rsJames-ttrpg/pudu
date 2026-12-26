@@ -919,6 +919,7 @@ fn the_platform_optional_fixture_emits_stable_output() {
     assert_eq!(
         arms,
         [
+            r#""//third-party/js/config:darwin-arm64": ":root_node_modules--darwin-arm64","#,
             r#""//third-party/js/config:linux-arm64": ":root_node_modules--linux-arm64","#,
             r#""//third-party/js/config:linux-x64": ":root_node_modules--linux-x64","#,
         ],
