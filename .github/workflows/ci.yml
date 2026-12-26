@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [01-pure-js, 03-peer-instances]
+        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances]
     env:
       FIXTURE: tests/fixtures/buck/${{ matrix.fixture }}
     steps:
@@ -160,4 +160,118 @@ jobs:
           echo "$out" | grep -qx "peer ok"
           echo "$out" | grep -qx "pngjs ok"
           echo "$out" | grep -qx "hoist ok"
+        working-directory: ${{ env.FIXTURE }}
+      # 02-platform-optional: esbuild, a dev dependency with one native package
+      # per platform. These builds take no --target-platforms: the default
+      # target platform is the host's OS and CPU, which matches the host's arm
+      # of each tree's select(); the *-arm64 targets are configured_aliases
+      # fixed to //platforms:linux-arm64. Each tree check asserts both that
+      # the right platform's package is there and that nothing of the other
+      # platform's is, anywhere in the tree (.pnpm/ and .pnpm/node_modules/
+      # included).
+      - name: the host tree holds the x86_64 esbuild and no arm64 one
+        if: matrix.fixture == '02-platform-optional'
+        run: |
+          out=$(buck2 build //third-party/js:root_node_modules --show-full-output)
+          out=${out#* }
+          bin="$out/.pnpm/@esbuild+linux-x64@0.23.0/node_modules/@esbuild/linux-x64/bin/esbuild"
+          test -f "$bin"
+          file -L "$bin" | grep -q x86-64
+          test -f "$out/.pnpm/esbuild@0.23.0/node_modules/@esbuild/linux-x64/package.json"
+          if find "$out" -name '*linux-arm64*' | grep .; then
+            echo "the x86_64 tree holds arm64 entries"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: the tree cross-built for arm64 holds the arm64 esbuild and no x86_64 one
+        if: matrix.fixture == '02-platform-optional'
+        run: |
+          out=$(buck2 build //:tree-arm64 --show-full-output)
+          out=${out#* }
+          bin="$out/.pnpm/@esbuild+linux-arm64@0.23.0/node_modules/@esbuild/linux-arm64/bin/esbuild"
+          test -f "$bin"
+          file -L "$bin" | grep -q aarch64
+          test -f "$out/.pnpm/esbuild@0.23.0/node_modules/@esbuild/linux-arm64/package.json"
+          if find "$out" -name '*linux-x64*' | grep .; then
+            echo "the arm64 tree holds x86_64 entries"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: the bundle built for arm64 still runs the x86_64 esbuild
+        # Spec §1.4's regression test. //:bundle-arm64 configures node_run for
+        # linux-arm64, but its node_modules is an exec_dep, so the tree it runs
+        # esbuild from is the execution platform's (this x86_64 runner's). Were
+        # it the target platform's, esbuild's own shim would refuse the arm64
+        # package and the step would fail.
+        if: matrix.fixture == '02-platform-optional'
+        run: |
+          out=$(buck2 build //:bundle-arm64 --show-full-output)
+          out=${out#* }
+          test -f "$out/bundle.js"
+          test "$(node "$out/bundle.js")" = 172800000
+        working-directory: ${{ env.FIXTURE }}
+      - name: the production tree leaves the dev dependency out
+        if: matrix.fixture == '02-platform-optional'
+        run: |
+          out=$(buck2 build //:prod-tree-arm64 --show-full-output)
+          out=${out#* }
+          test -f "$out/ms/package.json"
+          test -d "$out/.pnpm/ms@2.1.2/node_modules/ms"
+          if find "$out" -name '*esbuild*' | grep .; then
+            echo "the production tree holds esbuild"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+
+  buck2-build-arm64:
+    name: buck2 build on arm64 (02-platform-optional, native)
+    runs-on: ubuntu-24.04-arm
+    env:
+      FIXTURE: tests/fixtures/buck/02-platform-optional
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: install buck2 (pinned release)
+        # The same pin as the x86_64 job, so the two cannot drift apart.
+        run: |
+          command -v zstd || sudo apt-get install -y zstd
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o buck2.zst https://github.com/facebook/buck2/releases/download/2026-08-22/buck2-aarch64-unknown-linux-gnu.zst
+          zstd -d buck2.zst -o "$HOME/.local/bin/buck2"
+          chmod +x "$HOME/.local/bin/buck2"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: vendor the prelude at the matching pin
+        run: |
+          git clone --depth 1 --branch 2026-08-22 --filter=blob:none --sparse \
+            https://github.com/facebook/buck2.git /tmp/buck2src
+          git -C /tmp/buck2src sparse-checkout set prelude
+          cp -r /tmp/buck2src/prelude "$FIXTURE/prelude"
+      - name: pudu buckify
+        run: cargo run -- -C "$FIXTURE" buckify
+      - name: pudu buckify --check
+        run: cargo run -- -C "$FIXTURE" buckify --check
+      - name: buck2 build
+        run: buck2 build //third-party/js/...
+        working-directory: ${{ env.FIXTURE }}
+      - name: the native tree holds the arm64 esbuild and no x86_64 one
+        # No --target-platforms: the default target platform is this arm64
+        # host's, which selects the linux-arm64 tree.
+        run: |
+          out=$(buck2 build //third-party/js:root_node_modules --show-full-output)
+          out=${out#* }
+          bin="$out/.pnpm/@esbuild+linux-arm64@0.23.0/node_modules/@esbuild/linux-arm64/bin/esbuild"
+          test -f "$bin"
+          file -L "$bin" | grep -q aarch64
+          test -f "$out/.pnpm/esbuild@0.23.0/node_modules/@esbuild/linux-arm64/package.json"
+          if find "$out" -name '*linux-x64*' | grep .; then
+            echo "the arm64 tree holds x86_64 entries"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: the bundle builds natively with the arm64 esbuild
+        run: |
+          out=$(buck2 build //:bundle --show-full-output)
+          out=${out#* }
+          test -f "$out/bundle.js"
+          test "$(node "$out/bundle.js")" = 172800000
         working-directory: ${{ env.FIXTURE }}
