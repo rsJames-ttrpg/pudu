@@ -149,6 +149,9 @@ impl Run {
 /// [`node_run`].
 struct Spec<'a> {
     srcs: &'a [(&'a str, &'a str)],
+    /// Sources that are directories, as another target's output can be:
+    /// each is a path in the working directory and the files inside it.
+    dir_srcs: &'a [(&'a str, &'a [(&'a str, &'a str)])],
     steps: Value,
     env: Value,
     out: &'a str,
@@ -158,6 +161,7 @@ impl Default for Spec<'_> {
     fn default() -> Self {
         Spec {
             srcs: &[],
+            dir_srcs: &[],
             steps: json!([]),
             env: json!({}),
             out: "out",
@@ -179,6 +183,15 @@ fn node_run(spec: Spec) -> Run {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, body).unwrap();
         srcs.insert(rel.to_string(), json!(file));
+    }
+    for (i, (rel, files)) in spec.dir_srcs.iter().enumerate() {
+        let dir = root.join("src-dir").join(i.to_string());
+        for (name, body) in *files {
+            let file = dir.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, body).unwrap();
+        }
+        srcs.insert(rel.to_string(), json!(dir));
     }
     let steps: Value = serde_json::from_str(
         &spec
@@ -371,6 +384,50 @@ fn a_bin_that_is_not_in_dot_bin_is_named_in_the_error() {
 }
 
 #[test]
+fn a_source_that_is_a_directory_is_copied_whole() {
+    let run = node_run(Spec {
+        dir_srcs: &[("gen", &[("a.txt", "A"), ("sub/b.txt", "B")])],
+        steps: json!([
+            ["tool", "copy", "gen/a.txt", "out/a"],
+            ["tool", "copy", "gen/sub/b.txt", "out/b"]
+        ]),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    assert_eq!(run.read("a"), "A+copied");
+    assert_eq!(run.read("b"), "B+copied");
+}
+
+/// A step that names no bin must fail before any step runs, naming the step,
+/// and not with a Node stack trace.
+fn assert_step_rejected(bad: Value, number: &str) {
+    let run = node_run(Spec {
+        steps: json!([["tool", "write", "{root}/marker", "ran"], bad]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&[&format!("step {number}"), ".bin"]);
+    assert!(
+        !run.stderr().contains("    at "),
+        "a stack trace, not a message:\n{}",
+        run.stderr()
+    );
+    assert!(
+        !run.root.join("marker").exists(),
+        "an earlier step ran although a later one is malformed"
+    );
+}
+
+#[test]
+fn an_empty_step_is_rejected_naming_its_number() {
+    assert_step_rejected(json!([]), "2");
+}
+
+#[test]
+fn a_step_with_an_empty_bin_name_is_rejected_naming_its_number() {
+    assert_step_rejected(json!(["", "build"]), "2");
+}
+
+#[test]
 fn a_missing_out_is_an_error_naming_the_path() {
     let run = node_run(Spec {
         steps: json!([["tool", "write", "elsewhere/x", "y"]]),
@@ -398,7 +455,7 @@ fn assert_out_rejected(out: &str) {
         out,
         ..Spec::default()
     });
-    run.assert_failed_naming(&["out", &format!("`{out}`")]);
+    run.assert_failed_naming(&["out", &format!("got `{out}`")]);
     assert!(
         !run.root.join("marker").exists(),
         "a step ran although out = {out:?} is not allowed"
