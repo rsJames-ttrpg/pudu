@@ -210,7 +210,15 @@ fn reach(
     seen
 }
 
-/// Every alias pnpm's hoisting could claim, lowercased, minus the
+/// What is offered under one alias: the spellings it is written in, and the
+/// packages behind it.
+#[derive(Default)]
+struct Offer {
+    spellings: BTreeSet<String>,
+    candidates: BTreeSet<String>,
+}
+
+/// Every alias pnpm's hoisting could claim, keyed lowercased, minus the
 /// `preclaimed` names.
 ///
 /// pnpm's plan is order-dependent in *which package* wins an alias, but not
@@ -220,15 +228,23 @@ fn reach(
 /// alias set, and with it the number of hoisted links, falls out of the
 /// graph without the plan. `preclaimed` is compared as written, not
 /// lowercased, as pnpm compares it.
+///
+/// pnpm lowercases an alias only to decide whether it is taken; the winner
+/// links under the alias as written, so each offer keeps its spellings.
 fn hoistable_aliases(
     graph: &Graph,
     installed: &BTreeSet<String>,
     importers: &[&str],
     kinds: &[RootKind],
     preclaimed: &BTreeSet<String>,
-) -> BTreeMap<String, BTreeSet<String>> {
-    // alias (lowercased) -> every package that is offered under it
-    let mut offered: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+) -> BTreeMap<String, Offer> {
+    // alias (lowercased) -> every spelling and package offered under it
+    let mut offered: BTreeMap<String, Offer> = BTreeMap::new();
+    let mut offer = |alias: &str, target: &str| {
+        let o = offered.entry(alias.to_lowercase()).or_default();
+        o.spellings.insert(alias.to_string());
+        o.candidates.insert(target.to_string());
+    };
     let mut starts = Vec::new();
     for r in &graph.roots {
         let Some(t) = r.target.as_ref() else { continue };
@@ -236,20 +252,14 @@ fn hoistable_aliases(
             && kinds.contains(&r.kind)
             && installed.contains(t)
         {
-            offered
-                .entry(r.link_name.to_lowercase())
-                .or_default()
-                .insert(t.clone());
+            offer(&r.link_name, t);
             starts.push(t.clone());
         }
     }
     for key in reach(graph, installed, starts, kinds) {
         for e in &graph.nodes[&key].edges {
             if walks(kinds, e.kind) && installed.contains(&e.target) {
-                offered
-                    .entry(e.link_name.to_lowercase())
-                    .or_default()
-                    .insert(e.target.clone());
+                offer(&e.link_name, &e.target);
             }
         }
     }
@@ -331,8 +341,20 @@ fn expected_links(
         .filter(|r| r.target.as_ref().is_none_or(|t| nodes.contains(t)))
         .map(|r| r.link_name.clone())
         .collect();
-    for (alias, candidates) in hoistable_aliases(graph, nodes, &[importer], kinds, &preclaimed) {
-        add("hoisted", format!(".pnpm/node_modules/{alias}"));
+    for (alias, offer) in hoistable_aliases(graph, nodes, &[importer], kinds, &preclaimed) {
+        let Offer {
+            spellings,
+            candidates,
+        } = offer;
+        // The link is named as the winner wrote the alias, so the name is
+        // independent of the winner only if every offer spells it alike.
+        let [written] = &spellings.into_iter().collect::<Vec<_>>()[..] else {
+            panic!(
+                "{importer}: alias {alias} is spelled more than one way \
+                 ({candidates:?}); the hoisted link's name would depend on the winner"
+            );
+        };
+        add("hoisted", format!(".pnpm/node_modules/{written}"));
         // Which candidate wins is the plan's business. The bins are
         // independent of it only if every candidate exposes the same ones.
         let mut sets = candidates
@@ -386,9 +408,8 @@ fn sweep_tree(
     }
 
     let Expected { terms, lands_at } = expected_links(graph, bins, nodes, importer, kinds);
-    // The derived hoisted names are already lowercase (pnpm lowercases an
-    // alias before claiming it); the tree's names are compared as emitted, so
-    // a mixed-case hoisted link is a failure here, not something to fold away.
+    // Hoisted names are derived as written, as pnpm links them; the tree's
+    // names are compared as emitted.
     let expected: BTreeSet<String> = terms.values().flatten().cloned().collect();
     let actual: BTreeSet<String> = tree.links.keys().cloned().collect();
     let missing: Vec<_> = expected.difference(&actual).collect();
@@ -498,6 +519,36 @@ fn no_link_target_is_missing_from_the_copies_map() {
     }
     assert_eq!(trees, 24, "4 platforms x 3 importers x full/prod");
     assert!(total > 0);
+}
+
+/// pnpm hoists a mixed-case alias under its name as written (it lowercases
+/// only to decide whether the name is taken), and so does the product. The
+/// sweep must expect that spelling, not fail on it.
+#[test]
+fn the_sweep_expects_a_mixed_case_hoisted_alias_as_written() {
+    let text = "lockfileVersion: '9.0'\n\
+        importers:\n  .:\n    dependencies:\n      a:\n        specifier: 1.0.0\n        version: 1.0.0\n\
+        packages:\n  a@1.0.0:\n    resolution: {integrity: sha512-x}\n\
+        \x20 JSONStream@1.3.5:\n    resolution: {integrity: sha512-x}\n\
+        snapshots:\n  a@1.0.0:\n    dependencies:\n      JSONStream: 1.3.5\n\
+        \x20 JSONStream@1.3.5: {}\n";
+    let (lockfile, _) = parse_lockfile(text, Path::new("pnpm-lock.yaml")).unwrap();
+    let graph = Graph::build(&lockfile).unwrap();
+    let all: BTreeSet<String> = graph.nodes.keys().cloned().collect();
+    let (tree, _) = sweep_tree(
+        "mixed-case",
+        &graph,
+        &BTreeMap::new(),
+        &Bins::new(),
+        &all,
+        ".",
+        &FULL,
+    );
+    assert!(
+        tree.links.contains_key(".pnpm/node_modules/JSONStream"),
+        "{:?}",
+        tree.links
+    );
 }
 
 /// The alias formula is checked against pnpm itself: over the whole
