@@ -130,7 +130,13 @@ pub fn run(check: bool) -> Result<()> {
     // config.rs permits any of those (nothing there requires relative or
     // normalized), so the guarantee that an unparseable label is never
     // emitted lives here, not in validation.
-    let generated = buck::generate(entries, &config.platforms, &trees, &config.third_party_dir)?;
+    let generated = buck::generate(
+        entries,
+        &config.platforms,
+        &trees,
+        &config.third_party_dir,
+        &config.buck.node_toolchain,
+    )?;
 
     // The summary counts what `BUCK` holds: `entries` also has rows no tree
     // places, which get no `npm_package`.

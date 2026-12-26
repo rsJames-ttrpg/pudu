@@ -231,6 +231,34 @@ fn generated_files_get_the_umask_derived_mode_not_tempfiles_0600() {
     }
 }
 
+/// `[buck] node_toolchain` was accepted and validated but never reached the
+/// output: every rule in `pudu.bzl` named `toolchains//:node` regardless.
+#[test]
+fn the_configured_node_toolchain_reaches_every_generated_rule() {
+    let f = Fixture::new();
+    f.cmd().arg("vendor").assert().success();
+    f.cmd().arg("buckify").assert().success();
+    let default = f.read("pudu.bzl");
+    let rules = default
+        .matches("attrs.toolchain_dep(default = \"toolchains//:node\")")
+        .count();
+    assert!(rules > 0);
+
+    let toml = f.dir.path().join("pudu.toml");
+    let config = std::fs::read_to_string(&toml).unwrap()
+        + "\n[buck]\nnode_toolchain = \"//build/node:hermetic\"\n";
+    std::fs::write(&toml, config).unwrap();
+    f.cmd().arg("buckify").assert().success();
+
+    let bzl = f.read("pudu.bzl");
+    assert!(!bzl.contains("toolchains//:node"));
+    assert_eq!(
+        bzl.matches("attrs.toolchain_dep(default = \"//build/node:hermetic\")")
+            .count(),
+        rules
+    );
+}
+
 #[test]
 fn buckify_writes_three_files_and_a_second_run_is_byte_identical() {
     let f = Fixture::new();

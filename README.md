@@ -115,6 +115,35 @@ node_run(
 - The steps see a `node_modules` that is a directory of links into the tree. A tool that writes a new entry at the top level of `node_modules` (`node_modules/.cache`, `node_modules/.vite-temp`) writes into scratch, and the cached tree stays untouched. `.bin` and `.pnpm` are linked whole, so a write under `node_modules/.bin/` or `node_modules/.pnpm/`, or inside a package directory, still reaches the tree.
 - `node_run` does not put the tree's `.bin` or the toolchain's Node on `PATH`; a step reaches other tools only through its own first element.
 
+### Using your own Node
+
+The generated rules take Node from one toolchain target, named by `[buck] node_toolchain` in `pudu.toml` (default `toolchains//:node`, the system-Node target `pudu init` writes). To build under a Node that Buck fetches and tracks, write a toolchain rule that returns `NodeToolchainInfo` and point the setting at it:
+
+```python
+# build/node/defs.bzl
+load("@root//third-party/js:toolchains.bzl", "NodeToolchainInfo")
+
+def _impl(ctx):
+    return [DefaultInfo(), NodeToolchainInfo(node = RunInfo(args = [ctx.attrs.node]))]
+
+hermetic_node_toolchain = rule(
+    impl = _impl,
+    attrs = {"node": attrs.source()},
+    is_toolchain_rule = True,
+)
+```
+
+```toml
+# pudu.toml
+[buck]
+node_toolchain = "root//build/node:hermetic"
+```
+
+- `node` is the Node binary: a file in the repository or the output of a target that downloads one, chosen per build machine with a `select()`.
+- Run `pudu buckify` after changing the setting; it is written into `pudu.bzl`.
+- Keep the target outside the pudu-managed block in `toolchains/BUCK`, which `pudu init --force` rewrites.
+- This is the Node that runs the build. `node_run` runs its steps under it, and so does the launcher `node_binary` writes for `buck2 run`.
+
 ### Building for another architecture
 
 A tree is chosen by the target platform, and a build step has to run on the build machine, so an arm64 build on an x86_64 machine needs both at once. Declare a platform target over the same prelude constraints pudu selects on, and point a `configured_alias` at it. From `tests/fixtures/buck/02-platform-optional`:
