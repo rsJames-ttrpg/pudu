@@ -13,10 +13,18 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+/// The release workflow sets `PUDU_BUILD_VERSION` at compile time so a
+/// binary built from `main` can name its commit; otherwise it is the crate
+/// version.
+const VERSION: &str = match option_env!("PUDU_BUILD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser, Debug)]
 #[command(
     name = "pudu",
-    version,
+    version = VERSION,
     about = "Translate pnpm-lock.yaml into Buck2 build rules"
 )]
 pub struct Cli {
