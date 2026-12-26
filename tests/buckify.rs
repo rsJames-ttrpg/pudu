@@ -975,13 +975,14 @@ fn the_musl_fixture_with_a_stock_lockfile_emits_one_tree() {
         !buck.contains("--linux-x64-"),
         "no per-platform trees: {buck}"
     );
+    let tree = tree_rule(&buck, "root_node_modules");
     for pkg in [
         "@rollup+rollup-linux-x64-gnu@4.40.0",
         "@rollup+rollup-linux-x64-musl@4.40.0",
     ] {
         assert!(
-            buck.contains(pkg),
-            "the shared tree must hold {pkg}: {buck}"
+            tree.contains(&format!(".pnpm/{pkg}/")),
+            "the shared tree must hold {pkg}: {tree}"
         );
     }
 }
