@@ -1394,9 +1394,9 @@ fn a_link_to_a_directory_outside_the_workspace_still_warns() {
 }
 
 #[test]
-fn a_workspace_package_outside_the_lockfile_directory_is_rejected() {
-    // pnpm allows an importer above the lockfile's directory; its default
-    // label would need a `..` component.
+fn a_workspace_package_outside_the_cell_is_rejected() {
+    // pnpm allows an importer above the lockfile's directory. Here that
+    // directory is the cell root, so the package is outside the cell.
     let f = Fixture::workspace();
     let lock = workspace_lockfile(Form::Link, "dependencies")
         .replace("link:../lib", "link:../../../shared")
@@ -1408,7 +1408,10 @@ fn a_workspace_package_outside_the_lockfile_directory_is_rejected() {
         stderr.contains("pudu::buckify::workspace_package_outside_cell"),
         "{stderr}"
     );
-    assert!(stderr.contains("../shared"), "{stderr}");
+    assert!(
+        stderr.contains("workspace package `../shared`: `../shared` is not a path inside the cell"),
+        "{stderr}"
+    );
 }
 
 #[test]

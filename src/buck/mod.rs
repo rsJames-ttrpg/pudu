@@ -152,7 +152,7 @@ pub fn generate(
 
 /// The `BuckError` for a label that could not be formed from `pudu.toml`'s
 /// `package_prefix` and `third_party_dir` (or, for a workspace target, the
-/// importer key).
+/// prefix, the lockfile's directory and the importer key).
 pub(crate) fn label_error(
     e: crate::config::LabelError,
     package_prefix: &Path,
@@ -168,8 +168,8 @@ pub(crate) fn label_error(
             path: third_party_dir.to_path_buf(),
             reason,
         },
-        LabelError::ImporterOutside(importer) => {
-            BuckError::WorkspacePackageOutsideCell { importer }
+        LabelError::WorkspaceOutsideCell { importer, path } => {
+            BuckError::WorkspacePackageOutsideCell { importer, path }
         }
     }
 }
