@@ -8,8 +8,8 @@ node_run(
     out = "out",
 )
 
-# rollup's config starts `rollup` and `node` by name, which works only because
-# node_run puts the tree's .bin and the toolchain's Node on PATH.
+# rollup's config starts `rollup` and `node` by name. rollup is found only
+# because node_run puts the tree's .bin on PATH; node is started by name too.
 node_run(
     name = "bundle-spawn",
     srcs = ["src/index.js", "package.json", "rollup.config.cjs"],

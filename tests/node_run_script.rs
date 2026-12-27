@@ -54,6 +54,12 @@ switch (cmd) {
   case "write-in-pkg": put(path.join(__dirname, a[0]), a[1]); break;
   case "append-self": fs.appendFileSync(__filename, "\n"); break;
   case "remove-in-pkg": fs.rmSync(path.join(__dirname, a[0])); break;
+  case "locked-dir": {
+    const d = path.join(__dirname, a[0]);
+    put(path.join(d, "f"), "1");
+    fs.chmodSync(d, 0o555);
+    break;
+  }
   case "link-in-pkg": fs.symlinkSync(a[1], path.join(__dirname, a[0])); break;
   default: throw new Error("unknown command " + cmd);
 }
@@ -173,6 +179,8 @@ struct Spec<'a> {
     steps: Value,
     env: Value,
     out: &'a str,
+    /// Runs Node by absolute path with `PATH=""`.
+    empty_path: bool,
 }
 
 impl Default for Spec<'_> {
@@ -183,6 +191,7 @@ impl Default for Spec<'_> {
             steps: json!([]),
             env: json!({}),
             out: "out",
+            empty_path: false,
         }
     }
 }
@@ -237,7 +246,18 @@ fn node_run(spec: Spec) -> Run {
     let script = scripts.join("node_run.cjs");
     std::fs::write(&script, NODE_RUN_CJS).unwrap();
 
-    let output = match std::process::Command::new("node")
+    let mut command = if spec.empty_path {
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join("node"))
+            .find(|p| p.is_file())
+            .expect("node on PATH");
+        let mut c = std::process::Command::new(node);
+        c.env("PATH", "");
+        c
+    } else {
+        std::process::Command::new("node")
+    };
+    let output = match command
         .arg(&script)
         .arg(&manifest)
         .arg(root.join("result"))
@@ -817,4 +837,61 @@ fn a_new_top_level_node_modules_entry_is_not_a_tree_write() {
     });
     run.assert_ok();
     assert_eq!(run.read("x"), "c+copied");
+}
+
+#[test]
+fn an_empty_inherited_path_does_not_put_the_working_directory_on_path() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "env", "PATH", "out/p"]]),
+        empty_path: true,
+        ..Spec::default()
+    });
+    run.assert_ok();
+    let p = run.read("p");
+    let segs: Vec<&str> = p.split(':').collect();
+    assert_eq!(segs.len(), 2, "{p}");
+    assert!(segs.iter().all(|s| !s.is_empty()), "{p}");
+}
+
+#[test]
+fn a_removal_that_fails_is_reported_and_the_tree_is_called_damaged() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "locked-dir", "locked"]]),
+        ..Spec::default()
+    });
+    // Let the temp directory be dropped.
+    let locked = run.tree().join(PKG).join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    run.assert_failed_naming(&[
+        &format!("created   {PKG}/locked (could not be removed)"),
+        "buck2 clean",
+    ]);
+    assert!(
+        !run.stderr()
+            .contains("The created entries have been removed."),
+        "{}",
+        run.stderr()
+    );
+    assert!(!run.stderr().contains("    at "), "{}", run.stderr());
+}
+
+#[test]
+fn a_step_that_cannot_be_started_still_gets_the_tree_check() {
+    let run = node_run_with(
+        Spec {
+            steps: json!([["tool", "write-in-pkg", "stray", "1"], ["dirbin", "x"]]),
+            ..Spec::default()
+        },
+        |tree| {
+            let rel = ".pnpm/dirbin@1.0.0/node_modules/dirbin/bin";
+            std::fs::create_dir_all(tree.join(rel)).unwrap();
+            symlink(format!("../{rel}"), tree.join(".bin/dirbin")).unwrap();
+        },
+    );
+    run.assert_failed_naming(&["step 2", "dirbin", &format!("created   {PKG}/stray")]);
+    assert!(!run.stderr().contains("    at "), "{}", run.stderr());
+    assert!(
+        std::fs::symlink_metadata(run.tree().join(PKG).join("stray")).is_err(),
+        "stray is still in the tree"
+    );
 }
