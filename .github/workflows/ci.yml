@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 04-musl, 05-workspace, 06-layout]
+        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 04-musl, 05-workspace, 06-layout, 07-local-fixup]
         include:
           # pudu.toml below the cell root: `[buck] package_prefix` in it.
           - fixture: 06-layout
@@ -292,6 +292,61 @@ jobs:
           test ! -e third-party
           buck2 targets "//$JS_PKG/..." | grep -q packages_app_node_modules
         working-directory: ${{ env.FIXTURE }}
+      # 07-local-fixup: fixups.toml files under third-party/js/fixups. The
+      # linux-x64-gnu tree is built by default; the darwin-arm64 tree is
+      # cross-configured with //platforms:darwin-arm64 and never run.
+      - name: buck2 run (an overlay reaches the app, an omitted dependency is gone)
+        # Each line is a fixup that builds clean and shows only when Node
+        # runs: the marker module the overlay added to gen-mapping loads, and
+        # gen-mapping has no link to set-array, which is in no tree at all.
+        if: matrix.fixture == '07-local-fixup'
+        run: |
+          out=$(buck2 run //packages/app:main)
+          echo "$out"
+          echo "$out" | grep -qx "fixup marker: the overlay reached gen-mapping"
+          echo "$out" | grep -qx "set-array link: absent"
+          echo "$out" | grep -qx "set-array dir: absent"
+        working-directory: ${{ env.FIXTURE }}
+      - name: the Linux tree has the overridden bin link and no omitted dependency
+        if: matrix.fixture == '07-local-fixup'
+        run: |
+          out=$(buck2 build //third-party/js:packages_app_node_modules --show-full-output)
+          out=${out#* }
+          test -L "$out/.bin/semver-fixup"
+          test ! -e "$out/.bin/semver"
+          test -d "$out/.pnpm/isarray@2.0.5"
+          if find "$out" -name '*set-array*' | grep .; then
+            echo "the tree holds set-array"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: the darwin tree leaves out the excluded package and the macOS-only omitted link
+        # sourcemap-codec is still in the tree, since trace-mapping needs it;
+        # only gen-mapping's own link to it is gone.
+        if: matrix.fixture == '07-local-fixup'
+        run: |
+          out=$(buck2 build --target-platforms //platforms:darwin-arm64 //third-party/js:packages_app_node_modules --show-full-output)
+          out=${out#* }
+          test -d "$out/.pnpm/@jridgewell+gen-mapping@0.3.5"
+          test -d "$out/.pnpm/@jridgewell+sourcemap-codec@1.6.0"
+          test ! -e "$out/.pnpm/@jridgewell+gen-mapping@0.3.5/node_modules/@jridgewell/sourcemap-codec"
+          test -e "$out/.pnpm/@jridgewell+trace-mapping@0.3.31/node_modules/@jridgewell/sourcemap-codec"
+          if find "$out" -name 'isarray*' | grep .; then
+            echo "the darwin tree holds isarray"; exit 1
+          fi
+        working-directory: ${{ env.FIXTURE }}
+      - name: buck2 uquery finds the fixup's label
+        if: matrix.fixture == '07-local-fixup'
+        run: |
+          out=$(buck2 uquery 'attrfilter(labels, "pudu:fixup-fixture", //third-party/js/...)')
+          echo "$out"
+          test "$out" = "root//third-party/js:isarray@2.0.5"
+        working-directory: ${{ env.FIXTURE }}
+      - name: pudu fixups show matches the committed output
+        if: matrix.fixture == '07-local-fixup'
+        run: |
+          out=$(cargo run -q -- -C "$FIXTURE" fixups show @jridgewell/gen-mapping)
+          echo "$out"
+          test "$out" = "$(cat "$FIXTURE/fixups-show.expected")"
       # 02-platform-optional: esbuild, a dev dependency with one native package
       # per platform. These builds take no --target-platforms: the fixture's
       # .buckconfig sets `target_platform_detector_spec` to the prelude's
