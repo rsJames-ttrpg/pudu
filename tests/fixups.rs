@@ -199,7 +199,7 @@ fn a_bin_override_replaces_the_bin_links() {
 fn a_fixup_for_an_absent_package_warns() {
     let tmp = fixture();
     fixup(&tmp, "ghost/fixups.toml", "labels = [\"x\"]\n");
-    // `labels` is not emitted yet, so the output is the pristine output.
+    // The package is not in the lockfile, so the fixup has nothing to apply to.
     let out = buckify(&tmp);
     assert!(out.status.success(), "{}", stderr_of(&out));
     let err = stderr_of(&out);
