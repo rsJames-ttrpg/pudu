@@ -26,9 +26,11 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 - **S5.6a — workspace packages.** A package one importer depends on from the same workspace is placed in that importer's `node_modules` tree, from either lockfile form, and checked against a real pnpm install.
 
-- **S7a — local fixups.** A `fixups.toml` per package under `<third_party_dir>/fixups/` corrects how pudu handles it: six fields, `cfg()` predicates, and `pudu fixups show`. See [Fixups](#fixups).
+- **S7a — local fixups.** A `fixups.toml` per package under `<third_party_dir>/fixups/` corrects how pudu handles it: `omit_deps`, `exclude_platforms`, `bin`, `overlay`, `visibility`, `labels`, `cfg()` predicates, and `pudu fixups show`. See [Fixups](#fixups).
 
-**Not yet.** `audit` and `unused`, and `fixups` other than `fixups show`, are listed in `--help` and exit with the stage that will implement them. The rest of the fixup fields (`extra_deps`, `replace_deps`, `runtime_env`) are S7b, and the community registry is later. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+- **S7b — fixups that bring Buck targets.** `replace_with` supplies a package from your own Buck target, `runtime_env` sets environment variables for anything Node runs with a package in its tree, and `extra_deps` keeps Buck targets built and present beside it. See [Fixups](#fixups).
+
+**Not yet.** `audit` and `unused`, and `fixups` other than `fixups show`, are listed in `--help` and exit with the stage that will implement them. `prefer_tarball`, a `[scripts]` section in a fixup and `replace_community` are not supported yet, and the community registry is later. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Install
 
@@ -466,7 +468,7 @@ The exit code is 3. Check each package, then paste the `allow` line into `pudu.t
 
 If you are upgrading from a version without this gate, run `pudu buckify` once and list the packages it names.
 
-In practice most packages need nothing: esbuild, `@swc/core`, sharp, rollup, lightningcss, and Prisma all ship prebuilt per-platform packages via `optionalDependencies`, which pudu handles natively. A package that genuinely needs a build step is not something a fixup can settle yet: the fields that would (`extra_deps`, `replace_deps`) are planned for S7b.
+In practice most packages need nothing: esbuild, `@swc/core`, sharp, rollup, lightningcss, and Prisma all ship prebuilt per-platform packages via `optionalDependencies`, which pudu handles natively. A package that genuinely needs a build step is built with your own Buck target and supplied with `replace_with` (see [Fixups](#fixups)); pudu does not run the script.
 
 ## Fixups
 
@@ -488,12 +490,15 @@ bin        = { some-tool = "bin/run.js" }     # replaces the bin map
 visibility = ["//packages/..."]               # replaces ["PUBLIC"] on the package target
 labels     = ["team:web"]                     # set as `labels` on the package target
 # exclude_platforms = ["darwin-arm64"]        # platform names from pudu.toml
+runtime_env = { SOME_LIB = "$(location //third-party/c:lib)" }  # env for Node runs with this package
+extra_deps  = ["//third-party/c:lib"]         # Buck targets kept built and present beside it
+# replace_with = "//third-party/some-package:built"  # supply the package from a target (see below)
 
 ['cfg(target_os = "macos")']
 omit_deps = ["another-dep"]                   # only on macOS
 ```
 
-Top-level keys always apply; a table named `cfg(<predicate>)` applies when its predicate holds. List fields from every matching section are joined; `bin` and `overlay` from a later section replace an earlier one.
+Top-level keys always apply; a table named `cfg(<predicate>)` applies when its predicate holds. List fields from every matching section are joined; `bin`, `overlay`, `replace_with` and `runtime_env` from a later section replace an earlier one (`runtime_env` the whole table).
 
 | field | effect |
 |---|---|
@@ -503,6 +508,9 @@ Top-level keys always apply; a table named `cfg(<predicate>)` applies when its p
 | `overlay` | A directory beside `fixups.toml`, mirroring the package root, whose files are written over the unpacked package. Files are mode 0644, or 0755 when a declared bin. It may not contain symlinks or files named `BUCK`, `TARGETS`, `BUCK.v2` or `TARGETS.v2`, and may not be the fixup's own directory. pudu does not re-read an overlaid `package.json`. |
 | `visibility` | Replaces `["PUBLIC"]` on the package target. Each entry is `PUBLIC` or a Buck target pattern, and the list must not be empty: remove the key to keep the default. The generated trees are in the same Buck package and are unaffected. |
 | `labels` | Set as `labels` on the package target, for `buck2 uquery 'attrfilter(labels, ...)'`. |
+| `replace_with` | One Buck label. The package is supplied by that target instead of its registry tarball; see [Replacing a package](#replacing-a-package). |
+| `runtime_env` | A table of environment variables for Node processes whose tree holds the package; see [Environment and extra targets](#environment-and-extra-targets). |
+| `extra_deps` | A list of Buck labels that are built, and present, whenever Node runs with a tree holding the package. They are not copied into `node_modules`. Lists from every matching section are joined, and a tree takes the sorted union over its packages. |
 
 ### Predicates
 
@@ -518,7 +526,40 @@ A platform with no `libc` matches no `target_env`. `all(...)`, `any(...)` and `n
 
 ### What may vary by platform
 
-A package version is one Buck target shared by every platform, so `bin`, `overlay`, `visibility` and `labels` may not appear in a section whose predicate mentions a `target_*` key. They may use `version`. `omit_deps` and `exclude_platforms` may appear anywhere.
+A package version is one Buck target shared by every platform, so `bin`, `overlay`, `visibility`, `labels` and `replace_with` may not appear in a section whose predicate mentions a `target_*` key. They may use `version`. `omit_deps`, `exclude_platforms`, `runtime_env` and `extra_deps` may appear anywhere. A replacement that differs by platform is one target that uses `select()` itself.
+
+### Replacing a package
+
+`replace_with = "//some/dir:target"` makes that Buck target supply the package, for a package that needs a build step, a native library or a patched source tree. The target's default output must be a directory that is the package root, with `package.json` at its top: a `genrule` with `out = "pkg"`, or the generated `workspace_package` rule. In every tree that holds the package, its store directory is filled from that output, the way a [workspace package](#workspace-packages) is.
+
+```toml
+# third-party/js/fixups/@jridgewell/resolve-uri/fixups.toml
+replace_with = "//replacements:resolve-uri"
+```
+
+What the package loses:
+
+- It is not downloaded: `pudu vendor` skips it, and `packages.toml` has no row for it. Run `pudu vendor` again after adding the key to drop the old row.
+- It has no `npm_package` target, and the lifecycle-script check does not see it. Its lifecycle script is never run; the replacement is your build.
+- Its bins come only from the fixup's `bin`; with none it has no bins. pudu does not read the target's `package.json` (a `bin` there is ignored).
+- It cannot be combined with `overlay`, `visibility` or `labels`, which describe the generated target that no longer exists, and it cannot vary by platform (see above). `replace_deps` is an error that names `replace_with`.
+
+What it keeps: its dependency links come from the lockfile as before, `omit_deps` and `exclude_platforms` apply, and `runtime_env` and `extra_deps` work. The label is a dependency in the target configuration, so a platform-dependent build result needs a `select()` in the target.
+
+The fixture's `resolve-uri` replacement is a `genrule` in `tests/fixtures/buck/07-local-fixup/replacements/BUCK`; the app loads it and prints a marker that only the replacement has.
+
+### Environment and extra targets
+
+```toml
+# third-party/js/fixups/semver/fixups.toml
+runtime_env = { PUDU_PROBE_FILE = "$(location //replacements:probe.txt)" }
+extra_deps = ["//replacements:probe.txt"]
+```
+
+- `runtime_env` is collected per tree from the packages placed in it on that platform. Two packages giving one name different values in one tree is an error from `pudu buckify` naming the tree, the variable, both packages and both values; equal values are fine. Names must match `[A-Za-z_][A-Za-z0-9_]*` and values may not contain control characters.
+- Precedence: `node_binary` and `node_test` set a variable only if the process environment does not already have it (a variable that is set but empty counts as set). `node_run` sets it for every step unless the target's own `env` names it, and the target's `env` wins.
+- A value may hold `$(location //some:target)`, which Buck resolves to that target's output path. The path is relative to the project root for `node_binary` and `node_test`, so run those from the root (or `buck2 run --chdir <root>`); `node_run` makes it absolute, because its steps run in a scratch directory.
+- `extra_deps` are built and present whenever Node runs with a tree that holds the package: they are inputs of `node_binary`, `node_test` and `node_run`. They are not copied into `node_modules`.
 
 ### Seeing the result
 
@@ -530,10 +571,12 @@ The [fixture](tests/fixtures/buck/07-local-fixup)'s gen-mapping fixup, which dro
 $ pudu fixups show @jridgewell/gen-mapping
 # @jridgewell/gen-mapping@0.3.5 on darwin-arm64
 omit_deps = ["@jridgewell/set-array", "@jridgewell/sourcemap-codec"]
+bin = { gen-mapping-probe = "probe.js" }
 overlay = "overlay"
 
 # @jridgewell/gen-mapping@0.3.5 on linux-x64-gnu
 omit_deps = ["@jridgewell/set-array"]
+bin = { gen-mapping-probe = "probe.js" }
 overlay = "overlay"
 ```
 
@@ -541,7 +584,7 @@ With no fixup file it prints `# no fixup for <package>`. A package the lockfile 
 
 ### Strictness
 
-A key pudu does not act on is an error (exit 3), never silently ignored, and every fixup error is reported together before anything is written. `extra_deps`, `replace_deps`, `runtime_env`, `prefer_tarball`, `[scripts]` and `replace_community` are not supported yet and are rejected by name. A fixup directory with no `fixups.toml`, a `fixups.toml` in the wrong place, or one for a package the lockfile does not have gives a warning. Fixups never apply to workspace packages. The fixture [`07-local-fixup`](tests/fixtures/buck/07-local-fixup) builds and runs one of each field under Buck2 in CI.
+A key pudu does not act on is an error (exit 3), never silently ignored, and every fixup error is reported together before anything is written. `prefer_tarball`, `[scripts]` and `replace_community` are not supported yet and are rejected by name, and `replace_deps` is an error that points at `replace_with`. A fixup directory with no `fixups.toml`, a `fixups.toml` in the wrong place, or one for a package the lockfile does not have gives a warning. Fixups never apply to workspace packages. The fixture [`07-local-fixup`](tests/fixtures/buck/07-local-fixup) builds and runs every field under Buck2 in CI, including a replaced package, a `runtime_env` that locates an `extra_deps` file, and a `node_run` step that sees it.
 
 ## Scope
 
