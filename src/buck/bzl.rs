@@ -162,13 +162,17 @@ _BUILD_APP = r'''
     r##"'''
 
 def _node_app_dir(ctx):
-    """The runnable directory: first-party sources plus one node_modules link.
+    """The runnable directory: first-party sources plus a node_modules of links.
 
     Node finds `node_modules` by walking up from the main module's directory,
     so the sources and the store have to meet. They meet here. The sources
     are real files, so relative `require`s between them work; `node_modules`
-    is a single symlink into the tree, and Node realpaths it *into* the
-    genuine store where `.pnpm` isolation holds.
+    is a real directory holding one relative symlink per top-level entry of
+    the tree (a real `@scope` directory holds one per package). Node
+    realpaths each link *into* the genuine store where `.pnpm` isolation
+    holds. A tool that adds a new top-level entry, such as `.cache`, writes
+    into this app's own output and not the tree shared by every target; a
+    write inside a package directory still reaches the tree.
     """
     tree = ctx.attrs.node_modules[DefaultInfo].default_outputs[0]
     app = ctx.actions.declare_output("app", dir = True)
@@ -178,10 +182,10 @@ def _node_app_dir(ctx):
         "app_manifest.json",
         {
             "copies": copies,
-            # `relative_to = (app, 0)` places the link relative to the app
-            # directory itself. One level off and the link dangles, which
+            # `relative_to = (app, 0)` makes the path relative to the app
+            # directory itself. One level off and the links dangle, which
             # builds clean and fails only when Node runs.
-            "links": {"node_modules": cmd_args(tree, relative_to = (app, 0))},
+            "node_modules": cmd_args(tree, relative_to = (app, 0)),
         },
         with_inputs = True,
     )
