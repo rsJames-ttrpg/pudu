@@ -527,10 +527,12 @@ fn a_replaced_package_has_no_npm_package_target_and_is_a_workspace_copy() {
     let buck = generated(&tmp, "BUCK");
     assert!(!buck.contains("name = \"ms@2.1.2\""), "{buck}");
     assert!(!buck.contains("npm_package(\n    name = \"ms"), "{buck}");
+    let mut checked = 0;
     for r in tree_rules(&buck) {
         if !r.contains("debug@4.3.4") {
             continue;
         }
+        checked += 1;
         assert!(
             r.contains("workspace_copies = {\n        \".pnpm/ms@2.1.2/node_modules/ms\": \"//third-party/local:ms\","),
             "{r}"
@@ -538,7 +540,7 @@ fn a_replaced_package_has_no_npm_package_target_and_is_a_workspace_copy() {
         // Its ordinary store place, and `debug` still links to it.
         assert!(r.contains("\"../../ms@2.1.2/node_modules/ms\""), "{r}");
     }
-    assert!(!tree_rules(&buck).is_empty());
+    assert!(checked > 0, "no tree rule held debug@4.3.4");
 }
 
 #[test]
@@ -555,6 +557,28 @@ fn only_the_matching_version_is_replaced() {
     assert_eq!(out.status.code(), Some(5), "{err}");
     assert!(err.contains("semver@6.3.1"), "{err}");
     assert!(!err.contains("semver@7.6.3"), "{err}");
+
+    // With the table brought up to date, the other version is still an
+    // ordinary package, placed in the trees that held it.
+    let out = vendor(&tmp, &["--no-network"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    assert!(
+        buck.contains("npm_package(\n    name = \"semver@7.6.3\""),
+        "{buck}"
+    );
+    assert!(
+        !buck.contains("npm_package(\n    name = \"semver@6.3.1\""),
+        "{buck}"
+    );
+    assert!(
+        tree_rules(&buck)
+            .iter()
+            .any(|r| r.contains("semver@7.6.3") && r.contains("copies")),
+        "{buck}"
+    );
 }
 
 // --- runtime_env and extra_deps ---------------------------------------------
@@ -652,4 +676,76 @@ fn a_platform_varying_env_makes_the_trees_per_platform_targets() {
     assert!(rule(&buck, "root_node_modules--linux-x64-musl").contains("\"LIBC\": \"musl\""));
     assert!(!rule(&buck, "root_node_modules--linux-x64-gnu").contains("LIBC"));
     assert!(rule(&buck, "root_node_modules_prod--linux-x64-musl").contains("LIBC"));
+}
+
+// --- runtime_env value and name checks --------------------------------------
+
+#[test]
+fn a_macro_other_than_location_fails_with_exit_3_naming_file_variable_and_text() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "ms/fixups.toml",
+        "runtime_env = { WHO = \"$(whoami)\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    for want in [
+        "ms/fixups.toml",
+        "`WHO`",
+        "$(whoami)",
+        "$(location <label>)",
+    ] {
+        assert!(err.contains(want), "missing {want}: {err}");
+    }
+    assert!(!tmp.path().join("third-party/js/BUCK").exists());
+}
+
+#[test]
+fn runtime_env_cannot_set_path_or_the_reserved_root_text() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "ms/fixups.toml",
+        "runtime_env = { PATH = \"/x\", A = \"%PUDU_ROOT%/y\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    for want in ["cannot set `PATH`", "`%PUDU_ROOT%`", "reserved"] {
+        assert!(err.contains(want), "missing {want}: {err}");
+    }
+}
+
+#[test]
+fn a_conflict_on_one_platform_names_that_platform_only() {
+    // 07-local-fixup is configured for linux-x64-gnu and darwin-arm64.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/07-local-fixup");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+    // semver sets PUDU_PROBE_FILE on every platform; trace-mapping sets it
+    // differently on Linux only.
+    let f = tmp
+        .path()
+        .join("third-party/js/fixups/@jridgewell/trace-mapping/fixups.toml");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(
+        f,
+        "['cfg(target_os = \"linux\")']\nruntime_env = { PUDU_PROBE_FILE = \"other\" }\n",
+    )
+    .unwrap();
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    let lines: Vec<_> = err
+        .lines()
+        .filter(|l| l.contains("`runtime_env`"))
+        .collect();
+    assert!(!lines.is_empty(), "{err}");
+    for l in &lines {
+        assert!(l.contains("linux-x64-gnu"), "{l}");
+        assert!(!l.contains("darwin-arm64"), "{l}");
+    }
+    assert!(!err.contains("darwin-arm64"), "{err}");
 }

@@ -64,6 +64,10 @@ extra_deps   = ["//third-party/c:libvips"]
 - `runtime_env`: a table of strings. A later section replaces the whole
   table, as `bin` does. May vary by platform. Names must match
   `[A-Za-z_][A-Za-z0-9_]*`; values may not contain control characters.
+  A `$(` in a value must open `$(location <label>)` with a Buck label,
+  closed by `)`; any other `$(` is an error (a bare `$` is plain text).
+  `runtime_env` cannot set `PATH`, and a value may not contain the
+  reserved text `%PUDU_ROOT%`.
 - `extra_deps`: a list of Buck labels, merged as the other lists are. May
   vary by platform.
 - `replace_deps` is an error: "`replace_deps` is not supported; set

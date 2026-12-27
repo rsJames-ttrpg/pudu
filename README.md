@@ -546,6 +546,8 @@ What the package loses:
 
 What it keeps: its dependency links come from the lockfile as before, `omit_deps` and `exclude_platforms` apply, and `runtime_env` and `extra_deps` work. The label is a dependency in the target configuration, so a platform-dependent build result needs a `select()` in the target.
 
+The label is written as given into the generated `BUCK` under the third-party directory, so `//x:y` resolves from that file's cell root (not from `pudu.toml`'s directory when `[buck] package_prefix` is used), and the target must be visible to the third-party package.
+
 The fixture's `resolve-uri` replacement is a `genrule` in `tests/fixtures/buck/07-local-fixup/replacements/BUCK`; the app loads it and prints a marker that only the replacement has.
 
 ### Environment and extra targets
@@ -556,9 +558,10 @@ runtime_env = { PUDU_PROBE_FILE = "$(location //replacements:probe.txt)" }
 extra_deps = ["//replacements:probe.txt"]
 ```
 
-- `runtime_env` is collected per tree from the packages placed in it on that platform. Two packages giving one name different values in one tree is an error from `pudu buckify` naming the tree, the variable, both packages and both values; equal values are fine. Names must match `[A-Za-z_][A-Za-z0-9_]*` and values may not contain control characters.
+- `runtime_env` is collected per tree from the packages placed in it on that platform. Two packages giving one name different values in one tree is an error from `pudu buckify` naming the tree, the variable, both packages and both values; equal values are fine. Names must match `[A-Za-z_][A-Za-z0-9_]*` and values may not contain control characters. A `$(` in a value must open `$(location <label>)` closed by `)`; anything else (`$(whoami)`, an unterminated macro) is an error, while a bare `$` is plain text. `runtime_env` cannot set `PATH` (the tree's `.bin` directory and the toolchain's Node are put on it for you), and a value may not contain the reserved text `%PUDU_ROOT%`.
 - Precedence: `node_binary` and `node_test` set a variable only if the process environment does not already have it (a variable that is set but empty counts as set). `node_run` sets it for every step unless the target's own `env` names it, and the target's `env` wins.
 - A value may hold `$(location //some:target)`, which Buck resolves to that target's output path. The path is relative to the project root for `node_binary` and `node_test`, so run those from the root (or `buck2 run --chdir <root>`); `node_run` makes it absolute, because its steps run in a scratch directory.
+- The labels in `extra_deps` and `$(location …)` are written as given into the generated `BUCK` under the third-party directory, like `replace_with`: `//x:y` resolves from that file's cell root, not from `pudu.toml`'s directory when `[buck] package_prefix` is used, and those targets must be visible to the third-party package.
 - `extra_deps` are built and present whenever Node runs with a tree that holds the package: they are inputs of `node_binary`, `node_test` and `node_run`. They are not copied into `node_modules`.
 
 ### Seeing the result
