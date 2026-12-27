@@ -372,6 +372,11 @@ fn render_tree(
         .filter_map(|(dest, importer)| {
             Some((dest.as_str(), workspace_targets.get(importer)?.clone()))
         })
+        .chain(
+            tree.replaced_copies
+                .iter()
+                .map(|(dest, label)| (dest.as_str(), label.clone())),
+        )
         .collect();
     for (attr, dict) in [("copies", &copies), ("workspace_copies", &workspace_copies)] {
         if dict.is_empty() {
@@ -701,6 +706,7 @@ mod tests {
                 .map(|(d, k)| (d.to_string(), k.to_string()))
                 .collect(),
             workspace_copies: BTreeMap::new(),
+            replaced_copies: BTreeMap::new(),
             links: links
                 .iter()
                 .map(|(d, t)| (d.to_string(), t.to_string()))

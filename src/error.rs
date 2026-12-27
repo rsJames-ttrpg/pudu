@@ -927,6 +927,10 @@ impl ScriptGateError {
              [scripts]\n",
         );
         out.push_str(&format!("  allow = [{names}]\n"));
+        out.push_str(
+            "\n  If a package really needs its script, build it with your own Buck target\n  \
+             and set `replace_with` in its fixup: see `pudu fixups show <package>`.\n",
+        );
         out
     }
 }
@@ -1603,8 +1607,30 @@ mod tests {
 
   [scripts]
   allow = [\"esbuild\", \"sharp\"]
+
+  If a package really needs its script, build it with your own Buck target
+  and set `replace_with` in its fixup: see `pudu fixups show <package>`.
 ";
         assert_eq!(e.plain(), expected);
+    }
+
+    #[test]
+    fn the_script_gate_text_ends_with_the_replace_with_paragraph() {
+        let tail = "  allow = [\"esbuild\"]
+
+  If a package really needs its script, build it with your own Buck target
+  and set `replace_with` in its fixup: see `pudu fixups show <package>`.
+";
+        for packages in [
+            vec!["esbuild@0.23.0".to_string()],
+            vec!["a@1.0.0".into(), "esbuild@0.23.0".into()],
+        ] {
+            let e = ScriptGateError {
+                packages,
+                allow_line: vec!["esbuild".into()],
+            };
+            assert!(e.plain().ends_with(tail), "{}", e.plain());
+        }
     }
 
     #[test]

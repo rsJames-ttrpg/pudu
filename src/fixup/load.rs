@@ -18,6 +18,14 @@ struct Loaded {
     file: FixupFile,
 }
 
+/// A package a fixup's `replace_with` supplies from a Buck target: the label,
+/// and the fixup's `bin` map (the target's `package.json` is never read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacement {
+    pub label: String,
+    pub bin: BTreeMap<String, String>,
+}
+
 /// Every fixup file under `<third_party_dir>/fixups/`, keyed by package name.
 #[derive(Debug, Clone, Default)]
 pub struct FixupSet {
@@ -120,6 +128,27 @@ impl FixupSet {
         }
         let key = SnapshotKey::parse(snapshot_key).ok()?;
         self.files.get(&key.name)?.file.replace_with(&key.version)
+    }
+
+    /// Each replaced package, keyed `<name>@<version>` as the package table
+    /// is (peer instances share one).
+    pub fn replacements(&self, graph: &Graph) -> BTreeMap<String, Replacement> {
+        let mut out = BTreeMap::new();
+        if self.is_empty() {
+            return out;
+        }
+        for (key, node) in &graph.nodes {
+            if let Some(label) = self.replaced(key) {
+                out.insert(
+                    format!("{}@{}", node.name, node.version),
+                    Replacement {
+                        label: label.to_string(),
+                        bin: self.effective(key, None).bin.unwrap_or_default(),
+                    },
+                );
+            }
+        }
+        out
     }
 
     /// The merged fixup for one snapshot key on one platform. A package with

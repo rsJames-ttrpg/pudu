@@ -242,6 +242,7 @@ fn reproduces_pnpms_hoisted_bins_of_the_colliding_workspace() {
             kinds: ALL_KINDS,
             hoist: true,
             manifests: &BTreeMap::new(),
+            replaced: &BTreeMap::new(),
         },
     );
 
