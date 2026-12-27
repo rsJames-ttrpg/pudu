@@ -55,10 +55,12 @@ def _npm_package_dir_impl(ctx):
     The archive path and the bin paths reach the script as a JSON manifest,
     so nothing a package supplies is ever interpolated into a command line.
 
-    `archive` is an `exec_dep`: a package's content does not depend on the
-    configuration, so every tree reaches it in the execution configuration and
-    it is downloaded and unpacked once. A transition cannot do this, because
-    buck2's execution-platform marking survives one.
+    A tree takes its packages as `exec_dep`s: a package's content does not
+    depend on the configuration, so every tree reaches it in the execution
+    configuration and it is downloaded and unpacked once. A transition cannot
+    do this, because buck2's execution-platform marking survives one. `archive`
+    is an `exec_dep` too, which lets a package built directly share that
+    download.
     """
     out = ctx.actions.declare_output("package", dir = True)
     extractor = ctx.actions.write("extract.cjs", _EXTRACT)
@@ -107,9 +109,11 @@ def _node_modules_tree_impl(ctx):
     Inputs arrive as a JSON manifest, so no package name, archive root or bin
     path is ever interpolated into a command line.
 
-    `copies` are `exec_dep`s, so each package is built once in the execution
-    configuration however many trees use it; the tree itself is still built
-    once per configuration.
+    `copies` (npm packages) are `exec_dep`s: their content does not depend on
+    the configuration, so each is built once in the execution configuration
+    however many trees use it. `workspace_copies` are ordinary deps, because a
+    workspace target may be a build result that depends on the platform. The
+    tree itself is still built once per configuration.
     """
     out = ctx.actions.declare_output("node_modules", dir = True)
     builder = ctx.actions.write("build_tree.cjs", _BUILD_TREE)
@@ -117,6 +121,8 @@ def _node_modules_tree_impl(ctx):
         dest: dep[DefaultInfo].default_outputs[0]
         for dest, dep in ctx.attrs.copies.items()
     }
+    for dest, dep in ctx.attrs.workspace_copies.items():
+        copies[dest] = dep[DefaultInfo].default_outputs[0]
     manifest = ctx.actions.write_json(
         "tree_manifest.json",
         {"copies": copies, "links": ctx.attrs.links},
@@ -133,6 +139,7 @@ node_modules_tree = rule(
     impl = _node_modules_tree_impl,
     attrs = {
         "copies": attrs.dict(attrs.string(), attrs.exec_dep(), default = {}),
+        "workspace_copies": attrs.dict(attrs.string(), attrs.dep(), default = {}),
         "links": attrs.dict(attrs.string(), attrs.string(), default = {}),
         "_node_toolchain": attrs.toolchain_dep(default = "toolchains//:node"),
     },
@@ -439,13 +446,7 @@ mod tests {
         assert!(render("toolchains//:node", None).starts_with(crate::buck::HEADER));
     }
 
-    /// The prelude's `http_archive` runs a fixed `tar` that trusts archive
-    /// modes, and interpolates `strip_prefix` unquoted into a shell (spec
-    /// §1.1, §3). Neither may come back.
-    ///
-    /// Asserts on the call and the attribute assignment, not the bare words:
-    /// the docstring names both deliberately, so that a maintainer grepping
-    /// for them finds the reason they are absent.
+    /// A package's archive is an execution dependency, and the manifest reads its output.
     #[test]
     fn a_package_takes_its_archive_as_an_exec_dep() {
         let s = render("toolchains//:node", None);
@@ -455,6 +456,7 @@ mod tests {
         assert!(s.contains("{\"archive\": ctx.attrs.archive[DefaultInfo].default_outputs[0],"));
     }
 
+    /// A tree's npm packages are execution dependencies; workspace packages are not.
     #[test]
     fn a_tree_takes_its_members_as_exec_deps() {
         let s = render("toolchains//:node", None);
@@ -467,6 +469,24 @@ mod tests {
         );
     }
 
+    /// Workspace targets may be build results, so they follow the tree's configuration.
+    #[test]
+    fn a_tree_takes_workspace_packages_as_plain_deps() {
+        let s = render("toolchains//:node", None);
+        let attrs = s.split_once("node_modules_tree = rule(").unwrap().1;
+        let attrs = attrs.split_once("\n)\n").unwrap().0;
+        assert!(attrs.contains(
+            "\"workspace_copies\": attrs.dict(attrs.string(), attrs.dep(), default = {}),"
+        ));
+    }
+
+    /// The prelude's `http_archive` runs a fixed `tar` that trusts archive
+    /// modes, and interpolates `strip_prefix` unquoted into a shell (spec
+    /// §1.1, §3). Neither may come back.
+    ///
+    /// Asserts on the call and the attribute assignment, not the bare words:
+    /// the docstring names both deliberately, so that a maintainer grepping
+    /// for them finds the reason they are absent.
     #[test]
     fn the_macro_does_not_use_http_archive_or_strip_prefix() {
         let s = render("toolchains//:node", None);

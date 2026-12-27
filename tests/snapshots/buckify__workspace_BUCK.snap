@@ -1,6 +1,5 @@
 ---
 source: tests/buckify.rs
-assertion_line: 827
 expression: buck
 ---
 ##
@@ -76,13 +75,15 @@ node_modules_tree(
     name = "packages_app_node_modules",
     copies = {
         ".pnpm/js-tokens@4.0.0/node_modules/js-tokens": "//third-party/js:js-tokens@4.0.0",
-        ".pnpm/lib@file+packages+lib/node_modules/lib": "//packages/lib:pkg",
         ".pnpm/loose-envify@1.4.0/node_modules/loose-envify": "//third-party/js:loose-envify@1.4.0",
         ".pnpm/ms@2.1.3/node_modules/ms": "//third-party/js:ms@2.1.3",
         ".pnpm/react@18.3.1/node_modules/react": "//third-party/js:react@18.3.1",
         ".pnpm/semver@6.3.1/node_modules/semver": "//third-party/js:semver@6.3.1",
         ".pnpm/semver@7.6.3/node_modules/semver": "//third-party/js:semver@7.6.3",
         ".pnpm/use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store": "//third-party/js:use-sync-external-store@1.2.0",
+    },
+    workspace_copies = {
+        ".pnpm/lib@file+packages+lib/node_modules/lib": "//packages/lib:pkg",
         ".pnpm/ws-util@file+packages+util/node_modules/ws-util": "//packages/util:pkg",
     },
     links = {
@@ -115,13 +116,15 @@ node_modules_tree(
     name = "packages_app_node_modules_prod",
     copies = {
         ".pnpm/js-tokens@4.0.0/node_modules/js-tokens": "//third-party/js:js-tokens@4.0.0",
-        ".pnpm/lib@file+packages+lib/node_modules/lib": "//packages/lib:pkg",
         ".pnpm/loose-envify@1.4.0/node_modules/loose-envify": "//third-party/js:loose-envify@1.4.0",
         ".pnpm/ms@2.1.3/node_modules/ms": "//third-party/js:ms@2.1.3",
         ".pnpm/react@18.3.1/node_modules/react": "//third-party/js:react@18.3.1",
         ".pnpm/semver@6.3.1/node_modules/semver": "//third-party/js:semver@6.3.1",
         ".pnpm/semver@7.6.3/node_modules/semver": "//third-party/js:semver@7.6.3",
         ".pnpm/use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store": "//third-party/js:use-sync-external-store@1.2.0",
+    },
+    workspace_copies = {
+        ".pnpm/lib@file+packages+lib/node_modules/lib": "//packages/lib:pkg",
         ".pnpm/ws-util@file+packages+util/node_modules/ws-util": "//packages/util:pkg",
     },
     links = {
@@ -159,6 +162,8 @@ node_modules_tree(
         ".pnpm/react@18.3.1/node_modules/react": "//third-party/js:react@18.3.1",
         ".pnpm/semver@6.3.1/node_modules/semver": "//third-party/js:semver@6.3.1",
         ".pnpm/use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store": "//third-party/js:use-sync-external-store@1.2.0",
+    },
+    workspace_copies = {
         ".pnpm/ws-util@file+packages+util/node_modules/ws-util": "//packages/util:pkg",
     },
     links = {
@@ -188,6 +193,8 @@ node_modules_tree(
         ".pnpm/react@18.3.1/node_modules/react": "//third-party/js:react@18.3.1",
         ".pnpm/semver@6.3.1/node_modules/semver": "//third-party/js:semver@6.3.1",
         ".pnpm/use-sync-external-store@1.2.0_react@18.3.1/node_modules/use-sync-external-store": "//third-party/js:use-sync-external-store@1.2.0",
+    },
+    workspace_copies = {
         ".pnpm/ws-util@file+packages+util/node_modules/ws-util": "//packages/util:pkg",
     },
     links = {
