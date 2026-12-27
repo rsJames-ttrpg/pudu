@@ -502,9 +502,14 @@ pub fn run(
         }
         None => None,
     };
+    let cell_name = detected_cell_root
+        .as_ref()
+        .and_then(|dir| std::fs::read_to_string(dir.join(".buckconfig")).ok())
+        .and_then(|text| root_cell_name(&text))
+        .unwrap_or_else(|| "root".to_string());
     let bzl_label = match &cell_prefix {
-        Some(prefix) => format!("@root//{prefix}/{third_party_rel}:toolchains.bzl"),
-        None => format!("@root//{third_party_rel}:toolchains.bzl"),
+        Some(prefix) => format!("@{cell_name}//{prefix}/{third_party_rel}:toolchains.bzl"),
+        None => format!("@{cell_name}//{third_party_rel}:toolchains.bzl"),
     };
 
     // toolchains/BUCK — the one user-owned file pudu writes into. `--force`
@@ -696,6 +701,35 @@ pub fn run(
         println!("\nNext: {next_steps}");
     }
     Ok(())
+}
+
+/// The alias of the cell whose path is `.`, read from `[cells]` (or
+/// `[repositories]` when `[cells]` has no such entry).
+fn root_cell_name(buckconfig: &str) -> Option<String> {
+    let find = |wanted: &str| -> Option<String> {
+        let mut in_section = false;
+        for line in buckconfig.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                in_section = name.trim() == wanted;
+                continue;
+            }
+            if !in_section || line.starts_with('<') {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=')
+                && value.trim() == "."
+                && !key.trim().is_empty()
+            {
+                return Some(key.trim().to_string());
+            }
+        }
+        None
+    };
+    find("cells").or_else(|| find("repositories"))
 }
 
 #[cfg(test)]
@@ -982,5 +1016,42 @@ mod tests {
             "warnings: {:?}",
             d.warnings
         );
+    }
+
+    #[test]
+    fn the_cell_whose_path_is_dot_is_the_root_cell() {
+        assert_eq!(
+            root_cell_name("[cells]\n  root = .\n  prelude = prelude\n").as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            root_cell_name("[cells]\nmono = .\ntoolchains = toolchains\n").as_deref(),
+            Some("mono")
+        );
+    }
+
+    #[test]
+    fn repositories_is_read_when_cells_is_absent() {
+        assert_eq!(
+            root_cell_name("[repositories]\nmono = .\n").as_deref(),
+            Some("mono")
+        );
+    }
+
+    #[test]
+    fn no_dot_cell_gives_none() {
+        assert_eq!(root_cell_name("[cells]\nprelude = prelude\n"), None);
+        assert_eq!(root_cell_name(""), None);
+    }
+
+    #[test]
+    fn comments_and_other_sections_are_ignored() {
+        let text = "# root = .\n; other = .\n[buildfile]\nname = .\n[cells]\n# x = .\n  mono = .  \n<file:extra.bc>\n";
+        assert_eq!(root_cell_name(text).as_deref(), Some("mono"));
+    }
+
+    #[test]
+    fn a_key_outside_the_cells_section_is_not_a_cell() {
+        assert_eq!(root_cell_name("[alias]\nx = .\n"), None);
     }
 }

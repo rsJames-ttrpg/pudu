@@ -739,3 +739,21 @@ fn a_failed_toolchains_buck_write_leaves_no_pudu_toml_and_a_bare_rerun_succeeds(
     assert!(d.path().join("pudu.toml").exists());
     assert!(d.path().join("toolchains/BUCK").exists());
 }
+
+/// The load label names the root cell as `.buckconfig` spells it.
+#[test]
+fn init_names_the_root_cell_from_buckconfig() {
+    let d = workspace(true);
+    fs::write(d.path().join(".buckconfig"), "[cells]\nmono = .\n").unwrap();
+    let out = pudu(d.path()).arg("init").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let buck = fs::read_to_string(d.path().join("toolchains/BUCK")).unwrap();
+    assert!(
+        buck.contains("load(\"@mono//third-party/js:toolchains.bzl\""),
+        "{buck}"
+    );
+}
