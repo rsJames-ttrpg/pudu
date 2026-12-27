@@ -243,12 +243,15 @@ jobs:
         working-directory: ${{ env.FIXTURE }}
       - name: each package is downloaded and unpacked once across configurations
         # Before S5.6e this was one download and one unpacked tree per
-        # configuration.
+        # configuration. Clean first: an earlier step builds every package
+        # target directly, in the target configuration, which leaves a second
+        # copy in buck-out that this count must not see.
         if: matrix.fixture == '04-musl'
         run: |
-          buck2 build //third-party/js:root_node_modules //:bundle
+          buck2 clean
           buck2 build --target-platforms //platforms:linux-x64-gnu //third-party/js:root_node_modules
           buck2 build --target-platforms //platforms:linux-x64-musl //third-party/js:root_node_modules
+          buck2 build //:bundle
           n=$(find buck-out -type f -name 'rollup@4.40.0.tgz' | wc -l)
           echo "downloads: $n"
           test "$n" -eq 1
