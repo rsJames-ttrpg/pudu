@@ -440,7 +440,7 @@ package_target = "pkg"                          # name of the target that provid
 
 pudu never runs `preinstall`, `install` or `postinstall` scripts, the same stance pnpm 10 takes: running them means arbitrary package code executing in every build, usually reaching the network, which forfeits the hermeticity you buckified for.
 
-`pudu buckify` goes further and fails when a package in the lockfile has one of those scripts (or a `binding.gyp` at its root) and is not named in `[scripts] allow`. For one such package, `esbuild@0.23.0`, it prints:
+`pudu buckify` goes further and fails when a package in the lockfile has a lifecycle script and is not named in `[scripts] allow`. The rule is pnpm's requires-build rule: a non-empty `preinstall`, `install` or `postinstall` script, a `binding.gyp` at the package root, or anything under `.hooks/`. Only packages that survive on at least one configured platform are checked. For one such package, `esbuild@0.23.0`, it prints:
 
 ```
 error: 1 package has a lifecycle script and is not in `[scripts] allow`:

@@ -512,7 +512,7 @@ impl Config {
         }
 
         for name in &self.scripts.allow {
-            if !is_npm_package_name(name) {
+            if !is_script_allow_name(name) {
                 errors.push(ConfigError::BadPackageName { name: name.clone() });
             }
         }
@@ -720,6 +720,13 @@ fn is_npm_package_name(s: &str) -> bool {
         },
         None => segment_ok(s),
     }
+}
+
+/// A name `[scripts] allow` accepts: any name a lockfile key can carry. Legacy
+/// npm packages (`JSONStream`) have uppercase letters, which the lowercase
+/// rule of [`is_npm_package_name`] would reject after the gate printed them.
+pub(crate) fn is_script_allow_name(s: &str) -> bool {
+    is_npm_package_name(&s.to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -1102,6 +1109,16 @@ registry_rev = "deadbeef"
                 .any(|e| matches!(e, ConfigError::BadPackageName { .. })),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn accepts_a_mixed_case_name_in_allow() {
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n[scripts]\nallow=[\"JSONStream\"]\n",
+        );
+        let (errors, _) = c.validate(d.path());
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]
