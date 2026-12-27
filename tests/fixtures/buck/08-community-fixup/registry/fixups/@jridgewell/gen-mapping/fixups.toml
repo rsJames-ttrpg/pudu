@@ -1,0 +1,6 @@
+# Shared by every repository that uses gen-mapping: drop the link to
+# set-array, which nothing else in the lockfile needs, and add a probe bin.
+omit_deps = ["@jridgewell/set-array"]
+overlay = "overlay"
+bin = { community-probe = "probe.js" }
+labels = ["community"]

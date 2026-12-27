@@ -1,0 +1,6 @@
+# Layered over the community fixup: omit_deps and overlay of the community
+# file still apply, labels are unioned, and this bin map replaces the
+# community one (`.bin/local-probe` exists, `.bin/community-probe` does not).
+# It names a file of the community overlay, the one overlay in force.
+bin = { local-probe = "probe.js" }
+labels = ["local"]

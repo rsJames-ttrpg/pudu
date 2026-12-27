@@ -1,0 +1,21 @@
+# community: third-party/js/community-fixups/@jridgewell/gen-mapping/fixups.toml
+# Shared by every repository that uses gen-mapping: drop the link to
+# set-array, which nothing else in the lockfile needs, and add a probe bin.
+omit_deps = ["@jridgewell/set-array"]
+overlay = "overlay"
+bin = { community-probe = "probe.js" }
+labels = ["community"]
+
+# local: third-party/js/fixups/@jridgewell/gen-mapping/fixups.toml
+# Layered over the community fixup: omit_deps and overlay of the community
+# file still apply, labels are unioned, and this bin map replaces the
+# community one (`.bin/local-probe` exists, `.bin/community-probe` does not).
+# It names a file of the community overlay, the one overlay in force.
+bin = { local-probe = "probe.js" }
+labels = ["local"]
+
+# @jridgewell/gen-mapping@0.3.5
+omit_deps = ["@jridgewell/set-array"]
+bin = { local-probe = "probe.js" }
+overlay = "overlay"
+labels = ["community", "local"]
