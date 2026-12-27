@@ -28,9 +28,11 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 - **S7a — local fixups.** A `fixups.toml` per package under `<third_party_dir>/fixups/` corrects how pudu handles it: `omit_deps`, `exclude_platforms`, `bin`, `overlay`, `visibility`, `labels`, `cfg()` predicates, and `pudu fixups show`. See [Fixups](#fixups).
 
+- **S8a — community fixups.** A shared fixup registry (a local directory, for now) is copied by `pudu vendor` into `<third_party_dir>/community-fixups/`, and `pudu buckify` layers it under your own fixups. See [Community fixups](#community-fixups).
+
 - **S7b — fixups that bring Buck targets.** `replace_with` supplies a package from your own Buck target, `runtime_env` sets environment variables for anything Node runs with a package in its tree, and `extra_deps` keeps Buck targets built and present beside it. See [Fixups](#fixups).
 
-**Not yet.** `audit` and `unused`, and `fixups` other than `fixups show`, are listed in `--help` and exit with the stage that will implement them. `prefer_tarball`, a `[scripts]` section in a fixup and `replace_community` are not supported yet, and the community registry is later. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+**Not yet.** `audit` and `unused`, and `fixups` other than `fixups show`, are listed in `--help` and exit with the stage that will implement them. `prefer_tarball` and a `[scripts]` section in a fixup are not supported yet, and a community registry can be a local directory only; fetching one from git is later. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Install
 
@@ -420,7 +422,8 @@ default  = "https://registry.npmjs.org"
 
 [fixups]
 registry              = "none"
-allow_local_overrides = true
+# registry = "file:///abs/path/to/registry"  # a directory of shared fixups, snapshotted by `pudu vendor`
+allow_local_overrides = true                  # false: a local fixup for a package with a community one is an error
 
 [scripts]
 allow = []      # packages whose lifecycle scripts are acknowledged (not run); buckify fails for any other script package
@@ -587,7 +590,48 @@ With no fixup file it prints `# no fixup for <package>`. A package the lockfile 
 
 ### Strictness
 
-A key pudu does not act on is an error (exit 3), never silently ignored, and every fixup error is reported together before anything is written. `prefer_tarball`, `[scripts]` and `replace_community` are not supported yet and are rejected by name, and `replace_deps` is an error that points at `replace_with`. A fixup directory with no `fixups.toml`, a `fixups.toml` in the wrong place, or one for a package the lockfile does not have gives a warning. Fixups never apply to workspace packages. The fixture [`07-local-fixup`](tests/fixtures/buck/07-local-fixup) builds and runs every field under Buck2 in CI, including a replaced package, a `runtime_env` that locates an `extra_deps` file, and a `node_run` step that sees it.
+A key pudu does not act on is an error (exit 3), never silently ignored, and every fixup error is reported together before anything is written. `prefer_tarball` and `[scripts]` are not supported yet and are rejected by name, and `replace_deps` is an error that points at `replace_with`. A fixup directory with no `fixups.toml`, a `fixups.toml` in the wrong place, or one for a package the lockfile does not have gives a warning. Fixups never apply to workspace packages. The fixture [`07-local-fixup`](tests/fixtures/buck/07-local-fixup) builds and runs every field under Buck2 in CI, including a replaced package, a `runtime_env` that locates an `extra_deps` file, and a `node_run` step that sees it.
+
+### Community fixups
+
+Fixups for well-known packages need not be rewritten in every repository. `[fixups] registry` names a shared fixup registry: a directory laid out like your own fixups (`<registry>/fixups/<name>/fixups.toml`, a scoped package under `fixups/@scope/name/`, and the overlay directory beside the file).
+
+```toml
+[fixups]
+registry = "file:///abs/path/to/registry"   # an absolute path; "none" (the default) turns the layer off
+```
+
+`pudu vendor` reads the registry and copies the fixups for the packages in your lockfile into `<third_party_dir>/community-fixups/`, with a `snapshot.toml` that records the registry and a hash of each copied directory. **Commit `community-fixups/`**, with `packages.toml`. A registry change is then a reviewable diff, and CI needs no registry: `pudu buckify` never reads the registry, the network or a cache outside the repository, and a community overlay is an ordinary Buck source under `community-fixups/`. `pudu vendor --check`, `buckify` and `buckify --check` fail with exit 5 when the snapshot is stale (the registry setting changed, a lockfile package's fixup is missing, a directory was edited or added by hand), and `pudu vendor` repairs it. Never edit the snapshot by hand. `registry = "none"` makes `pudu vendor` remove it.
+
+A `file://` registry is not pinned: a change in the registry is picked up by the next `pudu vendor`, and `pudu config check` warns about it. A git registry (`registry = "github.com/owner/repo"`) is not available yet: it is a configuration that pudu rejects with exit 4 until a later stage. A relative `file://` path is a configuration error.
+
+**What a community fixup may hold.** `omit_deps`, `bin`, `overlay`, `labels`, and `runtime_env` values with no `$(...)`, in sections as in a local file. A shared file cannot name a target or a platform of your repository, so these are errors, each naming the file and the key: `replace_with`, `extra_deps`, `visibility`, a `runtime_env` value with `$(location ...)`, `replace_community`, `exclude_platforms`. A symbolic link anywhere in a registry fixup directory is an error.
+
+**Layering.** For a package with both, the local fixup is merged over the community one:
+
+- List fields (`omit_deps`, `labels`) are unioned, community entries first. A local fixup cannot remove one community entry.
+- `bin`, `overlay` and `runtime_env` set locally replace the community value whole. A field the local file does not set keeps the community value.
+- One overlay applies, not both; it resolves against the directory of the layer that set it.
+- A local `replace_with` on a package whose community fixup sets `overlay` or `labels` is an error; set `replace_community = true`.
+
+`replace_community = true` at the top of a local fixup (not in a section) drops the community layer for that package: only your own fixup applies. The snapshot still holds the community file. It is a warning when there is no community fixup to drop. `[fixups] allow_local_overrides = false` makes any local fixup for a package that has a community one an error (exit 3), `replace_community` included.
+
+`pudu fixups show <package>` prints each layer's file, then the result:
+
+```
+$ pudu fixups show @jridgewell/gen-mapping
+# community: third-party/js/community-fixups/@jridgewell/gen-mapping/fixups.toml
+...
+# local: third-party/js/fixups/@jridgewell/gen-mapping/fixups.toml
+...
+# @jridgewell/gen-mapping@0.3.5
+omit_deps = ["@jridgewell/set-array"]
+bin = { local-probe = "probe.js" }
+overlay = "overlay"
+labels = ["community", "local"]
+```
+
+With `replace_community = true` the community heading reads `# community (replaced by the local fixup): ...` and the result is the local layer alone. The fixture [`08-community-fixup`](tests/fixtures/buck/08-community-fixup) has a package with only a community fixup, one with both layers and one with `replace_community`; CI builds it under Buck2, runs the app, and checks the snapshot with `vendor --check` without the registry.
 
 ## Scope
 

@@ -274,13 +274,15 @@ Split into two sub-stages, following muntjac's S7a/S7b precedent — layering is
 
 #### S8a — Community layering (no-network modes)
 
-**Scope:** `RegistryConfig` enum (`None`/`FileUrl`/`Git`). Community ⊕ local layering. `replace_community` escape hatch. `allow_local_overrides = false`.
+**Status:** done ([spec](./2026-12-28-pudu-s8a-community-layering-design.md), [plan](../plans/2026-12-28-pudu-s8a-community-layering.md)).
 
-**Exit criteria:** `08-community-fixup` snapshot-tests the layering algorithm; `replace_community` drops the community layer; `pudu fixups show` prints labeled community and local blocks.
+**Scope:** `RegistryConfig` enum (`None`/`FileUrl`/`Git`). Community ⊕ local layering. `replace_community` escape hatch. `allow_local_overrides = false`. Design choice: `pudu vendor` snapshots the applicable community fixups into `<third_party_dir>/community-fixups/`, committed, and `buckify` reads only the repository. A community overlay is then an ordinary Buck source, CI needs no registry, and a registry update is a reviewable diff. A git registry is exit 4 (S8b).
+
+**Exit criteria:** `08-community-fixup` builds and runs the layering under the pinned buck2 (a community-only package, both layers, `replace_community`), `vendor --check` and `buckify --check` pass without the registry, and `pudu fixups show` prints labeled community and local blocks. A test re-vendors the fixture's own registry and compares the committed snapshot.
 
 #### S8b — Git fetch, cache, and the seed repo
 
-**Scope:** `gix` dependency. `~/.cache/pudu/fixups/<sha>/` content-addressed cache. `pudu fixups update` with structured diff. `--no-network` integration test. New `pudu-fixups` repo seeded with the platform-quirky tier (sharp, prisma, `@swc/core`, better-sqlite3, canvas), README, CONTRIBUTING, MIT LICENSE, schema-only CI.
+**Scope:** `gix` dependency. `~/.cache/pudu/fixups/<sha>/` content-addressed cache, a fetch cache only: since S8a, `vendor` copies what a build needs into the repository, so `buckify` never reads the cache. `pudu fixups update` with structured diff, which bumps the pin (`registry_rev`) and re-vendors the snapshot. `--no-network` integration test. New `pudu-fixups` repo seeded with the platform-quirky tier (sharp, prisma, `@swc/core`, better-sqlite3, canvas), README, CONTRIBUTING, MIT LICENSE, schema-only CI.
 
 **Exit criteria:** `pudu fixups update` fetches, caches by sha, prints a diff, and bumps the pin; `--no-network` errors on cache miss; the seed repo is public with CI green and tagged `seed-v0.1.0`.
 
@@ -388,7 +390,8 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S6 | [2026-12-27-pudu-s6-script-gate-design.md](./2026-12-27-pudu-s6-script-gate-design.md) | [2026-12-27-pudu-s6-script-gate.md](../plans/2026-12-27-pudu-s6-script-gate.md) | ✅ done |
 | S7a | [2026-12-27-pudu-s7a-local-fixups-design.md](./2026-12-27-pudu-s7a-local-fixups-design.md) | [2026-12-27-pudu-s7a-local-fixups.md](../plans/2026-12-27-pudu-s7a-local-fixups.md) | ✅ done |
 | S7b | [2026-12-28-pudu-s7b-fixup-targets-design.md](./2026-12-28-pudu-s7b-fixup-targets-design.md) | [2026-12-28-pudu-s7b-fixup-targets.md](../plans/2026-12-28-pudu-s7b-fixup-targets.md) | ✅ done (S7 complete) |
-| S8–S9 | (not yet written) | (not yet written) | ⬜ planned |
+| S8a | [2026-12-28-pudu-s8a-community-layering-design.md](./2026-12-28-pudu-s8a-community-layering-design.md) | [2026-12-28-pudu-s8a-community-layering.md](../plans/2026-12-28-pudu-s8a-community-layering.md) | ✅ done |
+| S8b–S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
 
