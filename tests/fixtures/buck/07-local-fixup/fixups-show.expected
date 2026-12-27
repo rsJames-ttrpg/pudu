@@ -1,0 +1,7 @@
+# @jridgewell/gen-mapping@0.3.5 on darwin-arm64
+omit_deps = ["@jridgewell/set-array", "@jridgewell/sourcemap-codec"]
+overlay = "overlay"
+
+# @jridgewell/gen-mapping@0.3.5 on linux-x64-gnu
+omit_deps = ["@jridgewell/set-array"]
+overlay = "overlay"

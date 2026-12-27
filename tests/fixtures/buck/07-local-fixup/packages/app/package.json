@@ -1,0 +1,10 @@
+{
+  "name": "app",
+  "version": "0.0.0",
+  "private": true,
+  "dependencies": {
+    "@jridgewell/gen-mapping": "0.3.5",
+    "isarray": "2.0.5",
+    "semver": "7.6.3"
+  }
+}
