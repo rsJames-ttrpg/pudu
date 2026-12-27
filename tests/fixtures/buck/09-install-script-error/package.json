@@ -1,0 +1,8 @@
+{
+  "name": "install-script-error",
+  "version": "0.0.0",
+  "private": true,
+  "devDependencies": {
+    "esbuild": "0.23.0"
+  }
+}

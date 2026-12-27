@@ -588,6 +588,49 @@ fn capped_list(items: &[String], cap: usize) -> String {
     }
 }
 
+// --- Lifecycle-script gate (S6) -------------------------------------------
+
+/// `buckify` found packages with a lifecycle script that `[scripts] allow`
+/// does not name.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Diagnostic)]
+#[error("{} {} a lifecycle script and {} not in `[scripts] allow`",
+    packages.len(),
+    if packages.len() == 1 { "package has" } else { "packages have" },
+    if packages.len() == 1 { "is" } else { "are" })]
+#[diagnostic(severity(Error), code(pudu::scripts::not_allowed))]
+pub struct ScriptGateError {
+    /// Sorted `name@version`.
+    pub packages: Vec<String>,
+    /// Sorted union of the refused names and the names already allowed.
+    pub allow_line: Vec<String>,
+}
+
+impl ScriptGateError {
+    /// The exact text `pudu` prints on stderr. It is a fixed layout that
+    /// miette's frame cannot produce, so [`render_cli`] prints this instead.
+    pub fn plain(&self) -> String {
+        let names = self
+            .allow_line
+            .iter()
+            .map(|n| format!("\"{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut out = format!("error: {self}:\n\n");
+        for p in &self.packages {
+            out.push_str(&format!("  {p}\n"));
+        }
+        out.push_str(
+            "\n  pudu never runs lifecycle scripts. Most native packages get their binary\n  \
+             from a platform optionalDependency (@esbuild/linux-x64, @img/sharp-linux-x64),\n  \
+             which pudu installs, so the script is not needed.\n\n  \
+             Check each package, then acknowledge them in pudu.toml:\n\n  \
+             [scripts]\n",
+        );
+        out.push_str(&format!("  allow = [{names}]\n"));
+        out
+    }
+}
+
 // --- Vendor (S3) ----------------------------------------------------------
 
 /// Failures of `pudu vendor`.
@@ -1170,6 +1213,9 @@ pub fn render(diagnostic: &dyn Diagnostic) -> String {
 /// `.context()` over `io::Error` and friends; add a variant, or a field, when
 /// a typed error needs to say more.
 pub fn render_cli(err: &anyhow::Error) -> String {
+    if let Some(gate) = err.downcast_ref::<ScriptGateError>() {
+        return gate.plain();
+    }
     match as_diagnostic(err) {
         Some(d) => render(d),
         // No `code`/`help` to show, so `MietteDiagnostic` gives it the same
@@ -1215,6 +1261,7 @@ typed_errors! {
     ConfigError => |_| ExitCode::InputInvalid,
     DeriveError => |_| ExitCode::InputInvalid,
     LockError => |_| ExitCode::InputInvalid,
+    ScriptGateError => |_| ExitCode::InputInvalid,
     VendorError => VendorError::exit_code,
     WorkspaceError => |_| ExitCode::InputInvalid,
 }
@@ -1462,6 +1509,15 @@ mod tests {
             (
                 "LockError",
                 LockError::PatchedDependencies.into(),
+                ExitCode::InputInvalid,
+            ),
+            (
+                "ScriptGateError",
+                ScriptGateError {
+                    packages: vec!["esbuild@0.23.0".into()],
+                    allow_line: vec!["esbuild".into()],
+                }
+                .into(),
                 ExitCode::InputInvalid,
             ),
             (

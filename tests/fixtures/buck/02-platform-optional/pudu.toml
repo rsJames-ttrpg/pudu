@@ -15,3 +15,6 @@ cpu = "x64"
 
 [registry]
 default = "https://registry.npmjs.org"
+
+[scripts]
+allow = ["esbuild"]

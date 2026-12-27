@@ -58,6 +58,12 @@ fn pudu_toml(registry: &str) -> String {
     )
 }
 
+/// [`pudu_toml`] plus `tool`, the one fixture package with a lifecycle
+/// script, acknowledged in `[scripts] allow`.
+fn pudu_toml_allowing_tool(registry: &str) -> String {
+    format!("{}\n[scripts]\nallow = [\"tool\"]\n", pudu_toml(registry))
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     cache: tempfile::TempDir,
@@ -121,7 +127,11 @@ impl Fixture {
         // Two platforms, deliberately — mirrors tests/vendor.rs: mac-only
         // must survive into BUCK even though it is pruned on the first
         // platform, since an http_archive does not vary by platform.
-        std::fs::write(dir.path().join("pudu.toml"), pudu_toml(&server.base_url())).unwrap();
+        std::fs::write(
+            dir.path().join("pudu.toml"),
+            pudu_toml_allowing_tool(&server.base_url()),
+        )
+        .unwrap();
 
         let lock = format!(
             "lockfileVersion: '9.0'\n\n\
