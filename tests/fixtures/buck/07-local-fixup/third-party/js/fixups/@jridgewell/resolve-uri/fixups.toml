@@ -1,0 +1,4 @@
+# Supplied by a Buck target, not the registry tarball: pudu vendor does not
+# download it, packages.toml has no row for it, and buckify emits no
+# npm_package. It is in every tree with no bins, as it names none.
+replace_with = "//replacements:resolve-uri"

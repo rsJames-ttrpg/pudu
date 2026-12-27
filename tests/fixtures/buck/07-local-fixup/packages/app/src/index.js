@@ -17,3 +17,12 @@ console.log("set-array dir:", present(path.join(pnpm, "@jridgewell+set-array@1.2
 // the untouched dependencies still load
 console.log("isarray ok:", require("isarray")([]));
 console.log("semver ok:", require("semver").gt("7.6.3", "7.6.2"));
+
+// replace_with: resolve-uri comes from a Buck target. trace-mapping depends
+// on it, so it is a sibling of trace-mapping in the store.
+const traceMapping = path.dirname(require.resolve("@jridgewell/trace-mapping/package.json", { paths: [genMapping] }));
+console.log(require(require.resolve("@jridgewell/resolve-uri", { paths: [traceMapping] })).marker);
+
+// runtime_env and extra_deps: semver's fixup sets the variable to the path of
+// a file that is built and present because extra_deps names it.
+console.log("probe file:", fs.readFileSync(process.env.PUDU_PROBE_FILE, "utf8").trim());

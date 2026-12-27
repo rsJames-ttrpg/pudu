@@ -1,4 +1,4 @@
-load("//third-party/js:pudu.bzl", "node_binary")
+load("//third-party/js:pudu.bzl", "node_binary", "node_run")
 
 node_binary(
     name = "main",
@@ -6,4 +6,14 @@ node_binary(
     srcs = ["src/index.js"],
     node_modules = "//third-party/js:packages_app_node_modules",
     visibility = ["PUBLIC"],
+)
+
+# A build step sees the variable semver's fixup sets: gen-mapping's probe bin
+# (added by its fixup) writes it, and the file it names, to out/env.txt.
+node_run(
+    name = "env",
+    srcs = [],
+    node_modules = "//third-party/js:packages_app_node_modules",
+    steps = [["gen-mapping-probe"]],
+    out = "out",
 )

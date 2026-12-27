@@ -1,7 +1,9 @@
 # @jridgewell/gen-mapping@0.3.5 on darwin-arm64
 omit_deps = ["@jridgewell/set-array", "@jridgewell/sourcemap-codec"]
+bin = { gen-mapping-probe = "probe.js" }
 overlay = "overlay"
 
 # @jridgewell/gen-mapping@0.3.5 on linux-x64-gnu
 omit_deps = ["@jridgewell/set-array"]
+bin = { gen-mapping-probe = "probe.js" }
 overlay = "overlay"
