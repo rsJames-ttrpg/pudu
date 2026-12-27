@@ -231,6 +231,15 @@ jobs:
           test -f "$out/bundle.js"
           grep -q 'answer = 42' "$out/bundle.js"
         working-directory: ${{ env.FIXTURE }}
+      - name: a step's tool finds rollup and node by name
+        # rollup.config.cjs starts `rollup` and `node` with execFileSync; that
+        # works only with the tree's .bin and the toolchain's Node on PATH.
+        if: matrix.fixture == '04-musl'
+        run: |
+          out=$(buck2 build //:bundle-spawn --show-full-output)
+          out=${out#* }
+          grep -q "spawned: rollup v4.40.0 / node v22" "$out/bundle.js"
+        working-directory: ${{ env.FIXTURE }}
       # 06-layout: pudu.toml in apps/web below the cell root (package_prefix),
       # NodeToolchainInfo from a shared file outside the tree (toolchain_bzl),
       # a custom Node toolchain (node_toolchain), and an importer with only

@@ -9,6 +9,8 @@ on a glibc runner and checks that the musl tree holds only the musl binary,
 and that the bundle step, which takes its tree as an execution dependency,
 still runs the build machine's glibc rollup.
 
+`//:bundle-spawn` runs rollup with a config that starts `rollup` and `node` by name, so it builds only when `node_run` puts the tree's `.bin` and the toolchain's Node on `PATH`.
+
 `pnpm-lock.yaml` and `third-party/js/packages.toml` are produced from this
 directory with:
 
