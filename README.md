@@ -211,6 +211,8 @@ hermetic_node_toolchain = rule(
 node_toolchain = "root//build/node:hermetic"
 ```
 
+`root` here is the name of the cell at the repository root. `pudu init` reads it from `.buckconfig` and prints the `toolchains.bzl` load label with that name (`root` when `.buckconfig` names none); use your own cell's name in both places if it differs.
+
 - `node` is the Node binary: a file in the repository or the output of a target that downloads one, chosen per build machine with a `select()`.
 - Run `pudu buckify` after changing the setting; it is written into `pudu.bzl`.
 - Keep the target outside the pudu-managed block in `toolchains/BUCK`, which `pudu init --force` rewrites.
@@ -417,7 +419,7 @@ registry              = "none"
 allow_local_overrides = true
 
 [scripts]
-allow = []      # lifecycle-script allowlist; empty = block all
+allow = []      # packages whose lifecycle scripts are acknowledged (not run); buckify fails for any other script package
 
 [store]
 hoist = true    # pnpm's .pnpm/node_modules; false emits no hoisted directory
@@ -436,9 +438,30 @@ package_target = "pkg"                          # name of the target that provid
 
 ## Lifecycle scripts
 
-`preinstall` / `install` / `postinstall` are blocked by default — the same stance pnpm 10 takes. Running them means arbitrary package code executing in every build, usually reaching the network, which forfeits the hermeticity you buckified for.
+pudu never runs `preinstall`, `install` or `postinstall` scripts, the same stance pnpm 10 takes: running them means arbitrary package code executing in every build, usually reaching the network, which forfeits the hermeticity you buckified for.
 
-In practice this costs little: esbuild, `@swc/core`, sharp, rollup, lightningcss, and Prisma all ship prebuilt per-platform packages via `optionalDependencies`, which pudu handles natively. When a package genuinely needs a build step, a fixup is the escape hatch.
+`pudu buckify` goes further and fails when a package in the lockfile has one of those scripts (or a `binding.gyp` at its root) and is not named in `[scripts] allow`. For one such package, `esbuild@0.23.0`, it prints:
+
+```
+error: 1 package has a lifecycle script and is not in `[scripts] allow`:
+
+  esbuild@0.23.0
+
+  pudu never runs lifecycle scripts. Most native packages get their binary
+  from a platform optionalDependency (@esbuild/linux-x64, @img/sharp-linux-x64),
+  which pudu installs, so the script is not needed.
+
+  Check each package, then acknowledge them in pudu.toml:
+
+  [scripts]
+  allow = ["esbuild"]
+```
+
+The exit code is 3. Check each package, then paste the `allow` line into `pudu.toml`. The entry is a package name and covers every version of it. A listed package is emitted as usual with its script not run; `pudu buckify -v` lists them. An entry that matches no package with a script produces a warning, so a stale entry does not stay behind.
+
+If you are upgrading from a version without this gate, run `pudu buckify` once and list the packages it names.
+
+In practice most packages need nothing: esbuild, `@swc/core`, sharp, rollup, lightningcss, and Prisma all ship prebuilt per-platform packages via `optionalDependencies`, which pudu handles natively. Fixups, planned for a later stage, are meant for a package that genuinely needs a build step.
 
 ## Scope
 
