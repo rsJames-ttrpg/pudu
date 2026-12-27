@@ -476,10 +476,8 @@ pub fn run(
     // into pudu.toml so it stays put, and `toolchains/` belongs beside that
     // `.buckconfig` rather than beside pudu.toml.
     //
-    // With no `.buckconfig` in sight the lockfile directory is the best
-    // available proxy for the `toolchains/BUCK` load label, as before; when
-    // init's root sits below it the label needs that prefix, and the guess
-    // is worth saying out loud (I8).
+    // With no `.buckconfig` in sight init's own directory is the cell root:
+    // no prefix is recorded and the load label has none.
     let detected_cell_root = root
         .ancestors()
         .find(|dir| dir.join(".buckconfig").is_file())
@@ -489,9 +487,8 @@ pub fn run(
         .and_then(|cell_root| root.strip_prefix(cell_root).ok())
         .map(slashed)
         .filter(|prefix| !prefix.is_empty());
-    let lockfile_dir = found.as_ref().and_then(|d| d.lockfile.parent());
-    let cell_prefix = match (&detected_cell_root, lockfile_dir) {
-        (Some(cell_root), _) => {
+    let cell_prefix = match &detected_cell_root {
+        Some(cell_root) => {
             if let Some(prefix) = &package_prefix {
                 eprint!(
                     "{}",
@@ -503,22 +500,7 @@ pub fn run(
             }
             package_prefix.clone()
         }
-        (None, Some(dir)) if dir != root => {
-            let rel = pathdiff::diff_paths(&root, dir).unwrap_or_default();
-            if rel.as_os_str().is_empty() || rel.starts_with("..") {
-                None
-            } else {
-                eprint!(
-                    "{}",
-                    render(&InitWarning::CellRootGuess {
-                        init_root: root.clone(),
-                        lockfile_dir: dir.to_path_buf(),
-                    })
-                );
-                Some(slashed(&rel))
-            }
-        }
-        _ => None,
+        None => None,
     };
     let bzl_label = match &cell_prefix {
         Some(prefix) => format!("@root//{prefix}/{third_party_rel}:toolchains.bzl"),
