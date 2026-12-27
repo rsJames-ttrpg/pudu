@@ -1,0 +1,595 @@
+//! Reading `<third_party_dir>/fixups/` and checking it against the lockfile
+//! and `pudu.toml`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use super::schema::{Fields, FixupFile};
+use crate::config::{Config, Platform, is_visibility_pattern};
+use crate::error::{FixupError, FixupWarning};
+use crate::lock::Graph;
+use crate::lock::snapshot_key::SnapshotKey;
+use crate::packages::Entry;
+
+/// One package's fixup file, and where it was read from.
+#[derive(Debug, Clone)]
+struct Loaded {
+    dir: PathBuf,
+    file: FixupFile,
+}
+
+/// Every fixup file under `<third_party_dir>/fixups/`, keyed by package name.
+#[derive(Debug, Clone, Default)]
+pub struct FixupSet {
+    files: BTreeMap<String, Loaded>,
+}
+
+impl FixupSet {
+    /// Read and validate every fixup file. Every problem found is returned,
+    /// not just the first.
+    pub fn load(
+        third_party_dir: &Path,
+        config: &Config,
+        graph: &Graph,
+    ) -> Result<(FixupSet, Vec<FixupWarning>), Vec<FixupError>> {
+        let root = third_party_dir.join("fixups");
+        let mut set = FixupSet::default();
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+
+        for (name, dir) in package_dirs(&root) {
+            let path = dir.join("fixups.toml");
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    errors.push(FixupError::Unreadable { path, source });
+                    continue;
+                }
+            };
+            let file = match FixupFile::parse(&text) {
+                Ok(f) => f,
+                Err(problems) => {
+                    errors.extend(
+                        problems
+                            .into_iter()
+                            .map(|p| FixupError::from_problem(path.clone(), p)),
+                    );
+                    continue;
+                }
+            };
+            validate(&path, &dir, &file, config, &mut errors);
+
+            let versions: Vec<&crate::lock::graph::Node> =
+                graph.nodes.values().filter(|n| n.name == name).collect();
+            if versions.is_empty() {
+                warnings.push(FixupWarning::UnusedFixup {
+                    path: path.clone(),
+                    package: name.clone(),
+                });
+            } else {
+                for dep in all_fields(&file).flat_map(|f| &f.omit_deps) {
+                    let has_edge = versions
+                        .iter()
+                        .any(|n| n.edges.iter().any(|e| e.link_name == *dep));
+                    let warning = FixupWarning::OmittedDependencyAbsent {
+                        path: path.clone(),
+                        package: name.clone(),
+                        dependency: dep.clone(),
+                    };
+                    if !has_edge && !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                }
+            }
+            set.files.insert(name, Loaded { dir, file });
+        }
+
+        if errors.is_empty() {
+            Ok((set, warnings))
+        } else {
+            Err(errors)
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// The merged fixup for one snapshot key on one platform. A package with
+    /// no file gets the default, empty `Fields`.
+    pub fn effective(&self, snapshot_key: &str, platform: Option<(&str, &Platform)>) -> Fields {
+        if self.files.is_empty() {
+            return Fields::default();
+        }
+        let Ok(key) = SnapshotKey::parse(snapshot_key) else {
+            return Fields::default();
+        };
+        match self.files.get(&key.name) {
+            Some(l) => l.file.effective(&key.version, platform.map(|(_, p)| p)),
+            None => Fields::default(),
+        }
+    }
+
+    /// Whether a fixup removes this package from `platform_name`.
+    pub fn excludes(&self, snapshot_key: &str, platform_name: &str, platform: &Platform) -> bool {
+        self.effective(snapshot_key, Some((platform_name, platform)))
+            .exclude_platforms
+            .iter()
+            .any(|p| p == platform_name)
+    }
+
+    /// The directory holding `name`'s `fixups.toml`.
+    pub fn fixup_dir(&self, name: &str) -> Option<&Path> {
+        self.files.get(name).map(|l| l.dir.as_path())
+    }
+
+    /// `(dependent snapshot key, link name)` for each sibling link a fixup's
+    /// `omit_deps` removes on `platform`. Only the link goes: the dependency
+    /// is still in the graph, so it is still copied into the store.
+    pub fn omitted_links(
+        &self,
+        graph: &Graph,
+        platform_name: &str,
+        platform: &Platform,
+    ) -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        if self.is_empty() {
+            return out;
+        }
+        for (key, node) in &graph.nodes {
+            let omit = self
+                .effective(key, Some((platform_name, platform)))
+                .omit_deps;
+            out.extend(
+                node.edges
+                    .iter()
+                    .filter(|e| omit.contains(&e.link_name))
+                    .map(|e| (key.clone(), e.link_name.clone())),
+            );
+        }
+        out
+    }
+
+    /// The package table with each fixup's `bin` map in place of the
+    /// lockfile-derived one; `None` when no entry changes. Bins cannot vary
+    /// by platform, so the platform-less merge is the answer.
+    pub fn with_bin_overrides(
+        &self,
+        entries: &BTreeMap<String, Entry>,
+    ) -> Option<BTreeMap<String, Entry>> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut out: Option<BTreeMap<String, Entry>> = None;
+        for (key, entry) in entries {
+            let Some(bin) = self.effective(key, None).bin else {
+                continue;
+            };
+            if bin != entry.bin
+                && let Some(e) = out.get_or_insert_with(|| entries.clone()).get_mut(key)
+            {
+                e.bin = bin;
+            }
+        }
+        out
+    }
+}
+
+/// `(package name, directory)` for each `fixups/<name>/` and
+/// `fixups/@scope/<name>/`, in name order. Files are ignored.
+fn package_dirs(root: &Path) -> Vec<(String, PathBuf)> {
+    fn subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        read.filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+            .collect()
+    }
+    let mut out = Vec::new();
+    for (name, dir) in subdirs(root) {
+        if name.starts_with('@') {
+            out.extend(
+                subdirs(&dir)
+                    .into_iter()
+                    .map(|(n, d)| (format!("{name}/{n}"), d)),
+            );
+        } else {
+            out.push((name, dir));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn all_fields(file: &FixupFile) -> impl Iterator<Item = &Fields> {
+    std::iter::once(&file.top).chain(file.sections.iter().map(|(_, f)| f))
+}
+
+/// The checks that need `pudu.toml` or the disk.
+fn validate(
+    path: &Path,
+    dir: &Path,
+    file: &FixupFile,
+    config: &Config,
+    errors: &mut Vec<FixupError>,
+) {
+    let mut reported: Vec<&str> = Vec::new();
+    for f in all_fields(file) {
+        for p in &f.exclude_platforms {
+            if !config.platforms.contains_key(p) && !reported.contains(&p.as_str()) {
+                reported.push(p);
+                errors.push(FixupError::UnknownPlatform {
+                    path: path.to_path_buf(),
+                    platform: p.clone(),
+                    configured: config
+                        .platforms
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
+            }
+        }
+        for v in &f.visibility {
+            if !is_visibility_pattern(v) && !reported.contains(&v.as_str()) {
+                reported.push(v);
+                errors.push(FixupError::BadVisibility {
+                    path: path.to_path_buf(),
+                    entry: v.clone(),
+                });
+            }
+        }
+        if let Some(overlay) = &f.overlay
+            && let Err(reason) = check_overlay(dir, overlay)
+        {
+            errors.push(FixupError::BadOverlay {
+                path: path.to_path_buf(),
+                overlay: overlay.clone(),
+                reason,
+            });
+        }
+    }
+}
+
+/// A relative path naming an existing directory that, symlinks resolved,
+/// stays inside the fixup's own directory.
+fn check_overlay(dir: &Path, overlay: &str) -> Result<(), String> {
+    let rel = Path::new(overlay);
+    if rel.is_absolute() {
+        return Err("must be a relative path".into());
+    }
+    let base = dir
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve the fixup directory: {e}"))?;
+    let Ok(target) = dir.join(rel).canonicalize() else {
+        return Err("does not name an existing directory".into());
+    };
+    if !target.starts_with(&base) {
+        return Err("resolves to a path outside the fixup's directory".into());
+    }
+    if !target.is_dir() {
+        return Err("does not name an existing directory".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lock::graph::{Edge, EdgeKind, Node};
+    use crate::lock::types::{PackageMeta, Resolution};
+
+    const CONFIG: &str = r#"
+lockfile_path = "pnpm-lock.yaml"
+[platforms.linux-x64-gnu]
+os = "linux"
+cpu = "x64"
+libc = "glibc"
+[platforms.darwin-arm64]
+os = "darwin"
+cpu = "arm64"
+"#;
+
+    fn config() -> Config {
+        Config::from_str(CONFIG, Path::new("pudu.toml")).unwrap()
+    }
+
+    fn node(name: &str, version: &str, deps: &[&str]) -> (String, Node) {
+        let key = format!("{name}@{version}");
+        (
+            key,
+            Node {
+                name: name.into(),
+                version: version.into(),
+                peers: Vec::new(),
+                target_name: format!("{name}@{version}"),
+                optional: false,
+                meta: PackageMeta {
+                    resolution: Resolution::Integrity {
+                        integrity: "sha512-t".into(),
+                    },
+                    engines: Default::default(),
+                    os: None,
+                    cpu: None,
+                    libc: None,
+                    has_bin: false,
+                    deprecated: None,
+                    peer_dependencies: Default::default(),
+                    peer_dependencies_meta: Default::default(),
+                    bundled_dependencies: Vec::new(),
+                },
+                edges: deps
+                    .iter()
+                    .map(|d| Edge {
+                        link_name: d.to_string(),
+                        target: format!("{d}@1.0.0"),
+                        kind: EdgeKind::Prod,
+                    })
+                    .collect(),
+                workspace: None,
+            },
+        )
+    }
+
+    fn graph() -> Graph {
+        Graph {
+            nodes: [
+                node("a", "1.0.0", &["b"]),
+                node("b", "1.0.0", &[]),
+                node("@s/b", "2.0.0", &[]),
+            ]
+            .into_iter()
+            .collect(),
+            roots: Vec::new(),
+            cycles: Vec::new(),
+        }
+    }
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn load(root: &Path) -> Result<(FixupSet, Vec<FixupWarning>), Vec<FixupError>> {
+        FixupSet::load(root, &config(), &graph())
+    }
+
+    #[test]
+    fn no_fixups_directory_is_an_empty_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (set, warnings) = load(tmp.path()).unwrap();
+        assert!(set.is_empty());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn finds_plain_and_scoped_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fixups/a/fixups.toml", "omit_deps = [\"b\"]\n");
+        write(tmp.path(), "fixups/@s/b/fixups.toml", "labels = [\"x\"]\n");
+        let (set, warnings) = load(tmp.path()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(set.effective("a@1.0.0", None).omit_deps, ["b"]);
+        assert_eq!(set.effective("@s/b@2.0.0", None).labels, ["x"]);
+        assert_eq!(
+            set.fixup_dir("@s/b"),
+            Some(tmp.path().join("fixups/@s/b").as_path())
+        );
+        assert_eq!(set.effective("b@1.0.0", None), Fields::default());
+    }
+
+    #[test]
+    fn plain_files_under_fixups_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fixups/README.md", "hello");
+        write(tmp.path(), "fixups/@s/notes.txt", "hello");
+        let (set, warnings) = load(tmp.path()).unwrap();
+        assert!(set.is_empty());
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn errors_from_two_files_arrive_together_with_their_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fixups/a/fixups.toml", "bogus = 1\n");
+        write(tmp.path(), "fixups/b/fixups.toml", "extra_deps = []\n");
+        let errs = load(tmp.path()).unwrap_err();
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        let paths: Vec<_> =
+            errs.iter()
+                .map(|e| match e {
+                    FixupError::UnknownKey { path, .. }
+                    | FixupError::NotSupportedYet { path, .. } => path.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+        assert_eq!(
+            paths,
+            [
+                tmp.path().join("fixups/a/fixups.toml"),
+                tmp.path().join("fixups/b/fixups.toml")
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unconfigured_excluded_platform_is_an_error_in_any_section() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "exclude_platforms = [\"darwin-arm64\"]\n[\"cfg(version = \\\"1\\\")\"]\nexclude_platforms = [\"nope\"]\n",
+        );
+        let errs = load(tmp.path()).unwrap_err();
+        assert!(
+            matches!(&errs[..], [FixupError::UnknownPlatform { platform, .. }] if platform == "nope"),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn overlay_must_be_a_relative_directory_inside_the_fixup() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fixups/a/overlay/x.js", "1");
+        write(tmp.path(), "fixups/a/file", "1");
+        write(tmp.path(), "secret/y", "1");
+        for (overlay, ok) in [
+            ("overlay", true),
+            ("./overlay", true),
+            ("missing", false),
+            ("file", false),
+            ("../../secret", false),
+            ("/etc", false),
+        ] {
+            write(
+                tmp.path(),
+                "fixups/a/fixups.toml",
+                &format!("overlay = \"{overlay}\"\n"),
+            );
+            let r = load(tmp.path());
+            assert_eq!(r.is_ok(), ok, "{overlay}: {r:?}");
+            if let Err(errs) = r {
+                assert!(
+                    matches!(&errs[..], [FixupError::BadOverlay { .. }]),
+                    "{errs:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_overlay_symlink_that_leaves_the_fixup_directory_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "secret/y", "1");
+        write(tmp.path(), "fixups/a/fixups.toml", "overlay = \"link\"\n");
+        std::os::unix::fs::symlink(tmp.path().join("secret"), tmp.path().join("fixups/a/link"))
+            .unwrap();
+        let errs = load(tmp.path()).unwrap_err();
+        assert!(
+            matches!(&errs[..], [FixupError::BadOverlay { .. }]),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn visibility_entries_are_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "visibility = [\"PUBLIC\", \"//app/...\", \"nonsense\"]\n",
+        );
+        let errs = load(tmp.path()).unwrap_err();
+        assert!(
+            matches!(&errs[..], [FixupError::BadVisibility { entry, .. }] if entry == "nonsense"),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn a_fixup_for_an_absent_package_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fixups/ghost/fixups.toml", "labels = [\"x\"]\n");
+        let (set, warnings) = load(tmp.path()).unwrap();
+        assert!(!set.is_empty());
+        assert!(
+            matches!(&warnings[..], [FixupWarning::UnusedFixup { package, .. }] if package == "ghost"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn omitting_a_dependency_no_version_has_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "omit_deps = [\"b\", \"zzz\"]\n",
+        );
+        let (_, warnings) = load(tmp.path()).unwrap();
+        assert!(
+            matches!(&warnings[..], [FixupWarning::OmittedDependencyAbsent { dependency, .. }] if dependency == "zzz"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn exclusion_is_per_platform_and_per_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "[\"cfg(version = \\\"^1\\\")\"]\nexclude_platforms = [\"darwin-arm64\"]\n",
+        );
+        let (set, _) = load(tmp.path()).unwrap();
+        let cfg = config();
+        let (dn, d) = cfg.platforms.get_key_value("darwin-arm64").unwrap();
+        let (ln, l) = cfg.platforms.get_key_value("linux-x64-gnu").unwrap();
+        assert!(set.excludes("a@1.0.0", dn, d));
+        assert!(!set.excludes("a@1.0.0", ln, l));
+        assert!(!set.excludes("a@2.0.0", dn, d));
+        assert!(!set.excludes("b@1.0.0", dn, d));
+        // A peer suffix does not change which package it is.
+        assert!(set.excludes("a@1.0.0(b@1.0.0)", dn, d));
+    }
+
+    #[test]
+    fn omit_deps_names_the_links_on_the_platforms_it_applies_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "[\"cfg(target_os = \\\"linux\\\")\"]\nomit_deps = [\"b\"]\n",
+        );
+        let (set, _) = load(tmp.path()).unwrap();
+        let cfg = config();
+        let g = graph();
+        let (ln, l) = cfg.platforms.get_key_value("linux-x64-gnu").unwrap();
+        let (dn, d) = cfg.platforms.get_key_value("darwin-arm64").unwrap();
+        assert_eq!(
+            set.omitted_links(&g, ln, l),
+            BTreeSet::from([("a@1.0.0".to_string(), "b".to_string())])
+        );
+        assert!(set.omitted_links(&g, dn, d).is_empty());
+        assert!(FixupSet::default().omitted_links(&g, ln, l).is_empty());
+    }
+
+    #[test]
+    fn a_bin_override_replaces_the_table_row_and_is_none_when_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "bin = { tool = \"bin/tool.js\" }\n",
+        );
+        let (set, _) = load(tmp.path()).unwrap();
+        let entry = |bin: &[(&str, &str)]| Entry {
+            url: "u".into(),
+            sha512: "s".into(),
+            sha256: "h".into(),
+            size: 1,
+            root: "package".into(),
+            bin: bin
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            has_install_script: false,
+        };
+        let table = BTreeMap::from([
+            ("a@1.0.0".to_string(), entry(&[("old", "old.js")])),
+            ("b@1.0.0".to_string(), entry(&[("b", "b.js")])),
+        ]);
+        let out = set.with_bin_overrides(&table).unwrap();
+        assert_eq!(out["a@1.0.0"].bin.len(), 1);
+        assert_eq!(out["a@1.0.0"].bin["tool"], "bin/tool.js");
+        assert_eq!(out["b@1.0.0"], table["b@1.0.0"]);
+
+        let same = BTreeMap::from([("a@1.0.0".to_string(), entry(&[("tool", "bin/tool.js")]))]);
+        assert!(set.with_bin_overrides(&same).is_none());
+    }
+}

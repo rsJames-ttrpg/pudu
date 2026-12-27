@@ -5,11 +5,11 @@
 
 use anyhow::Result;
 
-use crate::cli::context::load_lenient;
+use crate::cli::context::{load_fixups, load_lenient};
 use crate::error::render;
 use crate::lock::Graph;
 use crate::platform::constraints::constraint_labels;
-use crate::platform::prune::prune;
+use crate::platform::prune::prune_with;
 
 /// Print the instance graph as JSON on stdout.
 ///
@@ -46,7 +46,10 @@ pub fn print_graph() -> Result<()> {
 pub fn platforms() -> Result<()> {
     let (config, lockfile) = load_lenient()?;
     let graph = Graph::build(&lockfile)?;
-    let (matrix, warnings) = prune(&graph, &config.platforms);
+    let fixups = load_fixups(&config, &graph)?;
+    let (matrix, warnings) = prune_with(&graph, &config.platforms, &|key, name, platform| {
+        fixups.excludes(key, name, platform)
+    });
     for w in &warnings {
         eprint!("{}", render(w));
     }

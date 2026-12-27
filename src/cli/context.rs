@@ -11,6 +11,8 @@ use anyhow::Result;
 
 use crate::config::Config;
 use crate::error::{CliError, ConfigError, render};
+use crate::fixup::FixupSet;
+use crate::lock::Graph;
 use crate::lock::parse_lockfile;
 use crate::lock::types::Lockfile;
 
@@ -81,4 +83,27 @@ pub fn load_validated() -> Result<(Config, Lockfile)> {
 
     let lockfile = read_lockfile(&config)?;
     Ok((config, lockfile))
+}
+
+/// Load `<third_party_dir>/fixups/`. Warnings are printed; every error is
+/// printed, together, and a summary that `main` does not repeat is returned.
+pub fn load_fixups(config: &Config, graph: &Graph) -> Result<FixupSet> {
+    let third_party_dir = std::env::current_dir()?.join(&config.third_party_dir);
+    match FixupSet::load(&third_party_dir, config, graph) {
+        Ok((set, warnings)) => {
+            for w in &warnings {
+                eprint!("{}", render(w));
+            }
+            Ok(set)
+        }
+        Err(errors) => {
+            for e in &errors {
+                eprint!("{}", render(e));
+            }
+            Err(CliError::FixupsInvalid {
+                count: errors.len(),
+            }
+            .into())
+        }
+    }
 }

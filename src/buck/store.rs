@@ -464,6 +464,18 @@ pub fn hoist_plan(
 }
 
 pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) -> Tree {
+    build_without(graph, entries, spec, &BTreeSet::new())
+}
+
+/// [`build`], leaving out the sibling link (and the bins that come through
+/// it) for each `(dependent snapshot key, link name)` in `omit`. The omitted
+/// dependency is still reachable and still copied; only the link is not made.
+pub fn build_without(
+    graph: &Graph,
+    entries: &BTreeMap<String, Entry>,
+    spec: &TreeSpec,
+    omit: &BTreeSet<(String, String)>,
+) -> Tree {
     let (nodes, importer) = (spec.nodes, spec.importer);
     let mut tree = Tree::default();
     let reachable = reachable(graph, nodes, importer, spec.kinds);
@@ -489,6 +501,9 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
                 continue;
             };
             if !nodes.contains(&edge.target) {
+                continue;
+            }
+            if !omit.is_empty() && omit.contains(&(key.clone(), edge.link_name.clone())) {
                 continue;
             }
             // A dependency named like the package itself cannot sit beside
@@ -775,6 +790,59 @@ snapshots:
                 manifests: &BTreeMap::new(),
             },
         )
+    }
+
+    /// `omit_deps`: the sibling link is gone, the dependency is not.
+    #[test]
+    fn an_omitted_dependency_loses_its_link_and_keeps_its_copy() {
+        let graph = Graph::build(&lockfile()).unwrap();
+        let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
+        let omit = BTreeSet::from([("debug@4.3.4".to_string(), "ms".to_string())]);
+        let t = build_without(
+            &graph,
+            &entries(&[("ms@2.1.2", "ms", "bin/ms.js")]),
+            &TreeSpec {
+                importer: ".",
+                nodes: &nodes,
+                kinds: ALL_KINDS,
+                hoist: false,
+                manifests: &BTreeMap::new(),
+            },
+            &omit,
+        );
+        assert!(!t.links.contains_key(".pnpm/debug@4.3.4/node_modules/ms"));
+        assert!(
+            !t.links
+                .contains_key(".pnpm/debug@4.3.4/node_modules/.bin/ms"),
+            "the bins that came through the link go with it"
+        );
+        assert!(t.copies.contains_key(".pnpm/ms@2.1.2/node_modules/ms"));
+        // Everything else is as `build` makes it.
+        let plain = tree();
+        assert!(
+            plain
+                .links
+                .contains_key(".pnpm/debug@4.3.4/node_modules/ms")
+        );
+        assert_eq!(plain.copies, t.copies);
+    }
+
+    #[test]
+    fn an_empty_omit_set_is_build() {
+        let graph = Graph::build(&lockfile()).unwrap();
+        let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
+        let spec = TreeSpec {
+            importer: ".",
+            nodes: &nodes,
+            kinds: ALL_KINDS,
+            hoist: true,
+            manifests: &BTreeMap::new(),
+        };
+        let e = entries(&[("ms@2.1.2", "ms", "bin/ms.js")]);
+        assert_eq!(
+            build(&graph, &e, &spec),
+            build_without(&graph, &e, &spec, &BTreeSet::new())
+        );
     }
 
     fn tree() -> Tree {
