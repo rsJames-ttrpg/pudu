@@ -377,7 +377,7 @@ fn render_config(
     s.push_str("registry              = \"none\"\n");
     s.push_str("allow_local_overrides = true\n\n");
     s.push_str("[scripts]\n");
-    s.push_str("# Packages whose lifecycle scripts are acknowledged (not run). See design §6.\n");
+    s.push_str("# Packages whose lifecycle scripts are acknowledged (not run). `pudu buckify`\n# fails for any other package that has one.\n");
     s.push_str("allow = []\n\n");
     s.push_str("[buck]\n");
     s.push_str(&format!(
