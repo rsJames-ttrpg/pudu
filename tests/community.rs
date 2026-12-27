@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 fn copy_dir(src: &Path, dst: &Path) {
     for entry in std::fs::read_dir(src).unwrap() {
         let entry = entry.unwrap();
-        if entry.file_name() == "buck-out" {
+        // The same generated or untracked entries `tests/buckify.rs` skips:
+        // a local checkout where buck2 has run holds a 22 MB `prelude`.
+        let name = entry.file_name();
+        if name == "prelude" || name == "buck-out" || name == "none" {
             continue;
         }
         let to = dst.join(entry.file_name());
@@ -309,6 +312,68 @@ fn a_failed_vendor_leaves_the_old_snapshot() {
             .to_string_lossy()
             .starts_with('.'))
     );
+}
+
+/// Diagnostics about the community layer name where the file will be, never
+/// the staging directory `vendor` reads it from.
+fn names_the_final_place(err: &str) {
+    assert!(err.contains("community-fixups/"), "{err}");
+    assert!(!err.contains(".pudu-community"), "{err}");
+}
+
+#[test]
+fn a_community_warning_during_vendor_names_the_final_path() {
+    let tmp = fixture();
+    registry_file(
+        &tmp,
+        "debug/fixups.toml",
+        "omit_deps = [\"not-a-dependency\"]\n",
+    );
+    use_registry(&tmp);
+    let out = vendor(&tmp);
+    ok(&out);
+    let err = stderr_of(&out);
+    assert!(err.contains("not-a-dependency"), "{err}");
+    names_the_final_place(&err);
+}
+
+#[test]
+fn a_community_error_during_vendor_names_the_final_path() {
+    let tmp = fixture();
+    registry_file(&tmp, "ms/fixups.toml", "labels = [\"community\"]\n");
+    use_registry(&tmp);
+    let path = tmp.path().join("pudu.toml");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("allow_local_overrides = false\n");
+    std::fs::write(&path, text).unwrap();
+    let local = js(&tmp).join("fixups/ms/fixups.toml");
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::write(local, "labels = [\"local\"]\n").unwrap();
+
+    let out = vendor(&tmp);
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    names_the_final_place(&err);
+    assert!(!js(&tmp).join("community-fixups").exists());
+}
+
+#[test]
+fn a_bad_registry_and_a_bad_local_file_are_reported_in_one_run() {
+    let tmp = fixture();
+    registry_file(&tmp, "ms/fixups.toml", "visibility = [\"PUBLIC\"]\n");
+    use_registry(&tmp);
+    let local = js(&tmp).join("fixups/debug/fixups.toml");
+    std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+    std::fs::write(local, "bogus_key = 1\n").unwrap();
+    let table_before = generated(&tmp, "packages.toml");
+
+    let out = vendor(&tmp);
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(err.contains("visibility"), "{err}");
+    assert!(err.contains("bogus_key"), "{err}");
+    assert!(!js(&tmp).join("community-fixups").exists());
+    assert_eq!(generated(&tmp, "packages.toml"), table_before);
 }
 
 #[test]

@@ -96,7 +96,8 @@ name a target in your repository:
 
 A symbolic link anywhere in a registry fixup directory is an error. All
 other validation is the same as for a local file (unknown keys, overlay
-shape, bin names, predicates).
+shape, bin names, predicates), except that an `overlay` value must be a plain
+relative path: a `..` or `.` component is an error naming the registry file.
 
 ### The snapshot
 
@@ -140,8 +141,9 @@ is not the network.
 
 A `file://` registry is not pinned, so a change in the registry is picked up
 only by the next `pudu vendor`. This is the S8a development and test mode;
-S8b's `rev` makes the check complete. The existing unpinned-registry warning
-stays.
+S8b's `rev` makes the check complete. The unpinned-registry warning stays,
+worded for a local directory; `registry_rev` with a `file://` registry is a
+configuration error, since a directory has no revisions.
 
 ### Staleness, checked without the registry
 

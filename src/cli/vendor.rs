@@ -7,18 +7,19 @@
 //! changes which tarballs the build needs.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::cache::Cache;
 use crate::cli::context::{
-    load_fixups_checked, load_fixups_with, load_validated, lockfile_names, registry_value,
-    reject_git_registry,
+    load_fixups_checked, load_fixups_counting, load_fixups_with, load_validated, lockfile_names,
+    registry_value, reject_git_registry,
 };
 use crate::config::{Config, FixupRegistry};
 use crate::error::{CliError, VendorError, VendorWarning, render};
 use crate::fetch::{Fetcher, Request};
+use crate::fixup::load::CommunityDir;
 use crate::fixup::snapshot;
 use crate::lock::Graph;
 use crate::lock::types::Resolution;
@@ -59,8 +60,13 @@ pub fn run(check: bool, jobs: usize, no_network: bool, verbose: bool) -> Result<
     } else {
         reject_git_registry(&config)?;
         snapshot = stage_snapshot(&config, &graph, &third_party_dir)?;
+        // The staged copy is read; diagnostics name where it will be.
+        let shown = third_party_dir.join(snapshot::DIR);
         let community = match &snapshot {
-            Snapshot::Install(dir) => Some(dir.path()),
+            Snapshot::Install(dir) => Some(CommunityDir {
+                read: dir.path(),
+                shown: &shown,
+            }),
             Snapshot::Remove => None,
         };
         load_fixups_with(&config, &graph, community)?
@@ -125,23 +131,94 @@ fn stage_snapshot(config: &Config, graph: &Graph, third_party_dir: &Path) -> Res
             for e in &errors {
                 eprint!("{}", render(e));
             }
+            // A bad registry should not hide a bad local file until the next
+            // run: read the local layer alone and report that too.
+            let local = load_fixups_counting(config, graph, None).err().unwrap_or(0);
             Err(CliError::FixupsInvalid {
-                count: errors.len(),
+                count: errors.len() + local,
             }
             .into())
         }
     }
 }
 
-fn install_snapshot(third_party_dir: &Path, snapshot: Snapshot) -> Result<()> {
-    let dest = third_party_dir.join(snapshot::DIR);
-    match std::fs::symlink_metadata(&dest) {
-        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&dest),
-        Ok(_) => std::fs::remove_file(&dest),
+/// What `install_snapshot` moved, so the outcome can be kept or undone.
+#[derive(Debug)]
+struct Installed {
+    dest: PathBuf,
+    /// The previous `community-fixups`, renamed to a dot-prefixed sibling.
+    aside: Option<PathBuf>,
+}
+
+impl Installed {
+    /// The table is written: drop the old snapshot. Failing to is only a
+    /// warning; the new one is already in place.
+    fn keep(self) {
+        if let Some(aside) = self.aside
+            && let Err(e) = remove_any(&aside)
+        {
+            eprintln!(
+                "warning: could not remove {}: {e}; it is safe to delete",
+                aside.display()
+            );
+        }
+    }
+
+    /// The table was not written: put the old snapshot (or its absence)
+    /// back, as it was.
+    fn undo(self) {
+        if let Err(e) = remove_any(&self.dest) {
+            eprintln!("warning: could not remove {}: {e}", self.dest.display());
+            return;
+        }
+        if let Some(aside) = &self.aside
+            && let Err(e) = std::fs::rename(aside, &self.dest)
+        {
+            eprintln!(
+                "warning: could not restore {} from {}: {e}",
+                self.dest.display(),
+                aside.display()
+            );
+        }
+    }
+}
+
+/// Remove a file, symlink or directory; absent is fine.
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
-    .with_context(|| format!("removing {}", dest.display()))?;
+}
+
+type Rename<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<()>;
+
+/// Move the old snapshot aside and the staged one in. A failure here puts the
+/// old one back. Nothing is deleted until `Installed::keep`.
+fn install_snapshot(
+    third_party_dir: &Path,
+    snapshot: Snapshot,
+    rename: Rename<'_>,
+) -> Result<Installed> {
+    let dest = third_party_dir.join(snapshot::DIR);
+    let aside = match std::fs::symlink_metadata(&dest) {
+        Ok(_) => {
+            let aside = third_party_dir.join(format!(
+                ".pudu-community-old-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            rename(&dest, &aside).with_context(|| format!("moving {} aside", dest.display()))?;
+            Some(aside)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dest.display())),
+    };
+    let installed = Installed { dest, aside };
     if let Snapshot::Install(staged) = snapshot {
         // A temporary directory is private to its owner; the snapshot should
         // look like any other directory the user's umask would create.
@@ -153,10 +230,34 @@ fn install_snapshot(third_party_dir: &Path, snapshot: Snapshot) -> Result<()> {
                 std::fs::Permissions::from_mode(mode | 0o111),
             );
         }
-        std::fs::rename(staged.path(), &dest)
-            .with_context(|| format!("installing {}", dest.display()))?;
+        if let Err(e) = rename(staged.path(), &installed.dest) {
+            let dest = installed.dest.clone();
+            installed.undo();
+            return Err(e).with_context(|| format!("installing {}", dest.display()));
+        }
     }
-    Ok(())
+    Ok(installed)
+}
+
+/// Install the snapshot, run `write_table`, and keep the result only when
+/// both succeed: otherwise the previous snapshot is restored.
+fn install_then(
+    third_party_dir: &Path,
+    snapshot: Snapshot,
+    rename: Rename<'_>,
+    write_table: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let installed = install_snapshot(third_party_dir, snapshot, rename)?;
+    match write_table() {
+        Ok(()) => {
+            installed.keep();
+            Ok(())
+        }
+        Err(e) => {
+            installed.undo();
+            Err(e)
+        }
+    }
 }
 
 /// Resolve every surviving package to a URL and an integrity, with no
@@ -376,12 +477,16 @@ fn run_vendor(
         return Err(failures.swap_remove(0).into());
     }
 
-    // Downloads done: the snapshot goes in first, then the table. A failure
-    // between the two leaves a snapshot newer than the table, which the next
-    // `--check` reports.
-    install_snapshot(table_path.parent().unwrap_or(Path::new(".")), snapshot)?;
+    // Downloads done: the snapshot goes in first, the old one kept aside,
+    // then the table; if the table cannot be written the old snapshot comes
+    // back.
     let table = PackageTable { entries };
-    write_atomic(table_path, &table.render())?;
+    install_then(
+        table_path.parent().unwrap_or(Path::new(".")),
+        snapshot,
+        &|from, to| std::fs::rename(from, to),
+        || write_atomic(table_path, &table.render()),
+    )?;
     eprintln!(
         "vendored {} packages ({} downloaded, {} cached, {} unchanged)",
         table.entries.len(),
@@ -853,5 +958,125 @@ mod tests {
     fn no_existing_entry_is_not_carried_over() {
         let req = request("https://x/pkg.tgz", "sha512-abc");
         assert!(!is_carried_over(None, &req));
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+
+    /// `<tp>/community-fixups/snapshot.toml` holding `old`.
+    fn third_party_with_old() -> tempfile::TempDir {
+        let tp = tempfile::tempdir().unwrap();
+        let d = tp.path().join(snapshot::DIR);
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        std::fs::write(d.join("snapshot.toml"), "old manifest").unwrap();
+        std::fs::write(d.join("a/fixups.toml"), "labels = [\"old\"]\n").unwrap();
+        tp
+    }
+
+    fn staged(tp: &Path) -> Snapshot {
+        let dir = tempfile::Builder::new()
+            .prefix(".pudu-community-")
+            .tempdir_in(tp)
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::write(dir.path().join("snapshot.toml"), "new manifest").unwrap();
+        std::fs::write(dir.path().join("a/fixups.toml"), "labels = [\"new\"]\n").unwrap();
+        Snapshot::Install(dir)
+    }
+
+    fn real(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn dot_entries(tp: &Path) -> Vec<String> {
+        std::fs::read_dir(tp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.'))
+            .collect()
+    }
+
+    fn assert_old_intact(tp: &Path) {
+        let d = tp.join(snapshot::DIR);
+        assert_eq!(
+            std::fs::read_to_string(d.join("snapshot.toml")).unwrap(),
+            "old manifest"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("a/fixups.toml")).unwrap(),
+            "labels = [\"old\"]\n"
+        );
+        assert_eq!(dot_entries(tp), Vec::<String>::new());
+    }
+
+    fn deny_install(from: &Path, to: &Path) -> std::io::Result<()> {
+        if to.ends_with(snapshot::DIR) && from.to_string_lossy().contains(".pudu-community-") {
+            return Err(std::io::Error::other("injected"));
+        }
+        real(from, to)
+    }
+
+    #[test]
+    fn a_failed_rename_in_restores_the_old_snapshot() {
+        let tp = third_party_with_old();
+        let snap = staged(tp.path());
+        let err = install_then(tp.path(), snap, &deny_install, || Ok(())).unwrap_err();
+        assert!(format!("{err:#}").contains("injected"), "{err:#}");
+        assert_old_intact(tp.path());
+    }
+
+    #[test]
+    fn a_failed_table_write_restores_the_old_snapshot() {
+        let tp = third_party_with_old();
+        let snap = staged(tp.path());
+        let err = install_then(tp.path(), snap, &real, || {
+            // By now the new snapshot is in place, the old one aside.
+            assert_eq!(
+                std::fs::read_to_string(tp.path().join("community-fixups/snapshot.toml")).unwrap(),
+                "new manifest"
+            );
+            Err(anyhow::anyhow!("table write failed"))
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("table write failed"));
+        assert_old_intact(tp.path());
+    }
+
+    #[test]
+    fn a_failed_table_write_with_no_old_snapshot_leaves_none() {
+        let tp = tempfile::tempdir().unwrap();
+        let snap = staged(tp.path());
+        install_then(tp.path(), snap, &real, || Err(anyhow::anyhow!("no"))).unwrap_err();
+        assert!(!tp.path().join(snapshot::DIR).exists());
+        assert_eq!(dot_entries(tp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn success_replaces_the_snapshot_and_removes_the_aside_copy() {
+        let tp = third_party_with_old();
+        let snap = staged(tp.path());
+        install_then(tp.path(), snap, &real, || Ok(())).unwrap();
+        let d = tp.path().join(snapshot::DIR);
+        assert_eq!(
+            std::fs::read_to_string(d.join("snapshot.toml")).unwrap(),
+            "new manifest"
+        );
+        assert_eq!(dot_entries(tp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn removing_the_snapshot_waits_for_the_table() {
+        let tp = third_party_with_old();
+        install_then(tp.path(), Snapshot::Remove, &real, || {
+            Err(anyhow::anyhow!("no"))
+        })
+        .unwrap_err();
+        assert_old_intact(tp.path());
+
+        install_then(tp.path(), Snapshot::Remove, &real, || Ok(())).unwrap();
+        assert!(!tp.path().join(snapshot::DIR).exists());
+        assert_eq!(dot_entries(tp.path()), Vec::<String>::new());
     }
 }

@@ -84,6 +84,11 @@ pub enum FixupProblem {
     CommunityForbidden {
         key: String,
     },
+    /// A `runtime_env` value of a community fixup holding `$(...)`, which
+    /// names a target in the consuming repository. The key itself is allowed.
+    CommunityEnvMacro {
+        name: String,
+    },
 }
 
 /// Which directory a fixup file was read from.
@@ -444,6 +449,7 @@ fn fields(table: &Table, section: Option<&Predicate>, problems: &mut Vec<FixupPr
 /// a platform in the consuming repository. One problem per key per table.
 pub fn community_problems(file: &FixupFile) -> Vec<FixupProblem> {
     let mut out = Vec::new();
+    let mut env_macros: Vec<String> = Vec::new();
     let mut forbid = |key: &str| out.push(FixupProblem::CommunityForbidden { key: key.into() });
     for f in std::iter::once(&file.top).chain(file.sections.iter().map(|(_, f)| f)) {
         if f.replace_with.is_some() {
@@ -455,11 +461,10 @@ pub fn community_problems(file: &FixupFile) -> Vec<FixupProblem> {
         if !f.visibility.is_empty() {
             forbid("visibility");
         }
-        if f.runtime_env
-            .as_ref()
-            .is_some_and(|e| e.values().any(|v| v.contains("$(")))
-        {
-            forbid("runtime_env");
+        for (name, value) in f.runtime_env.iter().flatten() {
+            if value.contains("$(") {
+                env_macros.push(name.clone());
+            }
         }
         if !f.exclude_platforms.is_empty() {
             forbid("exclude_platforms");
@@ -468,6 +473,13 @@ pub fn community_problems(file: &FixupFile) -> Vec<FixupProblem> {
     if file.replace_community {
         forbid("replace_community");
     }
+    env_macros.sort();
+    env_macros.dedup();
+    out.extend(
+        env_macros
+            .into_iter()
+            .map(|name| FixupProblem::CommunityEnvMacro { name }),
+    );
     out
 }
 
@@ -1136,6 +1148,10 @@ bin = { tool = "bin/tool.js" }
             .into_iter()
             .map(|p| match p {
                 FixupProblem::CommunityForbidden { key } => key,
+                FixupProblem::CommunityEnvMacro { name } => {
+                    assert_eq!(name, "X");
+                    "runtime_env".to_string()
+                }
                 other => panic!("{other:?}"),
             })
             .collect();
