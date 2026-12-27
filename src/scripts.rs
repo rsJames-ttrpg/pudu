@@ -148,4 +148,18 @@ mod tests {
         let r = gate(&t, &allow(&["esbuild"])).unwrap();
         assert_eq!(r.allowed, ["esbuild@0.23.0"]);
     }
+
+    #[test]
+    fn every_name_the_gate_prints_passes_allow_validation() {
+        let t = table(&[
+            ("JSONStream@1.3.5", true),
+            ("@prisma/client@6.0.0", true),
+            ("esbuild@0.23.0", true),
+        ]);
+        let e = gate(&t, &allow(&[])).unwrap_err();
+        assert_eq!(e.allow_line.len(), 3);
+        for n in &e.allow_line {
+            assert!(crate::config::is_script_allow_name(n), "{n}");
+        }
+    }
 }

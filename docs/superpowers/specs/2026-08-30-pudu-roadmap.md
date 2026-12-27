@@ -224,14 +224,14 @@ S5.6 was split into six pieces, each with its own spec and pull request, and all
 
 **Status:** done ([spec](./2026-12-27-pudu-s6-script-gate-design.md), [plan](../plans/2026-12-27-pudu-s6-script-gate.md)).
 
-**Scope:** The script gate using `has_install_script` from `packages.toml`. The `[scripts] allow` acknowledgement list. The precise error message contracted in design §6.
+**Scope:** The script gate using `has_install_script` from `packages.toml`. The `[scripts] allow` acknowledgement list. The error message is the one in the [S6 design](./2026-12-27-pudu-s6-script-gate-design.md): it lists every unlisted package and the `allow` line to paste.
 
 **Exit criteria:**
-- `09-install-script-error` asserts the error message byte-for-byte with the tuple substituted.
+- `09-install-script-error` asserts the S6 design's error message byte for byte (every unlisted package and the `allow` line to paste; see [the S6 design](./2026-12-27-pudu-s6-script-gate-design.md)).
 - A package on the `[scripts] allow` list emits normally with its script ignored, and the fact is reported at `-v`.
 - The error prints the `allow` line to paste; it names `pudu fixups show <pkg>` once S7 adds the command.
 
-**Demo:** A fixture depending on a script-declaring package fails with the design's exact message; adding it to `allow` makes the build pass.
+**Demo:** A fixture depending on a script-declaring package fails with the S6 design's message ([design](./2026-12-27-pudu-s6-script-gate-design.md)), which lists every unlisted package and the `allow` line to paste; adding it to `allow` makes the build pass.
 
 **Touches:** `src/scripts.rs`, `src/cli/buckify.rs`.
 

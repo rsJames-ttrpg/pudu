@@ -1212,6 +1212,9 @@ pub fn render(diagnostic: &dyn Diagnostic) -> String {
 /// output (it still classifies, since `downcast_ref` walks the chain). Use
 /// `.context()` over `io::Error` and friends; add a variant, or a field, when
 /// a typed error needs to say more.
+///
+/// [`ScriptGateError`] is special-cased: its fixed multi-line layout is printed
+/// as-is, with no diagnostic code line or miette frame.
 pub fn render_cli(err: &anyhow::Error) -> String {
     if let Some(gate) = err.downcast_ref::<ScriptGateError>() {
         return gate.plain();
@@ -1279,6 +1282,29 @@ fn as_diagnostic(err: &anyhow::Error) -> Option<&dyn Diagnostic> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn script_gate_plain_text_for_two_packages_is_pinned() {
+        let e = ScriptGateError {
+            packages: vec!["esbuild@0.23.0".into(), "sharp@0.33.5".into()],
+            allow_line: vec!["esbuild".into(), "sharp".into()],
+        };
+        let expected = "error: 2 packages have a lifecycle script and are not in `[scripts] allow`:
+
+  esbuild@0.23.0
+  sharp@0.33.5
+
+  pudu never runs lifecycle scripts. Most native packages get their binary
+  from a platform optionalDependency (@esbuild/linux-x64, @img/sharp-linux-x64),
+  which pudu installs, so the script is not needed.
+
+  Check each package, then acknowledge them in pudu.toml:
+
+  [scripts]
+  allow = [\"esbuild\", \"sharp\"]
+";
+        assert_eq!(e.plain(), expected);
+    }
 
     #[test]
     fn lockfile_not_found_names_the_resolved_path() {
