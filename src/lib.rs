@@ -13,5 +13,6 @@ pub mod lock;
 pub mod packages;
 pub mod platform;
 pub mod registry;
+pub mod scripts;
 pub mod tarball;
 pub mod workspace;
