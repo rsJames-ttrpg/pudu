@@ -632,10 +632,38 @@ function linkTree(tree, into) {
   }
 }
 
-// Each step names a bin in `.bin`. It is run by this same Node on the bin's
-// real target script, with no shell: the arguments reach the tool exactly
-// as written in the BUCK file. A bin that is not a Node script is out of
-// scope.
+// Each step names a bin in `.bin`. It is started on the bin's real target
+// with no shell: the arguments reach the tool exactly as written in the BUCK
+// file. A Node script is run by this same Node (so it needs no execute bit
+// and no `node` on PATH); a native executable or a script for another
+// interpreter is run directly, which needs its execute bit.
+const NATIVE_MAGIC = ["7f454c46", "feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe"];
+
+// How a target is started, from its first bytes: "node" or "direct".
+function startKind(script) {
+  const head = Buffer.alloc(256);
+  const fd = fs.openSync(script, "r");
+  let n;
+  try {
+    n = fs.readSync(fd, head, 0, head.length, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (n >= 2 && head[0] === 0x23 && head[1] === 0x21) {
+    const line = head.toString("latin1", 2, n).split(/\r?\n/)[0];
+    const words = line.trim().split(/\s+/);
+    const base = (w) => path.basename(w || "");
+    if (base(words[0]) === "node") return "node";
+    if (base(words[0]) === "env") {
+      const next = words.slice(1).find((w) => !w.startsWith("-") && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
+      if (base(next) === "node") return "node";
+    }
+    return "direct";
+  }
+  if (n >= 4 && NATIVE_MAGIC.includes(head.toString("hex", 0, 4))) return "direct";
+  return "node";
+}
+
 function runStep(step, index, nodeModules, env) {
   const [bin, ...args] = step;
   const shown = step.join(" ");
@@ -650,11 +678,21 @@ function runStep(step, index, nodeModules, env) {
         `package in the tree.`,
     );
   }
-  const r = spawnSync(process.execPath, [script, ...args], {
-    cwd: work,
-    env,
-    stdio: "inherit",
-  });
+  const opts = { cwd: work, env, stdio: "inherit" };
+  let r;
+  if (startKind(script) === "node") {
+    r = spawnSync(process.execPath, [script, ...args], opts);
+  } else {
+    try {
+      fs.accessSync(script, fs.constants.X_OK);
+    } catch (e) {
+      throw new StepError(
+        `node_run: step ${index + 1} (${shown}): bin \`${bin}\` is not a Node script ` +
+          `and its target ${script} is not executable`,
+      );
+    }
+    r = spawnSync(script, args, opts);
+  }
   if (r.error) {
     throw new StepError(`node_run: step ${index + 1} (${shown}) could not start: ${r.error.message}`);
   }
@@ -675,7 +713,14 @@ try {
   const nodeModules = path.join(work, "node_modules");
   linkTree(path.resolve(str(manifest.node_modules)), nodeModules);
 
-  const env = { ...process.env, ...manifest.env };
+  // `.bin` first and this Node's directory next, so a step's tools can run
+  // each other and `node` by name; the inherited PATH follows, and an `env`
+  // entry wins over all of it.
+  const inherited = process.env.PATH === undefined ? [] : [process.env.PATH];
+  const PATH = [path.join(nodeModules, ".bin"), path.dirname(process.execPath), ...inherited].join(
+    path.delimiter,
+  );
+  const env = { ...process.env, PATH, ...manifest.env };
   manifest.steps.forEach((step, i) => runStep(step, i, nodeModules, env));
 
   const produced = path.join(work, out);
