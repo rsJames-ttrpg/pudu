@@ -54,12 +54,17 @@ def _npm_package_dir_impl(ctx):
 
     The archive path and the bin paths reach the script as a JSON manifest,
     so nothing a package supplies is ever interpolated into a command line.
+
+    `archive` is an `exec_dep`: a package's content does not depend on the
+    configuration, so every tree reaches it in the execution configuration and
+    it is downloaded and unpacked once. A transition cannot do this, because
+    buck2's execution-platform marking survives one.
     """
     out = ctx.actions.declare_output("package", dir = True)
     extractor = ctx.actions.write("extract.cjs", _EXTRACT)
     manifest = ctx.actions.write_json(
         "extract_manifest.json",
-        {"archive": ctx.attrs.archive, "bins": sorted(ctx.attrs.bin.values())},
+        {"archive": ctx.attrs.archive[DefaultInfo].default_outputs[0], "bins": sorted(ctx.attrs.bin.values())},
         with_inputs = True,
     )
     node = ctx.attrs._node_toolchain[NodeToolchainInfo].node
@@ -78,7 +83,7 @@ def _npm_package_dir_impl(ctx):
 _npm_package_dir = rule(
     impl = _npm_package_dir_impl,
     attrs = {
-        "archive": attrs.source(),
+        "archive": attrs.exec_dep(),
         "bin": attrs.dict(attrs.string(), attrs.string(), default = {}),
         "_node_toolchain": attrs.toolchain_dep(default = "toolchains//:node"),
     },
@@ -101,6 +106,10 @@ def _node_modules_tree_impl(ctx):
 
     Inputs arrive as a JSON manifest, so no package name, archive root or bin
     path is ever interpolated into a command line.
+
+    `copies` are `exec_dep`s, so each package is built once in the execution
+    configuration however many trees use it; the tree itself is still built
+    once per configuration.
     """
     out = ctx.actions.declare_output("node_modules", dir = True)
     builder = ctx.actions.write("build_tree.cjs", _BUILD_TREE)
@@ -123,7 +132,7 @@ def _node_modules_tree_impl(ctx):
 node_modules_tree = rule(
     impl = _node_modules_tree_impl,
     attrs = {
-        "copies": attrs.dict(attrs.string(), attrs.dep(), default = {}),
+        "copies": attrs.dict(attrs.string(), attrs.exec_dep(), default = {}),
         "links": attrs.dict(attrs.string(), attrs.string(), default = {}),
         "_node_toolchain": attrs.toolchain_dep(default = "toolchains//:node"),
     },
@@ -437,6 +446,27 @@ mod tests {
     /// Asserts on the call and the attribute assignment, not the bare words:
     /// the docstring names both deliberately, so that a maintainer grepping
     /// for them finds the reason they are absent.
+    #[test]
+    fn a_package_takes_its_archive_as_an_exec_dep() {
+        let s = render("toolchains//:node", None);
+        let attrs = s.split_once("_npm_package_dir = rule(").unwrap().1;
+        let attrs = attrs.split_once("\n)\n").unwrap().0;
+        assert!(attrs.contains("\"archive\": attrs.exec_dep(),"));
+        assert!(s.contains("{\"archive\": ctx.attrs.archive[DefaultInfo].default_outputs[0],"));
+    }
+
+    #[test]
+    fn a_tree_takes_its_members_as_exec_deps() {
+        let s = render("toolchains//:node", None);
+        let attrs = s.split_once("node_modules_tree = rule(").unwrap().1;
+        let attrs = attrs.split_once("\n)\n").unwrap().0;
+        assert!(
+            attrs.contains(
+                "\"copies\": attrs.dict(attrs.string(), attrs.exec_dep(), default = {}),"
+            )
+        );
+    }
+
     #[test]
     fn the_macro_does_not_use_http_archive_or_strip_prefix() {
         let s = render("toolchains//:node", None);

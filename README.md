@@ -121,7 +121,7 @@ Node's resolution algorithm then works unmodified, because the layout *is* pnpm'
 
 Each importer's public name is `<importer>_node_modules` (`root_node_modules` for the workspace root, `packages_app_node_modules` for `packages/app`), and a second target, `<importer>_node_modules_prod`, holds only what `pnpm install --prod` would install. When every platform's tree is identical (a pure-JS project) each public name is one plain target. Otherwise it is an `alias` over per-platform trees chosen by `select()` with **no default arm**: a build whose target platform matches none of the platforms in `pudu.toml` fails rather than getting another platform's tree.
 
-Packages are fetched by `http_file` and unpacked by a small Node script pudu ships, which writes regular files only and normalises modes the way pnpm does. The prelude's `http_archive` is not used, and there is no `[root]` sub-target: a package's output is its root, and `//third-party/js:esbuild@0.23.0[bin/esbuild]` projects a declared bin.
+Packages are fetched by `http_file` and unpacked by a small Node script pudu ships, which writes regular files only and normalises modes the way pnpm does. The prelude's `http_archive` is not used, and there is no `[root]` sub-target: a package's output is its root, and `//third-party/js:esbuild@0.23.0[bin/esbuild]` projects a declared bin. Packages are execution dependencies of the tree, so a package is downloaded and unpacked once however many platforms' trees are built. Buck does the download and does not read `pudu vendor`'s cache, so a clean `buck-out` downloads again unless a remote cache is configured.
 
 ### Running your code
 
