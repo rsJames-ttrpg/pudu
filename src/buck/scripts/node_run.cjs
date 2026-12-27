@@ -134,7 +134,7 @@ function compare(root, before) {
   }
   lines.push(
     "A tool's output belongs outside node_modules, in the directory `out` names. " +
-      'See "Code generators" in pudu\'s README.',
+      `See "Code generators" in pudu's README.`,
   );
   return lines.join("\n");
 }

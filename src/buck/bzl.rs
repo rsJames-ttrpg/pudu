@@ -404,6 +404,17 @@ mod tests {
         }
     }
 
+    /// Starlark drops the backslash of an escaped quote even in a raw
+    /// string, so `\'` in a script reaches Node as a bare `'` and ends a
+    /// JavaScript string early: a syntax error that only a buck2 build shows.
+    #[test]
+    fn no_script_escapes_a_quote_with_a_backslash() {
+        for script in [EXTRACT_CJS, BUILD_TREE_CJS, BUILD_APP_CJS, NODE_RUN_CJS] {
+            assert!(!script.contains("\\'"));
+            assert!(!script.contains("\\\""));
+        }
+    }
+
     /// The scripts sit inside Starlark `'''` strings; one containing that
     /// sequence would end the string early and the file would not parse.
     #[test]
