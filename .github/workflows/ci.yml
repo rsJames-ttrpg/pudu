@@ -241,6 +241,26 @@ jobs:
           out=${out#* }
           grep -q "spawned: rollup v4.40.0 / node v22" "$out/bundle.js"
         working-directory: ${{ env.FIXTURE }}
+      - name: each package is downloaded and unpacked once across configurations
+        # Before S5.6e this was one download and one unpacked tree per
+        # configuration. Clean first: an earlier step builds every package
+        # target directly, in the target configuration, which leaves a second
+        # unpacked copy in buck-out that this count must not see.
+        if: matrix.fixture == '04-musl'
+        run: |
+          buck2 clean
+          buck2 build --target-platforms //platforms:linux-x64-gnu //third-party/js:root_node_modules
+          buck2 build --target-platforms //platforms:linux-x64-musl //third-party/js:root_node_modules
+          buck2 build //:bundle
+          for pkg in rollup@4.40.0 @rollup+rollup-linux-x64-gnu@4.40.0; do
+            n=$(find buck-out -type f -name "$pkg.tgz" | wc -l)
+            echo "$pkg downloads: $n"
+            test "$n" -eq 1
+            n=$(find buck-out -type d -name package -path "*__${pkg}__*" -prune | wc -l)
+            echo "$pkg unpacked: $n"
+            test "$n" -eq 1
+          done
+        working-directory: ${{ env.FIXTURE }}
       # 06-layout: pudu.toml in apps/web below the cell root (package_prefix),
       # NodeToolchainInfo from a shared file outside the tree (toolchain_bzl),
       # a custom Node toolchain (node_toolchain), and an importer with only
