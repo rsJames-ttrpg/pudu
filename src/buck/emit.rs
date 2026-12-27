@@ -12,7 +12,7 @@ use crate::buck::HEADER;
 use crate::buck::format::{starlark_string, validate_bin_name};
 use crate::buck::store;
 use crate::error::BuckError;
-use crate::lock::snapshot_key::target_name;
+use crate::lock::snapshot_key::{SnapshotKey, target_name};
 use crate::packages::Entry;
 
 /// The symbols the generated `BUCK` loads from the generated `pudu.bzl`.
@@ -149,6 +149,65 @@ pub fn render(
     third_party_label: &str,
     workspace_targets: &BTreeMap<String, String>,
 ) -> Result<String, BuckError> {
+    render_with(
+        entries,
+        trees,
+        third_party_label,
+        workspace_targets,
+        &BTreeMap::new(),
+    )
+}
+
+/// What a package's fixup changes on its `npm_package`. The default changes
+/// nothing, and a package with it renders exactly as it did without fixups.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackageEmit {
+    /// Replaces `["PUBLIC"]`.
+    pub visibility: Option<Vec<String>>,
+    /// Emitted in the order given.
+    pub labels: Vec<String>,
+    /// The overlay directory, relative to the package's fixup directory.
+    pub overlay: Option<String>,
+}
+
+/// The emit overrides for the packages whose fixup sets any. Package-level
+/// fields only: these three do not vary by platform.
+pub fn package_overrides<'a>(
+    keys: impl IntoIterator<Item = &'a String>,
+    fixups: &crate::fixup::FixupSet,
+) -> BTreeMap<String, PackageEmit> {
+    keys.into_iter()
+        .filter_map(|key| {
+            let f = fixups.effective(key, None);
+            let o = PackageEmit {
+                visibility: (!f.visibility.is_empty()).then_some(f.visibility),
+                labels: f.labels,
+                overlay: f.overlay,
+            };
+            (o != PackageEmit::default()).then(|| (key.clone(), o))
+        })
+        .collect()
+}
+
+/// The overlay's path from the generated `BUCK`: the fixup directory is
+/// `fixups/<name>`, beside it.
+fn overlay_path(key: &str, overlay: &str) -> String {
+    let name = SnapshotKey::parse(key).map_or_else(|_| key.to_string(), |k| k.name);
+    let rel: Vec<&str> = overlay
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    format!("fixups/{name}/{}", rel.join("/"))
+}
+
+/// `render`, with each package's fixup overrides, keyed by package.
+pub fn render_with(
+    entries: &BTreeMap<String, Entry>,
+    trees: &BTreeMap<TreeId, BTreeMap<String, store::Tree>>,
+    third_party_label: &str,
+    workspace_targets: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, PackageEmit>,
+) -> Result<String, BuckError> {
     // Every copy must name a package the table has, and every workspace copy
     // an importer with a target.
     for (id, per_platform) in trees {
@@ -247,6 +306,24 @@ pub fn render(
                 .map(|(k, v)| format!("{}: {}", starlark_string(k), starlark_string(v)))
                 .collect();
             out.push_str(&format!("    bin = {{{}}},\n", rendered.join(", ")));
+        }
+        if let Some(o) = overrides.get(key.as_str()) {
+            let list = |items: &[String]| {
+                let items: Vec<String> = items.iter().map(|s| starlark_string(s)).collect();
+                format!("[{}]", items.join(", "))
+            };
+            if let Some(v) = &o.visibility {
+                out.push_str(&format!("    visibility = {},\n", list(v)));
+            }
+            if !o.labels.is_empty() {
+                out.push_str(&format!("    labels = {},\n", list(&o.labels)));
+            }
+            if let Some(dir) = &o.overlay {
+                out.push_str(&format!(
+                    "    overlay = {},\n",
+                    starlark_string(&overlay_path(key, dir))
+                ));
+            }
         }
         out.push_str(")\n");
     }
@@ -399,6 +476,73 @@ mod tests {
             .collect();
         let copies: Vec<(&str, &str)> = copies.iter().map(|(d, k)| (d.as_str(), *k)).collect();
         BTreeMap::from([(tid(".", false), everywhere(tree_of(&[], &copies)))])
+    }
+
+    fn with_overrides(key: &str, o: PackageEmit) -> String {
+        let t = one(key, entry("https://r/x.tgz", "package", &[]));
+        render_with(
+            &t,
+            &placing(&t),
+            "third-party/js",
+            &BTreeMap::new(),
+            &BTreeMap::from([(key.to_string(), o)]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_visibility_fixup_replaces_public() {
+        let out = with_overrides(
+            "ms@2.1.2",
+            PackageEmit {
+                visibility: Some(vec!["//app/...".into(), "PUBLIC".into()]),
+                ..PackageEmit::default()
+            },
+        );
+        assert!(
+            out.contains("    visibility = [\"//app/...\", \"PUBLIC\"],\n)\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn labels_are_emitted_sorted_as_given() {
+        let out = with_overrides(
+            "ms@2.1.2",
+            PackageEmit {
+                labels: vec!["zeta".into(), "alpha".into()],
+                ..PackageEmit::default()
+            },
+        );
+        assert!(
+            out.contains("    labels = [\"zeta\", \"alpha\"],\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_overlay_is_emitted_as_a_path_under_the_third_party_dir() {
+        let out = with_overrides(
+            "@scope/ms@2.1.2",
+            PackageEmit {
+                overlay: Some("files".into()),
+                ..PackageEmit::default()
+            },
+        );
+        assert!(
+            out.contains("    overlay = \"fixups/@scope/ms/files\",\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_package_without_a_fixup_renders_as_before() {
+        let t = one("ms@2.1.2", entry("https://r/x.tgz", "package", &[]));
+        let plain = render(&t, &placing(&t), "third-party/js", &BTreeMap::new()).unwrap();
+        let with = with_overrides("ms@2.1.2", PackageEmit::default());
+        assert_eq!(plain, with);
+        assert!(!plain.contains("labels ="));
+        assert!(!plain.contains("overlay"));
     }
 
     #[test]

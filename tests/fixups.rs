@@ -165,3 +165,25 @@ fn a_fixup_for_an_absent_package_warns() {
     assert!(err.contains("ghost"), "{err}");
     assert!(err.contains("pudu::fixup::unused"), "{err}");
 }
+
+#[test]
+fn visibility_labels_and_overlay_reach_the_package_target() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "ms/fixups.toml",
+        "overlay = \"files\"\nlabels = [\"zeta\", \"alpha\"]\nvisibility = [\"//app/...\"]\n",
+    );
+    fixup(&tmp, "ms/files/marker.js", "module.exports = 1;\n");
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    let ms = buck.split_once("name = \"ms@2.1.2\"").unwrap().1;
+    let ms = ms.split_once("\n)\n").unwrap().0;
+    assert!(ms.contains("    visibility = [\"//app/...\"],\n"), "{ms}");
+    assert!(ms.contains("    labels = [\"zeta\", \"alpha\"],\n"), "{ms}");
+    assert!(ms.contains("    overlay = \"fixups/ms/files\","), "{ms}");
+    // Only `ms` is touched.
+    assert_eq!(buck.matches("overlay =").count(), 1);
+    assert_eq!(buck.matches("labels =").count(), 1);
+}

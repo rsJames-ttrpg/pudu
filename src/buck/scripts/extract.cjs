@@ -1,7 +1,13 @@
 // Unpacks one npm tarball into a directory that is the package root.
 //
 //   node extract.cjs <manifest.json> <outDir>
-//   manifest: {"archive": <path to .tgz>, "bins": [<path within package>, ...]}
+//   manifest: {"archive": <path to .tgz>, "bins": [<path within package>, ...],
+//              "overlay": <directory, or null>}
+//
+// An overlay is a directory mirroring the package root. After the archive is
+// read, each of its files is written over the package at the same relative
+// path, so it replaces a packaged file or adds one. It holds regular files and
+// directories only; a symlink in it is an error.
 //
 // Modelled on pnpm's own tar reader (store/cafs/src/parseTarball.ts): no tar
 // library, no system tar. Regular files only; the first path component is
@@ -95,6 +101,29 @@ function within(entryPath) {
   return parts.join("/");
 }
 
+// Every regular file under `dir`, added to `files` by path within the package.
+// Nothing is followed: a symlink, or anything else that is not a file or a
+// directory, is refused by name.
+function readOverlay(dir, files, bins) {
+  const walk = (at, rel) => {
+    for (const name of fs.readdirSync(at).sort()) {
+      const full = path.join(at, name);
+      const within = rel === "" ? name : `${rel}/${name}`;
+      const meta = fs.lstatSync(full);
+      if (meta.isSymbolicLink()) fail(`overlay entry "${within}" is a symlink`);
+      if (meta.isDirectory()) walk(full, within);
+      else if (meta.isFile()) {
+        files.set(within, {
+          data: fs.readFileSync(full),
+          executable: (meta.mode & 0o111) !== 0 || bins.has(within),
+          entryPath: `overlay/${within}`,
+        });
+      } else fail(`overlay entry "${within}" is not a regular file or directory`);
+    }
+  };
+  walk(dir, "");
+}
+
 function normalisedBin(bin) {
   return bin.split("/").filter((p) => p !== "" && p !== ".").join("/");
 }
@@ -186,6 +215,8 @@ function main() {
       fail(`${archive}: entry "${entryPath}" has unsupported type ${name} ("${type}")`);
     }
   }
+
+  if (manifest.overlay) readOverlay(manifest.overlay, files, bins);
 
   // Resolved once, so that `out/` and `out` are the same directory and the
   // walk up from a file's directory ends at it (or at the filesystem root).

@@ -220,6 +220,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
     // config.rs permits any of those (nothing there requires relative or
     // normalized), so the guarantee that an unparseable label is never
     // emitted lives here, not in validation.
+    let package_emit = buck::emit::package_overrides(entries.keys(), &fixups);
     let generated = buck::generate(
         entries,
         &config.platforms,
@@ -230,6 +231,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
             node_toolchain: &config.buck.node_toolchain,
             toolchain_bzl: config.buck.toolchain_bzl.as_deref(),
             workspace_targets: &workspace_targets,
+            package_emit: &package_emit,
         },
     )?;
 

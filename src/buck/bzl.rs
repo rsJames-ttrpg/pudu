@@ -12,7 +12,7 @@ load("@prelude//:rules.bzl", "http_file")
 # load is a contract between a generated file and a user-editable one.
 load(":toolchains.bzl", "NodeToolchainInfo")
 
-def npm_package(name, url, sha256, size, bin = {}, visibility = None):
+def npm_package(name, url, sha256, size, bin = {}, visibility = None, labels = [], overlay = None):
     """One registry tarball: downloaded and verified by Buck, unpacked by pudu.
 
     Two targets. `<name>.tgz` is the download: `http_file` checks `sha256` and
@@ -30,6 +30,10 @@ def npm_package(name, url, sha256, size, bin = {}, visibility = None):
 
     `sha512` is not passed: Buck2 verifies sha1 or sha256 only. The lockfile's
     sha512 is verified by `pudu vendor` and recorded in packages.toml.
+
+    `labels` goes on the package target. `overlay` is a source directory
+    (`fixups/<name>/<dir>`, beside this file's `BUCK`) whose files are written
+    over the unpacked package by the same action.
     """
     http_file(
         name = name + ".tgz",
@@ -41,6 +45,8 @@ def npm_package(name, url, sha256, size, bin = {}, visibility = None):
         name = name,
         archive = ":" + name + ".tgz",
         bin = bin,
+        overlay = overlay,
+        labels = labels,
         visibility = visibility or ["PUBLIC"],
     )
 
@@ -52,8 +58,10 @@ _EXTRACT = r'''
 def _npm_package_dir_impl(ctx):
     """Runs `extract.cjs` on the archive; the output directory is the package.
 
-    The archive path and the bin paths reach the script as a JSON manifest,
-    so nothing a package supplies is ever interpolated into a command line.
+    The archive path, the bin paths and the overlay directory reach the script
+    as a JSON manifest, so nothing a package supplies is ever interpolated into
+    a command line. The overlay is an ordinary source: editing a file in it
+    changes the manifest's input and rebuilds the package.
 
     A tree takes its packages as `exec_dep`s: a package's content does not
     depend on the configuration, so every tree reaches it in the execution
@@ -66,7 +74,11 @@ def _npm_package_dir_impl(ctx):
     extractor = ctx.actions.write("extract.cjs", _EXTRACT)
     manifest = ctx.actions.write_json(
         "extract_manifest.json",
-        {"archive": ctx.attrs.archive[DefaultInfo].default_outputs[0], "bins": sorted(ctx.attrs.bin.values())},
+        {
+            "archive": ctx.attrs.archive[DefaultInfo].default_outputs[0],
+            "bins": sorted(ctx.attrs.bin.values()),
+            "overlay": ctx.attrs.overlay,
+        },
         with_inputs = True,
     )
     node = ctx.attrs._node_toolchain[NodeToolchainInfo].node
@@ -87,6 +99,8 @@ _npm_package_dir = rule(
     attrs = {
         "archive": attrs.exec_dep(),
         "bin": attrs.dict(attrs.string(), attrs.string(), default = {}),
+        "labels": attrs.list(attrs.string(), default = []),
+        "overlay": attrs.option(attrs.source(allow_directory = True), default = None),
         "_node_toolchain": attrs.toolchain_dep(default = "toolchains//:node"),
     },
 )
@@ -453,7 +467,7 @@ mod tests {
         let attrs = s.split_once("_npm_package_dir = rule(").unwrap().1;
         let attrs = attrs.split_once("\n)\n").unwrap().0;
         assert!(attrs.contains("\"archive\": attrs.exec_dep(),"));
-        assert!(s.contains("{\"archive\": ctx.attrs.archive[DefaultInfo].default_outputs[0],"));
+        assert!(s.contains("\"archive\": ctx.attrs.archive[DefaultInfo].default_outputs[0],"));
     }
 
     /// A tree's npm packages are execution dependencies; workspace packages are not.
@@ -515,7 +529,7 @@ mod tests {
     fn there_is_no_root_sub_target_or_root_parameter() {
         let s = render("toolchains//:node", None);
         assert!(
-            s.contains("def npm_package(name, url, sha256, size, bin = {}, visibility = None):")
+            s.contains("def npm_package(name, url, sha256, size, bin = {}, visibility = None, labels = [], overlay = None):")
         );
         assert!(!s.contains("\"root\""));
     }
