@@ -97,6 +97,13 @@ pub enum CliError {
     #[diagnostic(code(pudu::fixup::invalid))]
     FixupsInvalid { count: usize },
 
+    #[error("the lockfile has no package named {name}")]
+    #[diagnostic(
+        code(pudu::fixup::no_such_package),
+        help("workspace packages are not fixup targets")
+    )]
+    PackageNotInLockfile { name: String },
+
     #[error("cannot change directory to {path}")]
     #[diagnostic(
         code(pudu::usage::bad_directory),
@@ -127,7 +134,8 @@ impl CliError {
             CliError::ConfigExists { .. } | CliError::BadDirectory { .. } => ExitCode::Usage,
             CliError::ConfigUnreadable { .. }
             | CliError::ConfigInvalid { .. }
-            | CliError::FixupsInvalid { .. } => ExitCode::InputInvalid,
+            | CliError::FixupsInvalid { .. }
+            | CliError::PackageNotInLockfile { .. } => ExitCode::InputInvalid,
         }
     }
 }

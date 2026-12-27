@@ -228,3 +228,114 @@ fn visibility_labels_and_overlay_reach_the_package_target() {
     assert_eq!(buck.matches("overlay =").count(), 1);
     assert_eq!(buck.matches("labels =").count(), 1);
 }
+
+// --- `pudu fixups show` -----------------------------------------------------
+
+fn show(dir: &Path, pkg: &str) -> std::process::Output {
+    common::pudu(dir)
+        .args(["fixups", "show", pkg])
+        .output()
+        .unwrap()
+}
+
+fn stdout_of(out: &std::process::Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+#[test]
+fn show_prints_one_block_when_platforms_agree() {
+    let tmp = fixture();
+    fixup(&tmp, "debug/fixups.toml", "labels = [\"x\"]\n");
+    let out = show(tmp.path(), "debug");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "# debug@4.3.4\nlabels = [\"x\"]\n");
+}
+
+#[test]
+fn show_splits_by_platform_when_they_differ() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "debug/fixups.toml",
+        "labels = [\"x\"]\n\n[\"cfg(target_env = \\\"musl\\\")\"]\nomit_deps = [\"ms\"]\n",
+    );
+    let out = show(tmp.path(), "debug");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_of(&out),
+        "# debug@4.3.4 on linux-x64-gnu\nlabels = [\"x\"]\n\n\
+         # debug@4.3.4 on linux-x64-musl\nomit_deps = [\"ms\"]\nlabels = [\"x\"]\n"
+    );
+}
+
+#[test]
+fn show_prints_each_version() {
+    let fixture_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lock/hoist-collide");
+    let tmp = common::scratch_with_config(&fixture_dir);
+    std::fs::write(
+        tmp.path().join("pudu.toml"),
+        "lockfile_path = \"pnpm-lock.yaml\"\n[platforms.linux]\nos = \"linux\"\ncpu = \"x64\"\n",
+    )
+    .unwrap();
+    let p = tmp.path().join("third-party/js/fixups/ansi-styles");
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::write(
+        p.join("fixups.toml"),
+        "labels = [\"a\"]\n\n[\"cfg(version = \\\">=4\\\")\"]\nlabels = [\"b\"]\n",
+    )
+    .unwrap();
+    let out = show(tmp.path(), "ansi-styles");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_of(&out),
+        "# ansi-styles@3.2.1\nlabels = [\"a\"]\n\n# ansi-styles@4.3.0\nlabels = [\"a\", \"b\"]\n"
+    );
+}
+
+#[test]
+fn show_without_a_fixup_says_so() {
+    let tmp = fixture();
+    let out = show(tmp.path(), "ms");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "# no fixup for ms\n");
+}
+
+#[test]
+fn show_for_a_package_not_in_the_lockfile_is_an_error() {
+    let tmp = fixture();
+    let out = show(tmp.path(), "no-such-pkg");
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        stderr_of(&out).contains("no-such-pkg"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(stdout_of(&out), "");
+}
+
+#[test]
+fn show_reports_fixup_errors() {
+    let tmp = fixture();
+    fixup(&tmp, "debug/fixups.toml", "nonsense = 1\n");
+    let out = show(tmp.path(), "debug");
+    assert_eq!(out.status.code(), Some(3));
+    assert!(stderr_of(&out).contains("nonsense"), "{}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "");
+}
+
+#[test]
+fn show_with_an_empty_fixup_prints_just_the_header() {
+    let tmp = fixture();
+    fixup(&tmp, "debug/fixups.toml", "");
+    let out = show(tmp.path(), "debug");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "# debug@4.3.4\n");
+}
+
+#[test]
+fn other_fixups_subcommands_stay_unimplemented() {
+    let tmp = fixture();
+    let out = common::pudu(tmp.path()).arg("fixups").output().unwrap();
+    assert_eq!(out.status.code(), Some(4));
+}
