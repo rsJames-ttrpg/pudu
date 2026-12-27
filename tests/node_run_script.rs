@@ -51,6 +51,10 @@ switch (cmd) {
     put(a[1], require(p) + " " + p);
     break;
   }
+  case "write-in-pkg": put(path.join(__dirname, a[0]), a[1]); break;
+  case "append-self": fs.appendFileSync(__filename, "\n"); break;
+  case "remove-in-pkg": fs.rmSync(path.join(__dirname, a[0])); break;
+  case "link-in-pkg": fs.symlinkSync(a[1], path.join(__dirname, a[0])); break;
   default: throw new Error("unknown command " + cmd);
 }
 "#;
@@ -707,4 +711,110 @@ fn a_non_node_bin_that_is_not_executable_fails() {
         |tree| add_bin(tree, "shy", b"#!/bin/sh\ntrue\n", 0o644),
     );
     run.assert_failed_naming(&["shy", "not executable"]);
+}
+
+const PKG: &str = ".pnpm/tool@1.0.0/node_modules/tool";
+
+#[test]
+fn a_step_that_creates_a_file_in_a_package_fails_and_the_file_is_removed() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "write-in-pkg", ".cache/x", "1"]]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&[
+        "wrote into the node_modules tree",
+        &format!("created   {PKG}/.cache"),
+        "The created entries have been removed.",
+        "Code generators",
+    ]);
+    assert!(!run.stderr().contains("buck2 clean"), "{}", run.stderr());
+    assert!(!run.stderr().contains(".cache/x"), "{}", run.stderr());
+    assert!(!run.tree().join(PKG).join(".cache").exists());
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn a_step_that_modifies_a_tree_file_fails_as_damaged() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "append-self"]]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&[&format!("modified  {PKG}/cli.js"), "buck2 clean"]);
+    assert!(
+        !run.stderr()
+            .contains("The created entries have been removed."),
+        "{}",
+        run.stderr()
+    );
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn a_step_that_removes_a_tree_file_fails_as_damaged() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "remove-in-pkg", "package.json"]]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&[&format!("removed   {PKG}/package.json"), "buck2 clean"]);
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn a_created_symlink_is_reported_and_removed() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "link-in-pkg", "stray", "../dep"]]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&[&format!("created   {PKG}/stray")]);
+    assert!(
+        std::fs::symlink_metadata(run.tree().join(PKG).join("stray")).is_err(),
+        "the link is still there"
+    );
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn a_failing_step_after_a_write_reports_both() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "write-in-pkg", "a", "1"], ["tool", "fail"]]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&["exited with status 3", &format!("created   {PKG}/a")]);
+    let err = run.stderr();
+    assert!(
+        err.find("exited with status 3") < err.find("wrote into"),
+        "{err}"
+    );
+    assert!(!run.tree().join(PKG).join("a").exists());
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn more_than_ten_entries_are_summarised() {
+    let steps: Vec<Value> = (1..=12)
+        .map(|i| json!(["tool", "write-in-pkg", format!("f{i:02}"), "1"]))
+        .collect();
+    let run = node_run(Spec {
+        steps: Value::Array(steps),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&["  … and 2 more"]);
+    assert_eq!(run.stderr().matches("created   ").count(), 10);
+    for i in 1..=12 {
+        assert!(!run.tree().join(PKG).join(format!("f{i:02}")).exists());
+    }
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn a_new_top_level_node_modules_entry_is_not_a_tree_write() {
+    let run = node_run(Spec {
+        steps: json!([
+            ["tool", "write", "node_modules/.cache/x", "c"],
+            ["tool", "copy", "node_modules/.cache/x", "out/x"],
+        ]),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    assert_eq!(run.read("x"), "c+copied");
 }

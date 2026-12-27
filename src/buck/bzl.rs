@@ -279,7 +279,10 @@ def _node_run_impl(ctx):
     The steps run in a scratch directory inside the action: the sources
     copied in at their package-relative paths, and a `node_modules` that is a
     real directory of links to the tree's top-level entries. A tool that
-    writes `node_modules/.cache` writes into scratch; the tree is untouched.
+    creates a top-level entry, such as `node_modules/.cache`, writes into
+    scratch. Any other write into the tree (into a package, say) is detected
+    afterwards and fails the action: created entries are removed, and the
+    message names what changed.
     Steps, environment and paths travel as a JSON manifest, and each step is
     run by the toolchain's Node with no shell.
     """
