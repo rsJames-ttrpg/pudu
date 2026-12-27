@@ -309,12 +309,19 @@ fn expected_links(
 
     // Surviving edges, and the bins of what they point at.
     for key in &reachable {
-        let tn = &graph.nodes[key].target_name;
+        let (tn, name) = (&graph.nodes[key].target_name, &graph.nodes[key].name);
         for e in &graph.nodes[key].edges {
             if !walks(kinds, e.kind) || !nodes.contains(&e.target) {
                 continue;
             }
-            let dest = format!(".pnpm/{tn}/node_modules/{}", e.link_name);
+            // A dependency named like the package itself is linked inside
+            // the package's own `node_modules/`, as pnpm does; beside it is
+            // the package's own directory.
+            let dest = if &e.link_name == name {
+                format!(".pnpm/{tn}/node_modules/{name}/node_modules/{name}")
+            } else {
+                format!(".pnpm/{tn}/node_modules/{}", e.link_name)
+            };
             lands_at.insert(dest.clone(), store_dir(graph, &e.target));
             add("sibling", dest);
             for bin in bins_of_node(bins, &graph.nodes[&e.target]) {

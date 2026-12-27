@@ -341,11 +341,20 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
             if !nodes.contains(&edge.target) {
                 continue;
             }
-            let dest = format!(".pnpm/{}/node_modules/{}", target_name(key), edge.link_name);
+            // A dependency named like the package itself cannot sit beside
+            // it, where the package's own directory is; pnpm links it inside
+            // the package's own `node_modules/` instead (`linkAllPkgs`'
+            // `selfDep`, pnpm 10.21.0).
+            let within = if edge.link_name == node.name {
+                format!("{0}/node_modules/{0}", node.name)
+            } else {
+                edge.link_name.clone()
+            };
+            let dest = format!(".pnpm/{}/node_modules/{within}", target_name(key));
             // From the link's own directory, climb to `.pnpm/`: two levels
             // for the `<tn>/node_modules/` pair, plus one more for each
-            // extra segment the link name itself occupies.
-            let climb = 2 + segments(&edge.link_name) - 1;
+            // segment of the path below it but the link's own name.
+            let climb = 2 + segments(&within) - 1;
             tree.links.insert(
                 dest,
                 format!(
@@ -1027,6 +1036,67 @@ snapshots:
                 &"../../../@jridgewell+set-array@1.2.1/node_modules/@jridgewell/set-array"
                     .to_string()
             )
+        );
+    }
+
+    /// `a@2.0.0` depends on `a@1.0.0` under its own name. Beside the package
+    /// is where `a@2.0.0`'s own copy sits, so pnpm links the dependency one
+    /// level in, under the package's own `node_modules/` (pnpm 10.21.0,
+    /// `linkAllPkgs`' `selfDep`).
+    #[test]
+    fn a_self_named_dependency_is_linked_inside_the_package_not_beside_it() {
+        let graph = graph_of(
+            &[("a", "2.0.0")],
+            &[("a@2.0.0", &[("a", "1.0.0")]), ("a@1.0.0", &[])],
+        );
+        let t = build_tree(&graph, &all_nodes(&graph), &entries(&[]), ".");
+        assert!(
+            !t.links.contains_key(".pnpm/a@2.0.0/node_modules/a"),
+            "that path is a@2.0.0's own copy: {:?}",
+            t.links
+        );
+        assert!(t.copies.contains_key(".pnpm/a@2.0.0/node_modules/a"));
+        // The link's directory is `.pnpm/a@2.0.0/node_modules/a/node_modules/`,
+        // four levels below `.pnpm/`.
+        assert_eq!(
+            t.links.get(".pnpm/a@2.0.0/node_modules/a/node_modules/a"),
+            Some(&"../../../../a@1.0.0/node_modules/a".to_string())
+        );
+    }
+
+    /// The same for `@s/a`: its name occupies two segments, at both the
+    /// package and the link, so the link's directory is six levels below
+    /// `.pnpm/`.
+    #[test]
+    fn a_scoped_self_named_dependency_climbs_the_extra_levels() {
+        let graph = graph_of(
+            &[("@s/a", "2.0.0")],
+            &[("@s/a@2.0.0", &[("@s/a", "1.0.0")]), ("@s/a@1.0.0", &[])],
+        );
+        let t = build_tree(&graph, &all_nodes(&graph), &entries(&[]), ".");
+        assert!(!t.links.contains_key(".pnpm/@s+a@2.0.0/node_modules/@s/a"));
+        assert_eq!(
+            t.links
+                .get(".pnpm/@s+a@2.0.0/node_modules/@s/a/node_modules/@s/a"),
+            Some(&"../../../../../../@s+a@1.0.0/node_modules/@s/a".to_string())
+        );
+    }
+
+    /// A self-named dependency that is not installed gets no inner link,
+    /// as a pruned sibling gets no sibling link.
+    #[test]
+    fn a_pruned_self_named_dependency_gets_no_inner_link() {
+        let graph = graph_of(
+            &[("a", "2.0.0")],
+            &[("a@2.0.0", &[("a", "1.0.0")]), ("a@1.0.0", &[])],
+        );
+        let nodes: BTreeSet<String> = ["a@2.0.0".to_string()].into();
+        let t = build_tree(&graph, &nodes, &entries(&[]), ".");
+        assert!(t.copies.contains_key(".pnpm/a@2.0.0/node_modules/a"));
+        assert!(
+            !t.links.keys().any(|k| k.starts_with(".pnpm/")),
+            "a link to a pruned package would dangle: {:?}",
+            t.links
         );
     }
 
