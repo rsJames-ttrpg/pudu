@@ -11,14 +11,7 @@ use crate::tarball::contained_path;
 
 /// Keys that are planned but not acted on yet; rejected so a fixup never
 /// silently does nothing.
-const RESERVED: &[&str] = &[
-    "extra_deps",
-    "replace_deps",
-    "runtime_env",
-    "prefer_tarball",
-    "scripts",
-    "replace_community",
-];
+const RESERVED: &[&str] = &["prefer_tarball", "scripts", "replace_community"];
 
 /// A problem found in one fixup file. The loader attaches the file path to
 /// make a [`crate::error::FixupError`].
@@ -66,6 +59,12 @@ pub enum FixupProblem {
         key: String,
         expected: &'static str,
     },
+    /// A `runtime_env` name that is not `[A-Za-z_][A-Za-z0-9_]*`.
+    BadEnvName {
+        name: String,
+    },
+    /// `replace_deps`, which `replace_with` supersedes.
+    ReplaceDeps,
 }
 
 /// The fields a fixup can set. Empty / `None` means "not set".
@@ -77,6 +76,9 @@ pub struct Fields {
     pub overlay: Option<String>,
     pub visibility: Vec<String>,
     pub labels: Vec<String>,
+    pub replace_with: Option<String>,
+    pub runtime_env: Option<BTreeMap<String, String>>,
+    pub extra_deps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -143,6 +145,24 @@ impl Fields {
         if !self.labels.is_empty() {
             put("labels", list(&self.labels));
         }
+        if let Some(label) = &self.replace_with {
+            put("replace_with", quote(label));
+        }
+        if let Some(env) = &self.runtime_env {
+            let entries: Vec<String> = env
+                .iter()
+                .map(|(k, v)| format!("{} = {}", key(k), quote(v)))
+                .collect();
+            let body = if entries.is_empty() {
+                "{}".to_string()
+            } else {
+                format!("{{ {} }}", entries.join(", "))
+            };
+            put("runtime_env", body);
+        }
+        if !self.extra_deps.is_empty() {
+            put("extra_deps", list(&self.extra_deps));
+        }
         out
     }
 
@@ -159,6 +179,13 @@ impl Fields {
         union(&mut self.exclude_platforms, &other.exclude_platforms);
         union(&mut self.visibility, &other.visibility);
         union(&mut self.labels, &other.labels);
+        union(&mut self.extra_deps, &other.extra_deps);
+        if other.runtime_env.is_some() {
+            self.runtime_env = other.runtime_env.clone();
+        }
+        if other.replace_with.is_some() {
+            self.replace_with = other.replace_with.clone();
+        }
         if other.bin.is_some() {
             self.bin = other.bin.clone();
         }
@@ -228,12 +255,36 @@ fn normalise_bin(
     out
 }
 
+/// `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_env_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Check each `runtime_env` name and value.
+fn check_env(env: &BTreeMap<String, String>, problems: &mut Vec<FixupProblem>) {
+    for name in env.keys().filter(|n| !is_env_name(n)) {
+        problems.push(FixupProblem::BadEnvName { name: name.clone() });
+    }
+    if env.values().any(|v| has_control(v)) {
+        problems.push(FixupProblem::ControlCharacter {
+            key: "runtime_env".to_string(),
+        });
+    }
+}
+
 /// Parse one table of fields. `section` is the predicate of a section, or
 /// `None` for the top level.
 fn fields(table: &Table, section: Option<&Predicate>, problems: &mut Vec<FixupProblem>) -> Fields {
     let mut f = Fields::default();
     for (k, v) in table {
-        let package_wide = matches!(k.as_str(), "bin" | "overlay" | "visibility" | "labels");
+        let package_wide = matches!(
+            k.as_str(),
+            "bin" | "overlay" | "visibility" | "labels" | "replace_with"
+        );
         if package_wide && section.is_some_and(Predicate::mentions_platform) {
             problems.push(FixupProblem::PlatformVaryingField {
                 field: k.clone(),
@@ -277,6 +328,37 @@ fn fields(table: &Table, section: Option<&Predicate>, problems: &mut Vec<FixupPr
                     }),
                 }
             }
+            "extra_deps" => f.extra_deps = string_list(k, v, problems),
+            "replace_with" => match v.as_str() {
+                Some(s) => {
+                    if has_control(s) {
+                        problems.push(FixupProblem::ControlCharacter { key: k.clone() });
+                    }
+                    f.replace_with = Some(s.to_string());
+                }
+                None => problems.push(FixupProblem::WrongType {
+                    key: k.clone(),
+                    expected: "a string",
+                }),
+            },
+            "runtime_env" => {
+                let map = v.as_table().and_then(|t| {
+                    t.iter()
+                        .map(|(n, p)| p.as_str().map(|p| (n.clone(), p.to_string())))
+                        .collect::<Option<BTreeMap<_, _>>>()
+                });
+                match map {
+                    Some(m) => {
+                        check_env(&m, problems);
+                        f.runtime_env = Some(m);
+                    }
+                    None => problems.push(FixupProblem::WrongType {
+                        key: k.clone(),
+                        expected: "a table of strings",
+                    }),
+                }
+            }
+            "replace_deps" => problems.push(FixupProblem::ReplaceDeps),
             r if RESERVED.contains(&r) => {
                 problems.push(FixupProblem::NotSupportedYet { key: k.clone() })
             }
@@ -352,6 +434,17 @@ impl FixupFile {
         } else {
             Err(problems)
         }
+    }
+
+    /// The `replace_with` label in force for `version`: the last matching
+    /// section's, else the top level's.
+    pub fn replace_with(&self, version: &str) -> Option<&str> {
+        self.sections
+            .iter()
+            .rev()
+            .filter(|(pred, _)| pred.eval(version, None))
+            .find_map(|(_, f)| f.replace_with.as_deref())
+            .or(self.top.replace_with.as_deref())
     }
 
     /// The top level, then each matching section in file order.
@@ -455,7 +548,7 @@ bin = { tool = "bin/tool.js" }
                 vec![FixupProblem::NotSupportedYet { key: k.to_string() }]
             );
         }
-        assert_eq!(RESERVED.len(), 6);
+        assert_eq!(RESERVED.len(), 3);
     }
 
     #[test]
@@ -558,6 +651,7 @@ bin = { tool = "bin/tool.js" }
             ])),
             omit_deps: s(&["d"]),
             exclude_platforms: vec![],
+            ..Fields::default()
         };
         assert_eq!(
             f.to_toml(),
@@ -695,6 +789,128 @@ bin = { tool = "bin/tool.js" }
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn the_three_target_keys_parse() {
+        let f = FixupFile::parse(
+            "replace_with = \"//t:b\"\nruntime_env = { A = \"$(location //c:l)\", _b1 = \"x\" }\nextra_deps = [\"//c:l\", \"x//d:e\"]\n",
+        )
+        .unwrap();
+        assert_eq!(f.top.replace_with.as_deref(), Some("//t:b"));
+        let env = f.top.runtime_env.unwrap();
+        assert_eq!(env["A"], "$(location //c:l)");
+        assert_eq!(env["_b1"], "x");
+        assert_eq!(f.top.extra_deps, s(&["//c:l", "x//d:e"]));
+        assert!(FixupFile::parse("replace_with = 1\n").is_err());
+        assert!(FixupFile::parse("runtime_env = [\"a\"]\n").is_err());
+        assert!(FixupFile::parse("runtime_env = { A = 1 }\n").is_err());
+    }
+
+    #[test]
+    fn replace_with_in_a_platform_section_is_an_error() {
+        assert_eq!(
+            problems("['cfg(target_os = \"linux\")']\nreplace_with = \"//a:b\"\n"),
+            vec![FixupProblem::PlatformVaryingField {
+                field: "replace_with".into(),
+                predicate: "target_os = \"linux\"".into()
+            }]
+        );
+        let f = FixupFile::parse("['cfg(version = \"1\")']\nreplace_with = \"//a:b\"\n").unwrap();
+        assert_eq!(f.replace_with("1.0.0"), Some("//a:b"));
+        assert_eq!(f.replace_with("2.0.0"), None);
+    }
+
+    #[test]
+    fn runtime_env_and_extra_deps_may_vary_by_platform() {
+        let f = FixupFile::parse(
+            "['cfg(target_os = \"linux\")']\nruntime_env = { A = \"1\" }\nextra_deps = [\"//a:b\"]\n",
+        )
+        .unwrap();
+        let e = f.effective("1.0.0", Some(&linux()));
+        assert_eq!(e.runtime_env.unwrap()["A"], "1");
+        assert_eq!(e.extra_deps, s(&["//a:b"]));
+        assert_eq!(f.effective("1.0.0", None), Fields::default());
+    }
+
+    #[test]
+    fn runtime_env_is_replaced_whole_by_a_later_section() {
+        let f = FixupFile::parse(
+            "runtime_env = { A = \"1\", B = \"2\" }\n\
+             ['cfg(version = \"*\")']\nruntime_env = { C = \"3\" }\n",
+        )
+        .unwrap();
+        let env = f.effective("1.0.0", None).runtime_env.unwrap();
+        assert_eq!(env.keys().collect::<Vec<_>>(), vec!["C"]);
+    }
+
+    #[test]
+    fn extra_deps_union_in_first_occurrence_order() {
+        let f = FixupFile::parse(
+            "extra_deps = [\"//b:b\", \"//a:a\"]\n\
+             ['cfg(version = \"*\")']\nextra_deps = [\"//a:a\", \"//c:c\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            f.effective("1.0.0", None).extra_deps,
+            s(&["//b:b", "//a:a", "//c:c"])
+        );
+    }
+
+    #[test]
+    fn replace_deps_is_an_error_naming_replace_with() {
+        assert_eq!(
+            problems("replace_deps = {}\n"),
+            vec![FixupProblem::ReplaceDeps]
+        );
+    }
+
+    #[test]
+    fn a_bad_env_name_is_an_error() {
+        for name in ["\"1X\"", "\"A-B\"", "\"\""] {
+            let e = problems(&format!("runtime_env = {{ {name} = \"v\" }}\n"));
+            assert!(
+                matches!(&e[..], [FixupProblem::BadEnvName { .. }]),
+                "{name}: {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_control_character_in_an_env_value_is_an_error() {
+        assert_eq!(
+            problems("runtime_env = { A = \"a\\nb\" }\n"),
+            vec![FixupProblem::ControlCharacter {
+                key: "runtime_env".into()
+            }]
+        );
+        assert_eq!(
+            problems("replace_with = \"//a\\n:b\"\n"),
+            vec![FixupProblem::ControlCharacter {
+                key: "replace_with".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn to_toml_prints_the_target_keys_after_labels() {
+        let f = Fields {
+            labels: s(&["l"]),
+            replace_with: Some("//a:b".into()),
+            runtime_env: Some(BTreeMap::from([
+                ("Z".to_string(), "z".to_string()),
+                ("A".to_string(), "$(location //c:d)".to_string()),
+            ])),
+            extra_deps: s(&["//c:d"]),
+            ..Fields::default()
+        };
+        assert_eq!(
+            f.to_toml(),
+            "labels = [\"l\"]\n\
+             replace_with = \"//a:b\"\n\
+             runtime_env = { A = \"$(location //c:d)\", Z = \"z\" }\n\
+             extra_deps = [\"//c:d\"]\n"
+        );
     }
 
     #[test]

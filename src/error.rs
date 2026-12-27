@@ -373,7 +373,10 @@ pub enum FixupError {
     #[error("fixup file {} has an unknown key `{key}`{}", path.display(), in_section(section))]
     #[diagnostic(
         code(pudu::fixup::unknown_key),
-        help("known keys: omit_deps, exclude_platforms, bin, overlay, visibility, labels")
+        help(
+            "known keys: omit_deps, exclude_platforms, bin, overlay, visibility, labels, \
+             replace_with, runtime_env, extra_deps"
+        )
     )]
     UnknownKey {
         path: PathBuf,
@@ -424,6 +427,49 @@ pub enum FixupError {
     #[error("fixup file {}: `{key}` is not supported yet", path.display())]
     #[diagnostic(code(pudu::fixup::not_supported_yet))]
     NotSupportedYet { path: PathBuf, key: String },
+
+    #[error(
+        "fixup file {}: `replace_deps` is not supported; set `replace_with` in the fixup of the package to replace",
+        path.display()
+    )]
+    #[diagnostic(code(pudu::fixup::replace_deps))]
+    ReplaceDeps { path: PathBuf },
+
+    #[error(
+        "fixup file {}: `runtime_env` name `{name}` is not a valid environment variable name",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::bad_env_name),
+        help("use letters, digits and `_`, not starting with a digit")
+    )]
+    BadEnvName { path: PathBuf, name: String },
+
+    #[error("fixup file {}: `{key}` entry `{entry}` is not a Buck target label", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::bad_label),
+        help("use a single target such as `//pkg:name` or `cell//pkg:name`")
+    )]
+    BadLabel {
+        path: PathBuf,
+        key: String,
+        entry: String,
+    },
+
+    #[error(
+        "fixup file {}: `replace_with` and {fields} are both in force for `{package}@{version}`",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::replace_with_conflict),
+        help("those keys describe the generated package target, which `replace_with` removes")
+    )]
+    ReplaceWithConflict {
+        path: PathBuf,
+        package: String,
+        version: String,
+        fields: String,
+    },
 
     #[error("fixup file {}: bad cfg predicate `{predicate}`: {reason}", path.display())]
     #[diagnostic(code(pudu::fixup::bad_predicate))]
@@ -565,6 +611,8 @@ impl FixupError {
                 field,
                 predicate,
             },
+            P::BadEnvName { name } => Self::BadEnvName { path, name },
+            P::ReplaceDeps => Self::ReplaceDeps { path },
             P::WrongType { key, expected } => Self::WrongType {
                 path,
                 key,

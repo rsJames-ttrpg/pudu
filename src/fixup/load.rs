@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::schema::{Fields, FixupFile};
-use crate::config::{Config, Platform, is_visibility_pattern};
+use crate::config::{Config, Platform, is_buck_label, is_visibility_pattern};
 use crate::error::{FixupError, FixupWarning};
 use crate::lock::Graph;
 use crate::lock::snapshot_key::SnapshotKey;
@@ -71,6 +71,7 @@ impl FixupSet {
                 }
             };
             validate(&path, &dir, &file, config, &mut errors);
+            check_replace_with(&path, &name, &file, graph, &mut errors);
 
             let versions: Vec<&crate::lock::graph::Node> = graph
                 .nodes
@@ -109,6 +110,16 @@ impl FixupSet {
 
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
+    }
+
+    /// The `replace_with` label in force for this snapshot key's version;
+    /// `None` for a workspace package or one without the key.
+    pub fn replaced(&self, snapshot_key: &str) -> Option<&str> {
+        if self.workspace_keys.contains(snapshot_key) {
+            return None;
+        }
+        let key = SnapshotKey::parse(snapshot_key).ok()?;
+        self.files.get(&key.name)?.file.replace_with(&key.version)
     }
 
     /// The merged fixup for one snapshot key on one platform. A package with
@@ -299,6 +310,7 @@ fn validate(
 ) {
     let mut bad_platforms: Vec<&str> = Vec::new();
     let mut bad_visibility: Vec<&str> = Vec::new();
+    let mut bad_labels: Vec<(&str, &str)> = Vec::new();
     for f in all_fields(file) {
         for p in &f.exclude_platforms {
             if !config.platforms.contains_key(p) && !bad_platforms.contains(&p.as_str()) {
@@ -324,6 +336,21 @@ fn validate(
                 });
             }
         }
+        for (key, entries) in [
+            ("replace_with", f.replace_with.as_slice()),
+            ("extra_deps", f.extra_deps.as_slice()),
+        ] {
+            for e in entries {
+                if !is_buck_label(e) && !bad_labels.contains(&(key, e.as_str())) {
+                    bad_labels.push((key, e.as_str()));
+                    errors.push(FixupError::BadLabel {
+                        path: path.to_path_buf(),
+                        key: key.to_string(),
+                        entry: e.clone(),
+                    });
+                }
+            }
+        }
         if let Some(overlay) = &f.overlay
             && let Err(reason) = check_overlay(dir, overlay)
         {
@@ -331,6 +358,47 @@ fn validate(
                 path: path.to_path_buf(),
                 overlay: overlay.clone(),
                 reason,
+            });
+        }
+    }
+}
+
+/// `replace_with` removes the generated package target, so it cannot meet the
+/// fields that describe it for a version the lockfile has.
+fn check_replace_with(
+    path: &Path,
+    name: &str,
+    file: &FixupFile,
+    graph: &Graph,
+    errors: &mut Vec<FixupError>,
+) {
+    let versions: BTreeSet<&str> = graph
+        .nodes
+        .values()
+        .filter(|n| n.name == name && n.workspace.is_none())
+        .map(|n| n.version.as_str())
+        .collect();
+    for version in versions {
+        let eff = file.effective(version, None);
+        if eff.replace_with.is_none() {
+            continue;
+        }
+        let mut fields = Vec::new();
+        if eff.overlay.is_some() {
+            fields.push("`overlay`");
+        }
+        if !eff.visibility.is_empty() {
+            fields.push("`visibility`");
+        }
+        if !eff.labels.is_empty() {
+            fields.push("`labels`");
+        }
+        if !fields.is_empty() {
+            errors.push(FixupError::ReplaceWithConflict {
+                path: path.to_path_buf(),
+                package: name.to_string(),
+                version: version.to_string(),
+                fields: fields.join(", "),
             });
         }
     }
@@ -521,7 +589,7 @@ cpu = "arm64"
     fn errors_from_two_files_arrive_together_with_their_paths() {
         let tmp = tempfile::tempdir().unwrap();
         write(tmp.path(), "fixups/a/fixups.toml", "bogus = 1\n");
-        write(tmp.path(), "fixups/b/fixups.toml", "extra_deps = []\n");
+        write(tmp.path(), "fixups/b/fixups.toml", "scripts = {}\n");
         let errs = load(tmp.path()).unwrap_err();
         assert_eq!(errs.len(), 2, "{errs:?}");
         let paths: Vec<_> =
@@ -662,6 +730,102 @@ cpu = "arm64"
             matches!(&errs[..], [FixupError::BadVisibility { entry, .. }] if entry == "nonsense"),
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn a_label_that_is_not_a_buck_label_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_with = \"nope\"\nextra_deps = [\"//ok:t\", \"bad\", \"//no-target\"]\n",
+        );
+        let errs = load(tmp.path()).unwrap_err();
+        let bad: Vec<_> = errs
+            .iter()
+            .map(|e| match e {
+                FixupError::BadLabel { key, entry, .. } => (key.as_str(), entry.as_str()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            bad,
+            [
+                ("replace_with", "nope"),
+                ("extra_deps", "bad"),
+                ("extra_deps", "//no-target")
+            ]
+        );
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_with = \"cell//p:t\"\nextra_deps = [\"//ok:t\"]\n",
+        );
+        assert!(load(tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn replace_with_and_a_package_target_field_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fixups/a/overlay/x.js", "1");
+        for body in [
+            "overlay = \"overlay\"",
+            "visibility = [\"PUBLIC\"]",
+            "labels = [\"l\"]",
+        ] {
+            // Both at the top level.
+            write(
+                tmp.path(),
+                "fixups/a/fixups.toml",
+                &format!("replace_with = \"//t:b\"\n{body}\n"),
+            );
+            let errs = load(tmp.path()).unwrap_err();
+            assert!(
+                matches!(&errs[..], [FixupError::ReplaceWithConflict { version, .. }] if version == "1.0.0"),
+                "{body}: {errs:?}"
+            );
+            // One at the top, the other in a section matching the version.
+            write(
+                tmp.path(),
+                "fixups/a/fixups.toml",
+                &format!("{body}\n['cfg(version = \"^1\")']\nreplace_with = \"//t:b\"\n"),
+            );
+            let errs = load(tmp.path()).unwrap_err();
+            assert!(
+                matches!(&errs[..], [FixupError::ReplaceWithConflict { .. }]),
+                "{body}: {errs:?}"
+            );
+            // Sections that never match the same version are fine.
+            write(
+                tmp.path(),
+                "fixups/a/fixups.toml",
+                &format!(
+                    "['cfg(version = \"^1\")']\nreplace_with = \"//t:b\"\n\
+                     ['cfg(version = \"^2\")']\n{body}\n"
+                ),
+            );
+            assert!(load(tmp.path()).is_ok(), "{body}");
+        }
+    }
+
+    #[test]
+    fn replaced_is_none_for_a_workspace_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/w/fixups.toml",
+            "replace_with = \"//t:w\"\n",
+        );
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_with = \"//t:a\"\n",
+        );
+        let (set, _) = FixupSet::load(tmp.path(), &config(), &graph_with_workspace_w()).unwrap();
+        assert_eq!(set.replaced("w@1.0.0"), None);
+        assert_eq!(set.replaced("a@1.0.0"), Some("//t:a"));
+        assert_eq!(set.replaced("b@1.0.0"), None);
+        assert_eq!(FixupSet::default().replaced("a@1.0.0"), None);
     }
 
     #[test]
