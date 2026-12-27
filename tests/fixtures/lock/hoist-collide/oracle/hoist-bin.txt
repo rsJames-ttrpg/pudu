@@ -1,0 +1,2 @@
+cake	coffeescript@1.12.7/node_modules/coffeescript/bin/cake
+coffee	coffeescript@1.12.7/node_modules/coffeescript/bin/coffee

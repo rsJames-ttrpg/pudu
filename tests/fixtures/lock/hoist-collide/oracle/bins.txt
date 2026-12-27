@@ -1,0 +1,4 @@
+coffee-script@1.12.7	cake	bin/cake
+coffee-script@1.12.7	coffee	bin/coffee
+coffeescript@1.12.7	cake	bin/cake
+coffeescript@1.12.7	coffee	bin/coffee
