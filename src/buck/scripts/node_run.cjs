@@ -265,7 +265,16 @@ try {
   const PATH = [path.join(nodeModules, ".bin"), path.dirname(process.execPath), ...inherited].join(
     path.delimiter,
   );
-  const env = { ...process.env, PATH, ...manifest.env };
+  // The tree's `runtime_env` comes first, so the target's own `env` wins over
+  // it by name. A located path in it is written after `%PUDU_ROOT%/`, for the
+  // directory this process was started in (the project root): the steps run
+  // in scratch, where a root-relative path would not resolve.
+  const root = process.cwd() + path.sep;
+  const treeEnv = {};
+  for (const [name, value] of Object.entries(manifest.tree_env || {})) {
+    treeEnv[name] = str(value).split("%PUDU_ROOT%/").join(root);
+  }
+  const env = { ...process.env, PATH, ...treeEnv, ...manifest.env };
   // Whatever the steps throw, the tree is compared afterwards; a step's own
   // failure is printed first, and an unexpected error is rethrown after.
   let failure = null;

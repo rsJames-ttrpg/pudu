@@ -471,6 +471,27 @@ pub enum FixupError {
         fields: String,
     },
 
+    #[error(
+        "{tree}, platform `{platform}`: `runtime_env` sets `{name}` to {first_value:?} for \
+         `{first_package}` and to {second_value:?} for `{second_package}`"
+    )]
+    #[diagnostic(
+        code(pudu::fixup::runtime_env_conflict),
+        help(
+            "both packages are in one node_modules tree, which has one environment; give them the same value"
+        )
+    )]
+    RuntimeEnvConflict {
+        /// `importer `x`` or ``importer `x` (production tree)``.
+        tree: String,
+        platform: String,
+        name: String,
+        first_package: String,
+        first_value: String,
+        second_package: String,
+        second_value: String,
+    },
+
     #[error("fixup file {}: bad cfg predicate `{predicate}`: {reason}", path.display())]
     #[diagnostic(code(pudu::fixup::bad_predicate))]
     BadPredicate {

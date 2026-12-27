@@ -45,6 +45,14 @@ pub struct Tree {
     pub replaced_copies: BTreeMap<String, String>,
     /// Destination path in the tree → relative symlink target.
     pub links: BTreeMap<String, String>,
+    /// The `<name>@<version>` of every npm package placed here, copied or
+    /// replaced; the packages whose fixups' `runtime_env` and `extra_deps`
+    /// travel with the tree. Workspace packages are not here.
+    pub packages: BTreeSet<String>,
+    /// Variables the packages here need wherever Node runs with the tree.
+    pub runtime_env: BTreeMap<String, String>,
+    /// Buck labels that must be present wherever Node runs with the tree.
+    pub extra_deps: BTreeSet<String>,
 }
 
 /// `n` levels of `../`, or the empty string for zero.
@@ -513,10 +521,13 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
         let package = format!("{}@{}", node.name, node.version);
         match &node.workspace {
             Some(importer) => tree.workspace_copies.insert(dest, importer.clone()),
-            None => match spec.replaced.get(&package) {
-                Some(r) => tree.replaced_copies.insert(dest, r.label.clone()),
-                None => tree.copies.insert(dest, package),
-            },
+            None => {
+                tree.packages.insert(package.clone());
+                match spec.replaced.get(&package) {
+                    Some(r) => tree.replaced_copies.insert(dest, r.label.clone()),
+                    None => tree.copies.insert(dest, package),
+                }
+            }
         };
 
         for edge in node.edges.iter().filter(|e| follows(spec.kinds, e.kind)) {

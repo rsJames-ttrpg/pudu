@@ -110,6 +110,17 @@ _BUILD_TREE = r'''
     include_str!("scripts/build_tree.cjs"),
     r##"'''
 
+NodeModulesInfo = provider(
+    doc = """What a `node_modules_tree` asks of whatever runs Node with it.
+
+    `env` maps each variable to its value (a string, or an `attrs.arg()` that
+    holds `$(location ...)`), and `extra` lists the outputs of the tree's
+    `extra_deps`. A rule that is handed a tree reads this when the dependency
+    carries it; a `node_modules` that is some other directory target has none.
+    """,
+    fields = ["env", "extra"],
+)
+
 def _node_modules_tree_impl(ctx):
     """One importer's node_modules, shaped exactly like pnpm's.
 
@@ -128,6 +139,10 @@ def _node_modules_tree_impl(ctx):
     however many trees use it. `workspace_copies` are ordinary deps, because a
     workspace target may be a build result that depends on the platform. The
     tree itself is still built once per configuration.
+
+    `runtime_env` and `extra_deps` come from the fixups of the packages the
+    tree places. They change nothing in `node_modules`; they travel in
+    `NodeModulesInfo` to the targets that run Node with the tree.
     """
     out = ctx.actions.declare_output("node_modules", dir = True)
     builder = ctx.actions.write("build_tree.cjs", _BUILD_TREE)
@@ -147,7 +162,14 @@ def _node_modules_tree_impl(ctx):
         cmd_args(node, builder, manifest, out.as_output()),
         category = "node_modules_tree",
     )
-    return [DefaultInfo(default_output = out)]
+    extra = []
+    for dep in ctx.attrs.extra_deps:
+        extra.extend(dep[DefaultInfo].default_outputs)
+        extra.extend(dep[DefaultInfo].other_outputs)
+    return [
+        DefaultInfo(default_output = out),
+        NodeModulesInfo(env = ctx.attrs.runtime_env, extra = extra),
+    ]
 
 node_modules_tree = rule(
     impl = _node_modules_tree_impl,
@@ -155,6 +177,8 @@ node_modules_tree = rule(
         "copies": attrs.dict(attrs.string(), attrs.exec_dep(), default = {}),
         "workspace_copies": attrs.dict(attrs.string(), attrs.dep(), default = {}),
         "links": attrs.dict(attrs.string(), attrs.string(), default = {}),
+        "runtime_env": attrs.dict(attrs.string(), attrs.arg(), default = {}),
+        "extra_deps": attrs.list(attrs.dep(), default = []),
         "_node_toolchain": attrs.toolchain_dep(default = "toolchains//:node"),
     },
 )
@@ -226,7 +250,14 @@ def _node_app_dir(ctx):
     )
     return app, tree
 
-def _node_launcher(ctx, app):
+def _tree_runtime(ctx):
+    """The environment and extra outputs a pudu tree carries; none otherwise."""
+    dep = ctx.attrs.node_modules
+    if NodeModulesInfo in dep:
+        return dep[NodeModulesInfo].env, dep[NodeModulesInfo].extra
+    return {}, []
+
+def _node_launcher(ctx, app, env):
     """The `#!/bin/sh` wrapper that runs the app's main module.
 
     `main` is interpolated into a shell script, so it is single-quoted here,
@@ -237,14 +268,34 @@ def _node_launcher(ctx, app):
     hazard the whole `strip_prefix`-and-JSON-manifest design exists to avoid;
     leaving one unquoted interpolation behind would only invite the next
     reader to add another.
+
+    `env` is the tree's `runtime_env`. Each variable is set only when the
+    process does not already have it (`${NAME+x}` is empty only for an unset
+    variable, so one that is set but empty stays), and its value is shell
+    quoted by `cmd_args`, so it reaches Node byte for byte. A value holding
+    `$(location ...)` is a path relative to the project root, which is how
+    `app` is written too.
+
+    Returns the script and the artifacts its arguments name; `write` hands
+    those back separately once it is allowed arguments, so the caller must
+    list them with the rest of what the launcher needs.
     """
     node = ctx.attrs._node_toolchain[NodeToolchainInfo].node
     main = ctx.attrs.main.replace("'", "'\\''")
+    defaults = [
+        cmd_args(
+            "[ -n \"${" + name + "+x}\" ] || export " + name + "=",
+            cmd_args(env[name], quote = "shell"),
+            delimiter = "",
+        )
+        for name in sorted(env.keys())
+    ]
     return ctx.actions.write(
         "run.sh",
         cmd_args(
             "#!/bin/sh",
             "set -e",
+            defaults,
             cmd_args(
                 "exec",
                 node,
@@ -259,29 +310,36 @@ def _node_launcher(ctx, app):
         ),
         is_executable = True,
         with_inputs = True,
+        # A variable's value may be an `attrs.arg()` holding `$(location ...)`.
+        allow_args = True,
     )
 
 def _node_binary_impl(ctx):
     app, tree = _node_app_dir(ctx)
-    launcher = _node_launcher(ctx, app)
+    env, extra = _tree_runtime(ctx)
+    launcher, associated = _node_launcher(ctx, app, env)
 
     # The tree is reached through a symlink that leaves the app output, so
     # buck2 has no structural edge to it. It must be named in both places or
-    # it is not materialized and the link dangles.
+    # it is not materialized and the link dangles. The tree's extra outputs
+    # are named the same way.
+    needed = [app, tree] + extra + associated
     return [
-        DefaultInfo(default_output = launcher, other_outputs = [app, tree]),
-        RunInfo(args = cmd_args(launcher, hidden = [app, tree])),
+        DefaultInfo(default_output = launcher, other_outputs = needed),
+        RunInfo(args = cmd_args(launcher, hidden = needed)),
     ]
 
 def _node_test_impl(ctx):
     app, tree = _node_app_dir(ctx)
-    launcher = _node_launcher(ctx, app)
+    env, extra = _tree_runtime(ctx)
+    launcher, associated = _node_launcher(ctx, app, env)
+    needed = [app, tree] + extra + associated
     return [
-        DefaultInfo(default_output = launcher, other_outputs = [app, tree]),
-        RunInfo(args = cmd_args(launcher, hidden = [app, tree])),
+        DefaultInfo(default_output = launcher, other_outputs = needed),
+        RunInfo(args = cmd_args(launcher, hidden = needed)),
         ExternalRunnerTestInfo(
             type = "node",
-            command = [cmd_args(launcher, hidden = [app, tree])],
+            command = [cmd_args(launcher, hidden = needed)],
         ),
     ]
 
@@ -320,16 +378,29 @@ def _node_run_impl(ctx):
     Steps, environment and paths travel as a JSON manifest, and no step goes
     through a shell. A Node script is run by the toolchain's Node; a shell
     script or native executable is executed directly.
+
+    The tree's `runtime_env` is set for every step (the manifest's `tree_env`);
+    the target's own `env` wins over it, name by name, in the runner. The
+    tree's extra outputs are inputs of the action.
     """
     tree = ctx.attrs.node_modules[DefaultInfo].default_outputs[0]
     out = ctx.actions.declare_output("out", ctx.attrs.out)
     runner = ctx.actions.write("node_run.cjs", _NODE_RUN)
+    env, extra = _tree_runtime(ctx)
+    # A located path is relative to the project root, and the steps run
+    # somewhere else. The placeholder before each one is replaced by the
+    # runner with the project root it was started in.
+    tree_env = {
+        name: cmd_args(value, absolute_prefix = "%PUDU_ROOT%/")
+        for name, value in env.items()
+    }
     manifest = ctx.actions.write_json(
         "node_run_manifest.json",
         {
             "srcs": {src.short_path: src for src in ctx.attrs.srcs},
             "node_modules": tree,
             "steps": ctx.attrs.steps,
+            "tree_env": tree_env,
             "env": ctx.attrs.env,
             "out": ctx.attrs.out,
         },
@@ -337,7 +408,7 @@ def _node_run_impl(ctx):
     )
     node = ctx.attrs._node_toolchain[NodeToolchainInfo].node
     ctx.actions.run(
-        cmd_args(node, runner, manifest, out.as_output()),
+        cmd_args(node, runner, manifest, out.as_output(), hidden = extra),
         category = "node_run",
     )
     return [DefaultInfo(default_output = out)]
@@ -681,8 +752,10 @@ mod tests {
     #[test]
     fn node_binary_keeps_the_tree_materialized() {
         let s = render("toolchains//:node", None);
-        assert!(s.contains("other_outputs = [app, tree]"));
-        assert!(s.contains("hidden = [app, tree]"));
+        // The tree stays in the list both places read; the extra outputs join it.
+        assert!(s.contains("needed = [app, tree] + extra + associated"));
+        assert!(s.contains("other_outputs = needed"));
+        assert!(s.contains("hidden = needed"));
     }
 
     #[test]
@@ -813,5 +886,79 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// The tree carries its packages' environment and extra targets as
+    /// attributes, both empty by default, and returns them in a provider.
+    #[test]
+    fn a_tree_takes_runtime_env_and_extra_deps_and_returns_a_provider() {
+        let s = render("toolchains//:node", None);
+        let attrs = s.split_once("node_modules_tree = rule(").unwrap().1;
+        let attrs = attrs.split_once("\n)\n").unwrap().0;
+        assert!(
+            attrs.contains(
+                "\"runtime_env\": attrs.dict(attrs.string(), attrs.arg(), default = {}),"
+            )
+        );
+        assert!(attrs.contains("\"extra_deps\": attrs.list(attrs.dep(), default = []),"));
+        assert!(s.contains("NodeModulesInfo = provider("));
+        assert!(s.contains("NodeModulesInfo(env = ctx.attrs.runtime_env, extra = extra)"));
+        // The new attributes sit after `links`; the others are as before.
+        assert!(s.contains("\"links\": attrs.dict(attrs.string(), attrs.string(), default = {}),"));
+    }
+
+    /// A variable is set only when the process does not have it, even empty,
+    /// and its value is quoted by `cmd_args`, not interpolated.
+    #[test]
+    fn the_launcher_sets_each_variable_unless_it_is_already_set() {
+        let s = render("toolchains//:node", None);
+        let launcher = s
+            .split_once("def _node_launcher(ctx, app, env):")
+            .unwrap()
+            .1;
+        let launcher = launcher.split_once("def _node_binary_impl").unwrap().0;
+        assert!(
+            launcher.contains("\"[ -n \\\"${\" + name + \"+x}\\\" ] || export \" + name + \"=\"")
+        );
+        assert!(launcher.contains("cmd_args(env[name], quote = \"shell\")"));
+        assert!(launcher.contains("for name in sorted(env.keys())"));
+    }
+
+    /// The extra outputs are hidden inputs and `other_outputs` of both rules;
+    /// a `node_modules` without the provider contributes nothing.
+    #[test]
+    fn the_app_rules_carry_the_trees_extra_outputs() {
+        let s = render("toolchains//:node", None);
+        assert!(s.contains("if NodeModulesInfo in dep:"));
+        assert!(s.contains("    return {}, []"));
+        assert_eq!(
+            s.matches("needed = [app, tree] + extra + associated")
+                .count(),
+            2
+        );
+        assert_eq!(
+            s.matches("DefaultInfo(default_output = launcher, other_outputs = needed),")
+                .count(),
+            2
+        );
+        assert_eq!(
+            s.matches("RunInfo(args = cmd_args(launcher, hidden = needed)),")
+                .count(),
+            2
+        );
+        assert!(s.contains("command = [cmd_args(launcher, hidden = needed)],"));
+    }
+
+    /// `node_run`: the tree's variables for every step, the target's own
+    /// `env` over them, the extra outputs as inputs of the action.
+    #[test]
+    fn node_run_merges_the_trees_env_under_its_own() {
+        let s = render("toolchains//:node", None);
+        let rule = s.split_once("def _node_run_impl(ctx):").unwrap().1;
+        assert!(rule.contains("env, extra = _tree_runtime(ctx)"));
+        assert!(rule.contains("cmd_args(value, absolute_prefix = \"%PUDU_ROOT%/\")"));
+        assert!(rule.contains("\"tree_env\": tree_env,"));
+        assert!(rule.contains("\"env\": ctx.attrs.env,"));
+        assert!(rule.contains("out.as_output(), hidden = extra)"));
     }
 }

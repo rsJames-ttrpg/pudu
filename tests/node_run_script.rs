@@ -178,6 +178,8 @@ struct Spec<'a> {
     dir_srcs: &'a [(&'a str, &'a [(&'a str, &'a str)])],
     steps: Value,
     env: Value,
+    /// The tree's `runtime_env`, as the manifest's `tree_env` carries it.
+    tree_env: Value,
     out: &'a str,
     /// Runs Node by absolute path with `PATH=""`.
     empty_path: bool,
@@ -190,6 +192,7 @@ impl Default for Spec<'_> {
             dir_srcs: &[],
             steps: json!([]),
             env: json!({}),
+            tree_env: json!({}),
             out: "out",
             empty_path: false,
         }
@@ -235,6 +238,7 @@ fn node_run(spec: Spec) -> Run {
             "node_modules": root.join("tree"),
             "steps": steps,
             "env": spec.env,
+            "tree_env": spec.tree_env,
             "out": spec.out,
             "scratch": root.join("scratch"),
         })
@@ -258,6 +262,7 @@ fn node_run(spec: Spec) -> Run {
         std::process::Command::new("node")
     };
     let output = match command
+        .current_dir(&root)
         .arg(&script)
         .arg(&manifest)
         .arg(root.join("result"))
@@ -484,6 +489,51 @@ fn env_reaches_the_steps() {
     });
     run.assert_ok();
     assert_eq!(run.read("env"), "production");
+}
+
+#[test]
+fn the_trees_env_reaches_the_steps_unchanged() {
+    // Space, both quotes and a dollar sign: JSON in, environment out.
+    let value = "a b'c\"d$e `x` \\";
+    let run = node_run(Spec {
+        steps: json!([["tool", "env", "PUDU_PROBE", "out/env"]]),
+        tree_env: json!({"PUDU_PROBE": value}),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    assert_eq!(run.read("env"), value);
+}
+
+#[test]
+fn the_targets_own_env_wins_over_the_trees() {
+    let run = node_run(Spec {
+        steps: json!([
+            ["tool", "env", "PUDU_PROBE", "out/probe"],
+            ["tool", "env", "PUDU_OTHER", "out/other"]
+        ]),
+        env: json!({"PUDU_PROBE": "target"}),
+        tree_env: json!({"PUDU_PROBE": "tree", "PUDU_OTHER": "tree"}),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    assert_eq!(run.read("probe"), "target");
+    assert_eq!(run.read("other"), "tree");
+}
+
+/// A located path is written after `%PUDU_ROOT%/`; the steps run in scratch,
+/// so it is made absolute against the directory the runner started in.
+#[test]
+fn a_located_path_in_the_trees_env_is_made_absolute() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "env", "PUDU_FILE", "out/file"]]),
+        tree_env: json!({"PUDU_FILE": ["%PUDU_ROOT%/", "buck-out/x y/probe.txt"]}),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    assert_eq!(
+        run.read("file"),
+        format!("{}/buck-out/x y/probe.txt", run.root.display())
+    );
 }
 
 /// An `out` that is not a clean relative path must fail before any step runs.

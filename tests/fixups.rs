@@ -556,3 +556,100 @@ fn only_the_matching_version_is_replaced() {
     assert!(err.contains("semver@6.3.1"), "{err}");
     assert!(!err.contains("semver@7.6.3"), "{err}");
 }
+
+// --- runtime_env and extra_deps ---------------------------------------------
+
+const MS_ENV: &str = "runtime_env = { PUDU_PROBE = \"a b'c\\\"d$e\", PUDU_FILE = \"$(location //:probe.txt)\" }\nextra_deps = [\"//:probe.txt\"]\n";
+
+#[test]
+fn runtime_env_and_extra_deps_land_on_every_tree_holding_the_package() {
+    let tmp = fixture();
+    fixup(&tmp, "ms/fixups.toml", MS_ENV);
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    let (with, without): (Vec<_>, Vec<_>) = tree_rules(&buck)
+        .into_iter()
+        .partition(|r| r.contains("ms@2.1.2"));
+    assert!(!with.is_empty() && !without.is_empty());
+    for r in without {
+        assert!(
+            !r.contains("runtime_env") && !r.contains("extra_deps"),
+            "{r}"
+        );
+    }
+    for r in with {
+        assert!(
+            r.contains("    runtime_env = {\n        \"PUDU_FILE\": \"$(location //:probe.txt)\",\n        \"PUDU_PROBE\": \"a b'c\\\"d$e\",\n    },\n    extra_deps = [\n        \"//:probe.txt\",\n    ],\n"),
+            "{r}"
+        );
+    }
+}
+
+#[test]
+fn a_fixup_without_these_keys_adds_neither_attribute() {
+    let tmp = fixture();
+    fixup(&tmp, "ms/fixups.toml", "labels = [\"x\"]\n");
+    assert!(buckify(&tmp).status.success());
+    let buck = generated(&tmp, "BUCK");
+    assert!(!buck.contains("runtime_env") && !buck.contains("extra_deps"));
+}
+
+#[test]
+fn conflicting_env_fails_with_exit_3_naming_both_packages_and_writes_nothing() {
+    let tmp = fixture();
+    fixup(&tmp, "ms/fixups.toml", "runtime_env = { X = \"one\" }\n");
+    fixup(&tmp, "debug/fixups.toml", "runtime_env = { X = \"two\" }\n");
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3));
+    let err = stderr_of(&out);
+    for want in [
+        "importer `.`",
+        "platform `linux-x64-gnu`",
+        "platform `linux-x64-musl`",
+        "(production tree)",
+        "`X`",
+        "\"one\"",
+        "\"two\"",
+        "`debug@4.3.4`",
+        "`ms@2.1.2`",
+    ] {
+        assert!(err.contains(want), "missing {want}: {err}");
+    }
+    for f in FILES {
+        assert!(
+            !tmp.path().join("third-party/js").join(f).exists(),
+            "{f} written"
+        );
+    }
+}
+
+#[test]
+fn equal_env_in_two_packages_is_not_a_conflict() {
+    let tmp = fixture();
+    fixup(&tmp, "ms/fixups.toml", "runtime_env = { X = \"same\" }\n");
+    fixup(
+        &tmp,
+        "debug/fixups.toml",
+        "runtime_env = { X = \"same\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(generated(&tmp, "BUCK").contains("\"X\": \"same\""));
+}
+
+#[test]
+fn a_platform_varying_env_makes_the_trees_per_platform_targets() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "ms/fixups.toml",
+        "['cfg(target_env = \"musl\")']\nruntime_env = { LIBC = \"musl\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    assert!(rule(&buck, "root_node_modules--linux-x64-musl").contains("\"LIBC\": \"musl\""));
+    assert!(!rule(&buck, "root_node_modules--linux-x64-gnu").contains("LIBC"));
+    assert!(rule(&buck, "root_node_modules_prod--linux-x64-musl").contains("LIBC"));
+}
