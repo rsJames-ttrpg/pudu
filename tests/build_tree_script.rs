@@ -98,3 +98,98 @@ fn a_copied_directory_source_is_copied_like_an_archive() {
         "{\"name\": \"lib\"}\n"
     );
 }
+
+/// A dependency named like the package itself is linked inside the package's
+/// own copy, at `<copy>/node_modules/<name>` (TD-S5.5-16). The copy's files
+/// are hardlinks to the extraction output but its directories are real, so
+/// the link lands in the tree and not in the source package directory.
+#[test]
+fn a_link_inside_a_copied_package_is_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let script = root.join("build_tree.cjs");
+    std::fs::write(&script, BUILD_TREE_CJS).unwrap();
+
+    let a2 = root.join("a2_pkg");
+    std::fs::create_dir_all(&a2).unwrap();
+    std::fs::write(
+        a2.join("package.json"),
+        "{\"name\": \"a\", \"version\": \"2.0.0\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        a2.join("index.js"),
+        "module.exports = require(\"a/package.json\").version;\n",
+    )
+    .unwrap();
+    let a1 = root.join("a1_pkg");
+    std::fs::create_dir_all(&a1).unwrap();
+    std::fs::write(
+        a1.join("package.json"),
+        "{\"name\": \"a\", \"version\": \"1.0.0\"}\n",
+    )
+    .unwrap();
+
+    let copy2 = ".pnpm/a@2.0.0/node_modules/a";
+    let copy1 = ".pnpm/a@1.0.0/node_modules/a";
+    let inner = ".pnpm/a@2.0.0/node_modules/a/node_modules/a";
+    let manifest = root.join("manifest.json");
+    std::fs::write(
+        &manifest,
+        json!({
+            "copies": {copy2: a2.to_str().unwrap(), copy1: a1.to_str().unwrap()},
+            "links": {inner: "../../../../a@1.0.0/node_modules/a"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = root.join("out").join("node_modules");
+
+    let output = std::process::Command::new("node")
+        .arg(&script)
+        .arg(&manifest)
+        .arg(&out)
+        .output()
+        .expect("node must be installed to run the build_tree.cjs tests");
+    assert!(
+        output.status.success(),
+        "build_tree.cjs failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(
+        std::fs::symlink_metadata(out.join(copy2)).unwrap().is_dir(),
+        "a@2.0.0's copy must be a real directory"
+    );
+    assert!(
+        std::fs::symlink_metadata(out.join(inner))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "{inner} must be a symlink"
+    );
+    assert!(
+        !a2.join("node_modules").exists(),
+        "the inner link was written through into the source package directory"
+    );
+    assert_eq!(
+        std::fs::read_dir(&a2).unwrap().count(),
+        2,
+        "the source package directory gained an entry"
+    );
+
+    // Resolve from inside a@2.0.0 the way Node does.
+    let entry = out.join(copy2).join("index.js");
+    let resolved = std::process::Command::new("node")
+        .arg("-e")
+        .arg("process.stdout.write(require(process.argv[1]))")
+        .arg(&entry)
+        .output()
+        .expect("node must be installed to run the build_tree.cjs tests");
+    assert!(
+        resolved.status.success(),
+        "require failed:\n{}",
+        String::from_utf8_lossy(&resolved.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&resolved.stdout), "1.0.0");
+}
