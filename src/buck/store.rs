@@ -155,9 +155,16 @@ fn collate(a: &str, b: &str) -> std::cmp::Ordering {
 /// version without a prerelease above one with, then the prerelease
 /// identifiers one by one (numeric ones numerically and below alphanumeric
 /// ones, which compare as ASCII), more identifiers above fewer. Build
-/// metadata is ignored. pnpm's `semver.compare` throws on a version that is
-/// not semver (a git or tarball dependency's); this compares such versions
-/// as plain strings rather than fail.
+/// metadata is ignored.
+///
+/// pnpm compares the `version` in each package's manifest, which is ordinary
+/// semver even for a git or tarball package. Pudu has only the lockfile's
+/// version for a node: for a git or tarball dependency that is the version
+/// part of its snapshot key, a URL-like string, and for a folded workspace
+/// package it is `file:<importer>`. For such a package this tie-break can
+/// therefore differ from pnpm's. To stay a total order, every version that
+/// does not parse as semver ranks below every one that does, and two that
+/// do not parse compare as plain strings.
 fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     fn parse(v: &str) -> Option<([u64; 3], Vec<&str>)> {
@@ -170,8 +177,11 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
         let parsed = [nums.next()??, nums.next()??, nums.next()??];
         nums.next().is_none().then_some((parsed, pre))
     }
-    let (Some((ca, pa)), Some((cb, pb))) = (parse(a), parse(b)) else {
-        return a.cmp(b);
+    let ((ca, pa), (cb, pb)) = match (parse(a), parse(b)) {
+        (Some(x), Some(y)) => (x, y),
+        (Some(_), None) => return Ordering::Greater,
+        (None, Some(_)) => return Ordering::Less,
+        (None, None) => return a.cmp(b),
     };
     ca.cmp(&cb)
         .then_with(|| match (pa.is_empty(), pb.is_empty()) {
@@ -1216,8 +1226,51 @@ snapshots:
             ("1.0.0-1", "1.0.0-alpha", Less),
             ("1.0.0-alpha", "1.0.0-alpha.1", Less),
             ("1.0.0+a", "1.0.0+b", Equal),
+            ("0.0.1", "file:packages/lib", Greater),
+            ("https://x/p.tgz", "1.0.0-rc.1", Less),
+            ("file:a", "file:b", Less),
         ] {
             assert_eq!(compare_versions(a, b), want, "{a} vs {b}");
+        }
+    }
+
+    /// A version that is not semver ranks below every one that is, so the
+    /// winner does not depend on the order the candidates are met in.
+    #[test]
+    fn a_non_semver_version_never_wins_whatever_the_order() {
+        let graph = graph_of(
+            &[],
+            &[
+                ("p@1.10.0", &[]),
+                ("p@1.9.0", &[]),
+                ("p@https://x/p.tgz", &[]),
+            ],
+        );
+        let nodes: Vec<&Node> = ["p@1.10.0", "p@1.9.0", "p@https://x/p.tgz"]
+            .iter()
+            .map(|k| &graph.nodes[*k])
+            .collect();
+        assert_eq!(nodes[2].version, "https://x/p.tgz");
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let winner = order
+                .iter()
+                .map(|&i| nodes[i])
+                .reduce(|held, next| {
+                    if compare_bin_claims("x", next, held) == std::cmp::Ordering::Greater {
+                        next
+                    } else {
+                        held
+                    }
+                })
+                .unwrap();
+            assert_eq!(winner.version, "1.10.0", "order {order:?}");
         }
     }
 

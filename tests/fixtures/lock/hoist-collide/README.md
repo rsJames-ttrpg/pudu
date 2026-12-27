@@ -13,6 +13,9 @@ which installs the committed lockfile frozen, with `--ignore-scripts`, in a
 temporary directory, pinned to linux-x64-gnu, and aborts if the lockfile
 drifts. The lockfile was generated from the `package.json` files here with
 `pnpm install --lockfile-only --ignore-scripts`. No lifecycle script ran.
+`capture.sh` installs with its own `pnpm-workspace.yaml`, the committed one
+plus `supportedArchitectures` for linux, x64 and glibc, which is why the two
+differ; the lockfile-drift check covers that difference.
 
 | file | content |
 |---|---|
@@ -67,3 +70,11 @@ name wins). It does not pin:
   does not capture.
 
 Those are covered by unit tests in `src/buck/store.rs` only.
+
+Two differences from pnpm are known, not merely unpinned:
+
+- pnpm collates package names under the process's locale; pudu uses the
+  root (English) order, which a few locales reorder.
+- pnpm compares the `version` in each package's manifest; pudu compares the
+  lockfile's version, which for a git or tarball dependency (a URL-like
+  string) or a workspace package (`file:<importer>`) is not that version.
