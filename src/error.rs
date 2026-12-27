@@ -93,6 +93,10 @@ pub enum CliError {
     #[diagnostic(code(pudu::config::invalid))]
     ConfigInvalid { count: usize },
 
+    #[error("{count} error(s) in fixup files")]
+    #[diagnostic(code(pudu::fixup::invalid))]
+    FixupsInvalid { count: usize },
+
     #[error("cannot change directory to {path}")]
     #[diagnostic(
         code(pudu::usage::bad_directory),
@@ -111,16 +115,19 @@ impl CliError {
     /// per problem (or the JSON envelope); the summary that follows would be
     /// a third telling of the same news.
     pub fn already_reported(&self) -> bool {
-        matches!(self, CliError::ConfigInvalid { .. })
+        matches!(
+            self,
+            CliError::ConfigInvalid { .. } | CliError::FixupsInvalid { .. }
+        )
     }
 
     pub fn exit_code(&self) -> ExitCode {
         match self {
             CliError::Unimplemented { .. } => ExitCode::Unimplemented,
             CliError::ConfigExists { .. } | CliError::BadDirectory { .. } => ExitCode::Usage,
-            CliError::ConfigUnreadable { .. } | CliError::ConfigInvalid { .. } => {
-                ExitCode::InputInvalid
-            }
+            CliError::ConfigUnreadable { .. }
+            | CliError::ConfigInvalid { .. }
+            | CliError::FixupsInvalid { .. } => ExitCode::InputInvalid,
         }
     }
 }
@@ -372,12 +379,63 @@ pub enum FixupError {
         predicate: String,
     },
 
+    #[error(
+        "fixup file {}: `exclude_platforms` names `{platform}`, which is not a configured platform",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::unknown_platform),
+        help("configured platforms: {configured}")
+    )]
+    UnknownPlatform {
+        path: PathBuf,
+        platform: String,
+        configured: String,
+    },
+
+    #[error("fixup file {}: `overlay` = \"{overlay}\" {reason}", path.display())]
+    #[diagnostic(code(pudu::fixup::bad_overlay))]
+    BadOverlay {
+        path: PathBuf,
+        overlay: String,
+        reason: String,
+    },
+
+    #[error(
+        "fixup file {}: `visibility` entry `{entry}` is not `PUBLIC` or a Buck target pattern",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::bad_visibility),
+        help("use `PUBLIC`, `//pkg:name`, `//pkg/...` or `//pkg:`, with an optional cell prefix")
+    )]
+    BadVisibility { path: PathBuf, entry: String },
+
     #[error("fixup file {}: `{key}` must be {expected}", path.display())]
     #[diagnostic(code(pudu::fixup::wrong_type))]
     WrongType {
         path: PathBuf,
         key: String,
         expected: String,
+    },
+}
+
+/// Findings about the fixup files that do not stop a run.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Diagnostic)]
+pub enum FixupWarning {
+    #[error("fixup file {} is for `{package}`, which the lockfile does not have", path.display())]
+    #[diagnostic(severity(Warning), code(pudu::fixup::unused))]
+    UnusedFixup { path: PathBuf, package: String },
+
+    #[error(
+        "fixup file {}: `omit_deps` names `{dependency}`, which no version of `{package}` depends on",
+        path.display()
+    )]
+    #[diagnostic(severity(Warning), code(pudu::fixup::omitted_dependency_absent))]
+    OmittedDependencyAbsent {
+        path: PathBuf,
+        package: String,
+        dependency: String,
     },
 }
 

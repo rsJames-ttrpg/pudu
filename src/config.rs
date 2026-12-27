@@ -696,6 +696,33 @@ fn is_buck_label(s: &str) -> bool {
     !target.is_empty() && cell_and_path.contains("//")
 }
 
+/// A Buck visibility entry: `PUBLIC`, or a target pattern `[cell]//pkg:name`,
+/// `[cell]//pkg/...` or `[cell]//pkg:`.
+pub(crate) fn is_visibility_pattern(s: &str) -> bool {
+    if s == "PUBLIC" {
+        return true;
+    }
+    let Some((cell, rest)) = s.split_once("//") else {
+        return false;
+    };
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    if !cell.chars().all(word) {
+        return false;
+    }
+    let path_char = |c: char| word(c) || matches!(c, '/' | '@' | '+');
+    match rest.rsplit_once(':') {
+        Some((path, target)) => {
+            path.chars().all(path_char) && target.chars().all(|c| path_char(c) && c != '/')
+        }
+        None => {
+            let path = rest.strip_suffix("...").unwrap_or("");
+            rest.ends_with("...")
+                && (path.is_empty() || path.ends_with('/'))
+                && path.chars().all(path_char)
+        }
+    }
+}
+
 /// A label a `load()` can name: a Buck label whose target is a `.bzl` file.
 pub(crate) fn is_bzl_label(s: &str) -> bool {
     is_buck_label(s) && s.ends_with(".bzl") && !s.ends_with(":.bzl")
@@ -731,6 +758,33 @@ pub(crate) fn is_script_allow_name(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visibility_patterns() {
+        use super::is_visibility_pattern as ok;
+        for good in [
+            "PUBLIC",
+            "//app:lib",
+            "//app/...",
+            "//...",
+            "//app:",
+            "root//app/sub:t",
+            "root//app/...",
+        ] {
+            assert!(ok(good), "{good}");
+        }
+        for bad in [
+            "",
+            "public",
+            "app:lib",
+            "//app",
+            "//app lib:t",
+            "//app...",
+            "//a:b/c",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+    }
+
     use super::*;
     use std::path::Path;
 

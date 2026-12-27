@@ -4,4 +4,6 @@
 //! result belong to later tasks.
 
 pub mod cfg;
+pub mod load;
 pub mod schema;
+pub use load::FixupSet;
