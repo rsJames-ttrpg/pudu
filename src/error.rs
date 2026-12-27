@@ -74,6 +74,15 @@ pub enum CliError {
     )]
     Unimplemented { verb: String, stage: String },
 
+    #[error("the git fixup registry `{value}` is not implemented yet (planned for S8b)")]
+    #[diagnostic(
+        code(pudu::fixups::git_registry),
+        help(
+            "set `[fixups] registry` to a `file://` path or to \"none\"; `pudu config check` still accepts the git form"
+        )
+    )]
+    GitRegistryUnimplemented { value: String },
+
     #[error("{path} already exists; pass --force to overwrite")]
     #[diagnostic(code(pudu::init::config_exists))]
     ConfigExists { path: PathBuf },
@@ -130,7 +139,9 @@ impl CliError {
 
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            CliError::Unimplemented { .. } => ExitCode::Unimplemented,
+            CliError::Unimplemented { .. } | CliError::GitRegistryUnimplemented { .. } => {
+                ExitCode::Unimplemented
+            }
             CliError::ConfigExists { .. } | CliError::BadDirectory { .. } => ExitCode::Usage,
             CliError::ConfigUnreadable { .. }
             | CliError::ConfigInvalid { .. }
@@ -1110,6 +1121,14 @@ pub enum VendorError {
     )]
     Stale { differences: Vec<String> },
 
+    #[error("the community fixup snapshot is out of date ({} reason(s))", reasons.len())]
+    #[diagnostic(
+        severity(Error),
+        code(pudu::vendor::snapshot_stale),
+        help("run `pudu vendor` to refresh `community-fixups`, and commit the result")
+    )]
+    SnapshotStale { reasons: Vec<String> },
+
     #[error(
         "{} package(s) use a dependency source pudu cannot verify: {}",
         packages.len(),
@@ -1237,7 +1256,7 @@ fn http_help(status: u16) -> String {
 impl VendorError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            VendorError::Stale { .. } => ExitCode::Stale,
+            VendorError::Stale { .. } | VendorError::SnapshotStale { .. } => ExitCode::Stale,
             // A registry that is down or refusing, and either half of the
             // cache being unusable, are properties of the environment rather
             // than of the user's input, so these stay unclassified rather
