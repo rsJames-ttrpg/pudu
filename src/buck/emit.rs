@@ -168,6 +168,9 @@ pub struct PackageEmit {
     pub labels: Vec<String>,
     /// The overlay directory, relative to the package's fixup directory.
     pub overlay: Option<String>,
+    /// The directory the overlay is relative to: the local `fixups/<name>` or
+    /// the snapshot's `community-fixups/<name>`.
+    pub overlay_layer: crate::fixup::Layer,
 }
 
 /// The emit overrides for the packages whose fixup sets any. Package-level
@@ -183,6 +186,7 @@ pub fn package_overrides<'a>(
                 visibility: (!f.visibility.is_empty()).then_some(f.visibility),
                 labels: f.labels,
                 overlay: f.overlay,
+                overlay_layer: f.overlay_layer.unwrap_or_default(),
             };
             (o != PackageEmit::default()).then(|| (key.clone(), o))
         })
@@ -190,14 +194,18 @@ pub fn package_overrides<'a>(
 }
 
 /// The overlay's path from the generated `BUCK`: the fixup directory is
-/// `fixups/<name>`, beside it.
-fn overlay_path(key: &str, overlay: &str) -> String {
+/// `fixups/<name>` or `community-fixups/<name>`, beside it.
+fn overlay_path(key: &str, layer: crate::fixup::Layer, overlay: &str) -> String {
     let name = SnapshotKey::parse(key).map_or_else(|_| key.to_string(), |k| k.name);
     let rel: Vec<&str> = overlay
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
         .collect();
-    format!("fixups/{name}/{}", rel.join("/"))
+    let dir = match layer {
+        crate::fixup::Layer::Community => crate::fixup::snapshot::DIR,
+        crate::fixup::Layer::Local => "fixups",
+    };
+    format!("{dir}/{name}/{}", rel.join("/"))
 }
 
 /// `render`, with each package's fixup overrides, keyed by package.
@@ -321,7 +329,7 @@ pub fn render_with(
             if let Some(dir) = &o.overlay {
                 out.push_str(&format!(
                     "    overlay = {},\n",
-                    starlark_string(&overlay_path(key, dir))
+                    starlark_string(&overlay_path(key, o.overlay_layer, dir))
                 ));
             }
         }
@@ -554,6 +562,22 @@ mod tests {
         );
         assert!(
             out.contains("    overlay = \"fixups/@scope/ms/files\",\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_community_overlay_is_emitted_from_the_snapshot_directory() {
+        let out = with_overrides(
+            "@scope/ms@2.1.2",
+            PackageEmit {
+                overlay: Some("./files".into()),
+                overlay_layer: crate::fixup::Layer::Community,
+                ..PackageEmit::default()
+            },
+        );
+        assert!(
+            out.contains("    overlay = \"community-fixups/@scope/ms/files\",\n"),
             "{out}"
         );
     }

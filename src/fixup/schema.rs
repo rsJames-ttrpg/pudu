@@ -86,6 +86,16 @@ pub enum FixupProblem {
     },
 }
 
+/// Which directory a fixup file was read from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Layer {
+    /// `<third_party_dir>/community-fixups/`, the vendored snapshot.
+    Community,
+    /// `<third_party_dir>/fixups/`.
+    #[default]
+    Local,
+}
+
 /// The fields a fixup can set. Empty / `None` means "not set".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Fields {
@@ -98,6 +108,9 @@ pub struct Fields {
     pub replace_with: Option<String>,
     pub runtime_env: Option<BTreeMap<String, String>>,
     pub extra_deps: Vec<String>,
+    /// The layer `overlay` was set in. Filled in when the layers are merged
+    /// (`FixupSet::effective`); never parsed or printed.
+    pub overlay_layer: Option<Layer>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -188,7 +201,7 @@ impl Fields {
     }
 
     /// Lists union (first occurrence first); `bin` and `overlay` replace.
-    fn merge(&mut self, other: &Fields) {
+    pub(crate) fn merge(&mut self, other: &Fields) {
         fn union(into: &mut Vec<String>, from: &[String]) {
             for s in from {
                 if !into.contains(s) {

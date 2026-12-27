@@ -539,6 +539,42 @@ pub enum FixupError {
     },
 
     #[error(
+        "fixup file {} sets `replace_with` for `{package}@{version}`, but the community fixup {} \
+         also sets {}",
+        path.display(),
+        community.display(),
+        fields.join(" and ")
+    )]
+    #[diagnostic(
+        code(pudu::fixup::replace_with_over_community),
+        help("set replace_community = true in the local fixup")
+    )]
+    ReplaceWithOverCommunity {
+        path: PathBuf,
+        community: PathBuf,
+        package: String,
+        version: String,
+        /// The fields the community layer adds, each already in backticks.
+        fields: Vec<String>,
+    },
+
+    #[error(
+        "fixup file {} is not allowed: `allow_local_overrides` is false and {} already fixes \
+         `{package}`",
+        path.display(),
+        community.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::local_override_forbidden),
+        help("remove the local fixup, or set `allow_local_overrides = true` in pudu.toml")
+    )]
+    LocalOverrideForbidden {
+        path: PathBuf,
+        community: PathBuf,
+        package: String,
+    },
+
+    #[error(
         "{tree}, platform `{platform}`: `runtime_env` sets `{name}` to {first_value:?} for \
          `{first_package}` and to {second_value:?} for `{second_package}`"
     )]
@@ -651,6 +687,27 @@ pub enum FixupWarning {
         package: String,
         dependency: String,
     },
+
+    #[error(
+        "community fixup file {}: `omit_deps` names `{dependency}`, which no version of `{package}` depends on",
+        path.display()
+    )]
+    #[diagnostic(
+        severity(Warning),
+        code(pudu::fixup::community_omitted_dependency_absent)
+    )]
+    CommunityOmittedDependencyAbsent {
+        path: PathBuf,
+        package: String,
+        dependency: String,
+    },
+
+    #[error(
+        "fixup file {}: `replace_community` is set, but there is no community fixup for `{package}`",
+        path.display()
+    )]
+    #[diagnostic(severity(Warning), code(pudu::fixup::replace_community_unused))]
+    ReplaceCommunityWithoutCommunity { path: PathBuf, package: String },
 }
 
 fn in_section(section: &Option<String>) -> String {

@@ -85,11 +85,25 @@ pub fn load_validated() -> Result<(Config, Lockfile)> {
     Ok((config, lockfile))
 }
 
-/// Load `<third_party_dir>/fixups/`. Warnings are printed; every error is
+/// Load `<third_party_dir>/fixups/` and, when it exists,
+/// `<third_party_dir>/community-fixups/`. Warnings are printed; every error is
 /// printed, together, and a summary that `main` does not repeat is returned.
 pub fn load_fixups(config: &Config, graph: &Graph) -> Result<FixupSet> {
+    let community = std::env::current_dir()?
+        .join(&config.third_party_dir)
+        .join(crate::fixup::snapshot::DIR);
+    load_fixups_with(config, graph, community.is_dir().then_some(&community))
+}
+
+/// `load_fixups` with the community directory given: `None` loads local
+/// fixups only.
+pub fn load_fixups_with(
+    config: &Config,
+    graph: &Graph,
+    community_dir: Option<&Path>,
+) -> Result<FixupSet> {
     let third_party_dir = std::env::current_dir()?.join(&config.third_party_dir);
-    match FixupSet::load(&third_party_dir, config, graph) {
+    match FixupSet::load(&third_party_dir, community_dir, config, graph) {
         Ok((set, warnings)) => {
             for w in &warnings {
                 eprint!("{}", render(w));
