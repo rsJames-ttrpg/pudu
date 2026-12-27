@@ -1,0 +1,3 @@
+# Replaces semver's bin map: `.bin/semver` becomes `.bin/semver-fixup`.
+['cfg(version = ">=7")']
+bin = { semver-fixup = "bin/semver.js" }

@@ -144,7 +144,13 @@ pub fn generate(
     let label = crate::config::package_label(labels.package_prefix, labels.third_party_dir)
         .map_err(|e| label_error(e, labels.package_prefix, labels.third_party_dir))?;
     Ok(Generated {
-        buck: emit::render(entries, trees, &label, labels.workspace_targets)?,
+        buck: emit::render_with(
+            entries,
+            trees,
+            &label,
+            labels.workspace_targets,
+            labels.package_emit,
+        )?,
         bzl: bzl::render(labels.node_toolchain, labels.toolchain_bzl),
         config: config::render(platforms),
     })
@@ -187,6 +193,8 @@ pub struct Labels<'a> {
     /// `[buck] toolchain_bzl`; `None` is the `toolchains.bzl` beside
     /// `pudu.bzl`.
     pub toolchain_bzl: Option<&'a str>,
+    /// Per-package fixup overrides on the `npm_package` calls.
+    pub package_emit: &'a BTreeMap<String, emit::PackageEmit>,
     /// Importer key → the Buck label whose default output is that
     /// workspace package's directory.
     pub workspace_targets: &'a BTreeMap<String, String>,

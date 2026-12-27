@@ -1,0 +1,82 @@
+//! `pudu fixups show <pkg>` — the effective fixup of each version of a
+//! package, as TOML. Read-only: no network, no writes.
+
+use std::collections::BTreeSet;
+
+use anyhow::Result;
+use semver::Version;
+
+use crate::cli::context::{load_fixups, load_validated};
+use crate::error::CliError;
+use crate::lock::Graph;
+
+/// Semver versions ascending, then versions that are not semver by string.
+fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let key = |v: &str| {
+        let parsed = Version::parse(v).ok();
+        (parsed.is_none(), parsed, v.to_string())
+    };
+    key(a).cmp(&key(b))
+}
+
+pub fn show(package: &str) -> Result<()> {
+    let (config, lockfile) = load_validated()?;
+    let graph = Graph::build(&lockfile)?;
+    let fixups = load_fixups(&config, &graph)?;
+
+    // One entry per distinct version; peer-suffixed instances of a version
+    // are the same version. Workspace packages are never fixup targets.
+    let mut versions: Vec<(&str, &str)> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (key, node) in &graph.nodes {
+        if node.name == package && node.workspace.is_none() && seen.insert(node.version.as_str()) {
+            versions.push((node.version.as_str(), key.as_str()));
+        }
+    }
+    if versions.is_empty() {
+        return Err(CliError::PackageNotInLockfile {
+            name: package.to_string(),
+        }
+        .into());
+    }
+    versions.sort_by(|a, b| version_order(a.0, b.0));
+
+    if fixups.fixup_dir(package).is_none() {
+        println!("# no fixup for {package}");
+        return Ok(());
+    }
+
+    let mut blocks = Vec::new();
+    for (version, key) in versions {
+        // `validate` requires at least one platform; names iterate sorted.
+        let per_platform: Vec<(&str, String)> = config
+            .platforms
+            .iter()
+            .map(|(name, p)| {
+                let toml = fixups.effective(key, Some((name, p))).to_toml();
+                (name.as_str(), toml)
+            })
+            .collect();
+        if per_platform.iter().all(|(_, t)| *t == per_platform[0].1) {
+            blocks.push(format!("# {package}@{version}\n{}", per_platform[0].1));
+        } else {
+            for (name, toml) in &per_platform {
+                blocks.push(format!("# {package}@{version} on {name}\n{toml}"));
+            }
+        }
+    }
+    println!("{}", blocks.join("\n").trim_end_matches('\n'));
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_ascending_then_the_rest_by_string() {
+        let mut v = vec!["5x", "10.0.0", "9.0.0", "1.0.0-rc.1", "1.0.0", "4x"];
+        v.sort_by(|a, b| version_order(a, b));
+        assert_eq!(v, ["1.0.0-rc.1", "1.0.0", "9.0.0", "10.0.0", "4x", "5x"]);
+    }
+}

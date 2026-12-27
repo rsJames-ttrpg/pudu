@@ -12,13 +12,13 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::cache::Cache;
-use crate::cli::context::load_validated;
+use crate::cli::context::{load_fixups, load_validated};
 use crate::error::{VendorError, VendorWarning, render};
 use crate::fetch::{Fetcher, Request};
 use crate::lock::Graph;
 use crate::lock::types::Resolution;
 use crate::packages::{self, Entry, Expected, Loaded, PackageTable};
-use crate::platform::prune::prune;
+use crate::platform::prune::prune_with;
 use crate::registry::tarball_url;
 
 /// Everything the download pass needs, computed with no network at all.
@@ -42,7 +42,10 @@ pub fn run(check: bool, jobs: usize, no_network: bool, verbose: bool) -> Result<
     let (config, lockfile) = load_validated()?;
 
     let graph = Graph::build(&lockfile)?;
-    let (matrix, warnings) = prune(&graph, &config.platforms);
+    let fixups = load_fixups(&config, &graph)?;
+    let (matrix, warnings) = prune_with(&graph, &config.platforms, &|key, name, platform| {
+        fixups.excludes(key, name, platform)
+    });
     for w in &warnings {
         eprint!("{}", render(w));
     }

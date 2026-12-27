@@ -66,16 +66,42 @@ pub fn prune(
     graph: &Graph,
     platforms: &BTreeMap<String, Platform>,
 ) -> (Matrix, Vec<PlatformWarning>) {
+    prune_with(graph, platforms, &|_, _, _| false)
+}
+
+/// [`prune`], with a second reason for a package to be absent on a platform:
+/// `excluded(snapshot_key, platform_name, platform)`, which a fixup's
+/// `exclude_platforms` answers. A required edge dropped only for that reason
+/// is neither recorded nor warned about — the fixup asked for it.
+pub fn prune_with(
+    graph: &Graph,
+    platforms: &BTreeMap<String, Platform>,
+    excluded: &dyn Fn(&str, &str, &Platform) -> bool,
+) -> (Matrix, Vec<PlatformWarning>) {
     let mut views = BTreeMap::new();
     let mut platforms_by_node: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut warnings = Vec::new();
+    // Per package: platforms its own fields admit, and of those the ones a
+    // fixup removed. Equal counts mean every exclusion was asked for.
+    let mut admitted_on: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
 
     for (platform_name, platform) in platforms {
         let mut nodes = BTreeSet::new();
         let mut pruned = BTreeSet::new();
+        // Admitted by the package's own fields, removed by a fixup.
+        let mut by_fixup = BTreeSet::new();
 
         for (key, node) in &graph.nodes {
-            if admits_platform(&node.meta, platform) {
+            let admitted = admits_platform(&node.meta, platform);
+            if admitted && excluded(key, platform_name, platform) {
+                by_fixup.insert(key.clone());
+            }
+            if admitted {
+                let c = admitted_on.entry(key.as_str()).or_default();
+                c.0 += 1;
+                c.1 += usize::from(by_fixup.contains(key));
+            }
+            if admitted && !by_fixup.contains(key) {
                 nodes.insert(key.clone());
                 platforms_by_node
                     .entry(key.clone())
@@ -96,7 +122,7 @@ pub fn prune(
                 if nodes.contains(&edge.target) {
                     continue;
                 }
-                if edge.kind == EdgeKind::Optional {
+                if edge.kind == EdgeKind::Optional || by_fixup.contains(&edge.target) {
                     continue;
                 }
                 dropped_required_edges.push(DroppedEdge {
@@ -130,6 +156,8 @@ pub fn prune(
         .nodes
         .keys()
         .filter(|k| !platforms_by_node.contains_key(*k))
+        // Excluded only by a fixup is not news: it was asked for.
+        .filter(|k| !admitted_on.get(k.as_str()).is_some_and(|(a, f)| a == f))
         .cloned()
         .collect();
     // Guarded on a non-empty platform set: with zero configured platforms,
@@ -512,5 +540,110 @@ mod tests {
         assert_eq!(m1.views, m2.views);
         assert_eq!(m1.platforms_by_node, m2.platforms_by_node);
         assert_eq!(w1, w2);
+    }
+
+    fn exclude(
+        keys: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str, &str, &Platform) -> bool {
+        move |k, p, _| keys.iter().any(|(kk, pp)| *kk == k && *pp == p)
+    }
+
+    #[test]
+    fn a_fixup_exclusion_applies_to_that_platform_only() {
+        let g = graph(vec![(
+            "app@1.0.0",
+            node("app", "1.0.0", meta(None, None), vec![]),
+        )]);
+        let (m, _) = prune_with(&g, &platforms(), &exclude(&[("app@1.0.0", "darwin-arm64")]));
+        assert!(m.views["darwin-arm64"].pruned.contains("app@1.0.0"));
+        assert!(!m.views["darwin-arm64"].nodes.contains("app@1.0.0"));
+        assert!(m.views["linux-x64-gnu"].nodes.contains("app@1.0.0"));
+        assert_eq!(
+            m.platforms_by_node["app@1.0.0"],
+            BTreeSet::from(["linux-x64-gnu".to_string()])
+        );
+    }
+
+    #[test]
+    fn excluded_everywhere_by_a_fixup_leaves_platforms_by_node() {
+        let g = graph(vec![(
+            "app@1.0.0",
+            node("app", "1.0.0", meta(None, None), vec![]),
+        )]);
+        let (m, _) = prune_with(
+            &g,
+            &platforms(),
+            &exclude(&[
+                ("app@1.0.0", "darwin-arm64"),
+                ("app@1.0.0", "linux-x64-gnu"),
+            ]),
+        );
+        assert!(!m.platforms_by_node.contains_key("app@1.0.0"));
+    }
+
+    #[test]
+    fn a_required_edge_dropped_by_a_fixup_is_silent() {
+        let g = graph(vec![
+            (
+                "my-app@1.0.0",
+                node(
+                    "my-app",
+                    "1.0.0",
+                    meta(None, None),
+                    vec![edge("dep", "dep@1.0.0", EdgeKind::Prod)],
+                ),
+            ),
+            ("dep@1.0.0", node("dep", "1.0.0", meta(None, None), vec![])),
+        ]);
+        let (m, warnings) =
+            prune_with(&g, &platforms(), &exclude(&[("dep@1.0.0", "darwin-arm64")]));
+        assert!(m.views["darwin-arm64"].dropped_required_edges.is_empty());
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| matches!(w, PlatformWarning::RequiredDependencyExcluded { .. }))
+        );
+    }
+
+    #[test]
+    fn excluded_everywhere_only_by_a_fixup_is_not_listed() {
+        let g = graph(vec![
+            ("app@1.0.0", node("app", "1.0.0", meta(None, None), vec![])),
+            (
+                "win@1.0.0",
+                node("win", "1.0.0", meta(Some(&["win32"]), None), vec![]),
+            ),
+        ]);
+        let (_, warnings) = prune_with(
+            &g,
+            &platforms(),
+            &exclude(&[
+                ("app@1.0.0", "darwin-arm64"),
+                ("app@1.0.0", "linux-x64-gnu"),
+            ]),
+        );
+        let listed: Vec<_> = warnings
+            .iter()
+            .filter_map(|w| match w {
+                PlatformWarning::ExcludedEverywhere { packages, .. } => Some(packages.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(listed, [vec!["win@1.0.0".to_string()]]);
+    }
+
+    #[test]
+    fn prune_is_prune_with_nothing_excluded() {
+        let g = graph(vec![
+            ("app@1.0.0", node("app", "1.0.0", meta(None, None), vec![])),
+            (
+                "fsevents@2.3.3",
+                node("fsevents", "2.3.3", meta(Some(&["darwin"]), None), vec![]),
+            ),
+        ]);
+        assert_eq!(
+            prune(&g, &platforms()),
+            prune_with(&g, &platforms(), &|_, _, _| false)
+        );
     }
 }

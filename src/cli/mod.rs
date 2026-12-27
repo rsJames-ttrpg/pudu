@@ -4,6 +4,7 @@ pub mod buckify;
 pub mod config_check;
 pub mod context;
 pub mod debug;
+pub mod fixups;
 pub mod init;
 pub mod stub;
 pub mod toolchain;
@@ -80,8 +81,11 @@ pub enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Manage the community fixup registry. [UNIMPLEMENTED — S7/S8]
-    Fixups,
+    /// Show a package's fixup; the registry commands are not implemented yet.
+    Fixups {
+        #[command(subcommand)]
+        command: Option<FixupsCommands>,
+    },
     /// Cross-check the lockfile against advisories. [UNIMPLEMENTED — Phase 2]
     Audit,
     /// Report unreferenced vendored tarballs. [UNIMPLEMENTED — Phase 2]
@@ -101,6 +105,15 @@ pub enum DebugCommands {
     PrintGraph,
     /// Print the per-platform pruning view as JSON.
     Platforms,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum FixupsCommands {
+    /// Print a package's effective fixup as TOML.
+    Show {
+        /// Package name, e.g. `debug` or `@scope/name`.
+        package: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -140,7 +153,10 @@ impl Cli {
             },
             Commands::Vendor { check, jobs } => vendor::run(check, jobs, no_network, verbose),
             Commands::Buckify { check } => buckify::run(check, verbose),
-            Commands::Fixups => Err(stub::unimplemented("fixups", "S7/S8")),
+            Commands::Fixups {
+                command: Some(FixupsCommands::Show { package }),
+            } => fixups::show(&package),
+            Commands::Fixups { command: None } => Err(stub::unimplemented("fixups", "S7/S8")),
             Commands::Audit => Err(stub::unimplemented("audit", "Phase 2")),
             Commands::Unused => Err(stub::unimplemented("unused", "Phase 2")),
             Commands::Debug { command } => match command {
