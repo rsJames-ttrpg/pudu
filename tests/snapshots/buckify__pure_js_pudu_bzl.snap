@@ -62,7 +62,10 @@ _EXTRACT = r'''
 // An overlay is a directory mirroring the package root. After the archive is
 // read, each of its files is written over the package at the same relative
 // path, so it replaces a packaged file or adds one. It holds regular files and
-// directories only; a symlink in it is an error.
+// directories only; a symlink in it is an error. Modes are normalised the same
+// for every file, but an overlay's source mode is not read: it comes from a
+// checkout, not from the package, so an overlay file is 0644, or 0755 when it
+// is a declared bin.
 //
 // Modelled on pnpm's own tar reader (store/cafs/src/parseTarball.ts): no tar
 // library, no system tar. Regular files only; the first path component is
@@ -170,13 +173,35 @@ function readOverlay(dir, files, bins) {
       else if (meta.isFile()) {
         files.set(within, {
           data: fs.readFileSync(full),
-          executable: (meta.mode & 0o111) !== 0 || bins.has(within),
+          executable: bins.has(within),
           entryPath: `overlay/${within}`,
+          overlay: true,
         });
       } else fail(`overlay entry "${within}" is not a regular file or directory`);
     }
   };
   walk(dir, "");
+}
+
+// A path cannot be a file and a directory. Checked before anything is written,
+// so a conflict between the overlay and the package fails with both paths named
+// and leaves the output untouched.
+function checkShapes(files) {
+  for (const [rel, file] of files) {
+    const parts = rel.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const parent = parts.slice(0, i).join("/");
+      const other = files.get(parent);
+      if (other === undefined) continue;
+      if (file.overlay || other.overlay) {
+        fail(
+          `the overlay and the package disagree on whether "${parent}" is a file or a directory ` +
+            `(${other.entryPath} is a file, ${file.entryPath} needs it to be a directory)`,
+        );
+      }
+      fail(`"${other.entryPath}" is a file, but "${file.entryPath}" needs "${parent}" to be a directory`);
+    }
+  }
 }
 
 function normalisedBin(bin) {
@@ -196,6 +221,7 @@ function main() {
   const [, , manifestPath, outDir] = process.argv;
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const archive = Array.isArray(manifest.archive) ? manifest.archive.join("") : manifest.archive;
+  const overlay = Array.isArray(manifest.overlay) ? manifest.overlay.join("") : manifest.overlay;
   const bins = new Set((manifest.bins || []).map(normalisedBin));
 
   let tar;
@@ -271,7 +297,8 @@ function main() {
     }
   }
 
-  if (manifest.overlay) readOverlay(manifest.overlay, files, bins);
+  if (overlay) readOverlay(overlay, files, bins);
+  checkShapes(files);
 
   // Resolved once, so that `out/` and `out` are the same directory and the
   // walk up from a file's directory ends at it (or at the filesystem root).

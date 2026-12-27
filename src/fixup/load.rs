@@ -358,6 +358,46 @@ fn check_overlay(dir: &Path, overlay: &str) -> Result<(), String> {
     if !target.is_dir() {
         return Err("does not name an existing directory".into());
     }
+    check_overlay_contents(&target, &target)
+}
+
+/// File names Buck reads as a package boundary: one inside an overlay would
+/// make the overlay a nested package and break its use as a source directory.
+const BUILD_FILE_NAMES: [&str; 4] = ["BUCK", "BUCK.v2", "TARGETS", "TARGETS.v2"];
+
+/// Every entry under `dir` is a regular file or a directory, and no file is a
+/// Buck build file. Nothing is followed, so a symlink is refused by name.
+fn check_overlay_contents(root: &Path, dir: &Path) -> Result<(), String> {
+    let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read `{}`: {e}", rel(dir)))?;
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("cannot read `{}`: {e}", rel(&path)))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "`{}` is a symlink, which an overlay cannot hold",
+                rel(&path)
+            ));
+        } else if meta.is_dir() {
+            check_overlay_contents(root, &path)?;
+        } else if !meta.is_file() {
+            return Err(format!(
+                "`{}` is not a regular file or directory",
+                rel(&path)
+            ));
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| BUILD_FILE_NAMES.contains(&n))
+        {
+            return Err(format!(
+                "`{}` is a Buck build file, which would make the overlay a nested Buck package",
+                rel(&path)
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -559,6 +599,54 @@ cpu = "arm64"
             matches!(&errs[..], [FixupError::BadOverlay { .. }]),
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn an_overlay_holding_a_buck_build_file_is_an_error_naming_it() {
+        for name in ["BUCK", "TARGETS", "BUCK.v2", "TARGETS.v2"] {
+            let tmp = tempfile::tempdir().unwrap();
+            write(
+                tmp.path(),
+                "fixups/a/fixups.toml",
+                "overlay = \"overlay\"\n",
+            );
+            write(tmp.path(), &format!("fixups/a/overlay/lib/{name}"), "x");
+            let errs = load(tmp.path()).unwrap_err();
+            match &errs[..] {
+                [FixupError::BadOverlay { reason, .. }] => {
+                    assert!(reason.contains(&format!("lib/{name}")), "{reason}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_an_overlay_is_an_error_naming_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "overlay = \"overlay\"\n",
+        );
+        write(tmp.path(), "fixups/a/overlay/ok.js", "1");
+        write(tmp.path(), "fixups/a/other/z", "1");
+        std::os::unix::fs::symlink(
+            tmp.path().join("fixups/a/other"),
+            tmp.path().join("fixups/a/overlay/dirlink"),
+        )
+        .unwrap();
+        let errs = load(tmp.path()).unwrap_err();
+        match &errs[..] {
+            [FixupError::BadOverlay { reason, .. }] => {
+                assert!(
+                    reason.contains("dirlink") && reason.contains("symlink"),
+                    "{reason}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

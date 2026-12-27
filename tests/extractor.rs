@@ -127,20 +127,27 @@ fn extract_overlaid(
     files: &[(&str, &str)],
     links: &[(&str, &str)],
 ) -> Run {
-    extract_inner(tgz, bins, "", Some((files, links)))
+    extract_inner(tgz, bins, "", Some((files, links, false)))
 }
 
-type Overlay<'a> = (&'a [(&'a str, &'a str)], &'a [(&'a str, &'a str)]);
+/// Files, links, and whether the manifest spells the overlay path as a list of
+/// fragments (as another buck2 may render an artifact). A file whose name ends
+/// in `.exec` is made executable at its source.
+type Overlay<'a> = (&'a [(&'a str, &'a str)], &'a [(&'a str, &'a str)], bool);
 
 fn extract_inner(tgz: &[u8], bins: &[&str], suffix: &str, overlay: Option<Overlay>) -> Run {
     let dir = tempfile::tempdir().unwrap();
     let overlay_dir = dir.path().join("overlay");
-    if let Some((files, links)) = overlay {
+    let fragments = overlay.is_some_and(|o| o.2);
+    if let Some((files, links, _)) = overlay {
         std::fs::create_dir(&overlay_dir).unwrap();
         for (rel, body) in files {
             let at = overlay_dir.join(rel);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            std::fs::write(at, body).unwrap();
+            std::fs::write(&at, body).unwrap();
+            if rel.ends_with(".exec") {
+                std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         for (rel, target) in links {
             let at = overlay_dir.join(rel);
@@ -156,7 +163,13 @@ fn extract_inner(tgz: &[u8], bins: &[&str], suffix: &str, overlay: Option<Overla
         serde_json::json!({
             "archive": archive,
             "bins": bins,
-            "overlay": overlay.map(|_| &overlay_dir),
+            "overlay": overlay.map(|_| if fragments {
+                let s = overlay_dir.to_string_lossy().into_owned();
+                let (a, b) = s.split_at(s.len() / 2);
+                serde_json::json!([a, b])
+            } else {
+                serde_json::json!(overlay_dir)
+            }),
         })
         .to_string(),
     )
@@ -572,4 +585,69 @@ fn a_symlink_in_the_overlay_is_refused() {
         &[("evil.js", "/etc/passwd")],
     );
     run.assert_failed_naming("evil.js");
+}
+
+#[test]
+fn an_overlay_path_given_as_fragments_is_joined() {
+    let run = extract_inner(
+        &plain_package(),
+        &[],
+        "",
+        Some((&[("index.js", "overlaid")], &[], true)),
+    );
+    run.assert_ok();
+    assert_eq!(run.read("index.js"), "overlaid");
+}
+
+#[test]
+fn a_symlinked_directory_in_the_overlay_is_refused_by_name() {
+    let run = extract_overlaid(&plain_package(), &[], &[], &[("linked", "/")]);
+    run.assert_failed_naming("linked");
+}
+
+#[test]
+fn an_overlay_files_source_mode_is_not_read() {
+    let run = extract_overlaid(
+        &plain_package(),
+        &[],
+        &[("tool.exec", "x"), ("plain.js", "y")],
+        &[],
+    );
+    run.assert_ok();
+    let l = listing(&run.out);
+    assert_eq!(l["tool.exec"], 0o644);
+    assert_eq!(l["plain.js"], 0o644);
+}
+
+#[test]
+fn an_overlay_file_where_the_package_has_a_directory_is_refused_before_writing() {
+    let tgz = Tar::default()
+        .file("package/lib/x.js", 0o644, "packaged")
+        .file("package/other.js", 0o644, "o")
+        .gz();
+    let run = extract_overlaid(&tgz, &[], &[("lib", "file")], &[]);
+    run.assert_failed_naming("\"lib\"");
+    assert!(run.stderr().contains("disagree"), "{}", run.stderr());
+    assert!(run.stderr().contains("overlay/lib") && run.stderr().contains("lib/x.js"));
+    assert!(!run.out.join("other.js").exists(), "nothing is written");
+}
+
+#[test]
+fn an_overlay_directory_where_the_package_has_a_file_is_refused_before_writing() {
+    let tgz = Tar::default()
+        .file("package/lib", 0o600, "packaged")
+        .file("package/other.js", 0o644, "o")
+        .gz();
+    let run = extract_overlaid(&tgz, &[], &[("lib/x.js", "x")], &[]);
+    run.assert_failed_naming("\"lib\"");
+    assert!(run.stderr().contains("disagree"), "{}", run.stderr());
+    assert!(
+        run.stderr().contains("overlay/lib/x.js"),
+        "{}",
+        run.stderr()
+    );
+    assert!(
+        !run.out.join("lib").exists(),
+        "nothing is written, so no chmod either"
+    );
 }
