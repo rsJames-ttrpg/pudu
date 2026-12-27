@@ -79,6 +79,153 @@ fn bins_of<'a>(
     bins.into_iter().flatten()
 }
 
+/// pnpm's answer when two packages put the same bin name in one `.bin`
+/// directory: `Greater` if `a`'s bin is linked over `b`'s.
+///
+/// A port of `compareCommandsInConflict` in `@pnpm/link-bins` (pnpm
+/// 10.21.0's `dist/pnpm.cjs`), which every `.bin` directory goes through —
+/// an importer's own, a package's dependencies', and the hoisted one:
+///
+/// ```js
+/// if (a.ownName && !b.ownName) return 1;
+/// if (!a.ownName && b.ownName) return -1;
+/// if (a.pkgName !== b.pkgName) return a.pkgName.localeCompare(b.pkgName);
+/// return semver.compare(a.pkgVersion, b.pkgVersion);
+/// ```
+///
+/// So the package named like the bin wins; then the package name that
+/// collates last; then the higher version. `ownName` compares the bin name
+/// with the package's own name, never the alias it is installed under, so
+/// `@scope/tool` does not own `tool`.
+fn compare_bin_claims(bin_name: &str, a: &Node, b: &Node) -> std::cmp::Ordering {
+    let owns = |n: &Node| n.name == bin_name;
+    owns(a)
+        .cmp(&owns(b))
+        .then_with(|| {
+            if a.name == b.name {
+                std::cmp::Ordering::Equal
+            } else {
+                collate(&a.name, &b.name)
+            }
+        })
+        .then_with(|| compare_versions(&a.version, &b.version))
+}
+
+/// `a.localeCompare(b)` for package names, as V8's ICU collation orders
+/// them under the root (and English) locale.
+///
+/// Each character npm allows in a package name (`a-z A-Z 0-9 - . _ ~ ! * '
+/// ( )`, plus `@` and `/` in a scoped name) has its own primary weight in
+/// the order `_ - ! . ' ( ) @ * / ~`, then the digits, then the letters, with
+/// a letter's two cases equal. Strings are compared on those weights first,
+/// a prefix before the longer string, and only when they tie, on case, lower
+/// before upper. No two of those characters contract or expand, so this is
+/// exact for them; the table was checked against node's `localeCompare`.
+///
+/// Limits, stated rather than guessed at: any other character (none is valid
+/// in a package name published today) sorts after all of these, by code
+/// point, which ICU need not agree with; and pnpm collates under the
+/// process's locale, where a few locales reorder letters (Danish `aa`,
+/// Estonian `z`), which this does not follow.
+fn collate(a: &str, b: &str) -> std::cmp::Ordering {
+    const PUNCTUATION: &str = "_-!.'()@*/~";
+    let weight = |c: char| -> (u32, bool) {
+        if let Some(i) = PUNCTUATION.find(c) {
+            (i as u32, false)
+        } else if c.is_ascii_digit() {
+            (PUNCTUATION.len() as u32 + (c as u32 - '0' as u32), false)
+        } else if c.is_ascii_alphabetic() {
+            let lower = c.to_ascii_lowercase();
+            (
+                PUNCTUATION.len() as u32 + 10 + (lower as u32 - 'a' as u32),
+                c.is_ascii_uppercase(),
+            )
+        } else {
+            (1000 + c as u32, false)
+        }
+    };
+    let primary = |s: &str| s.chars().map(|c| weight(c).0).collect::<Vec<_>>();
+    let case = |s: &str| s.chars().map(|c| weight(c).1).collect::<Vec<_>>();
+    primary(a)
+        .cmp(&primary(b))
+        .then_with(|| case(a).cmp(&case(b)))
+}
+
+/// `semver.compare(a, b)`: precedence by major, minor and patch, then a
+/// version without a prerelease above one with, then the prerelease
+/// identifiers one by one (numeric ones numerically and below alphanumeric
+/// ones, which compare as ASCII), more identifiers above fewer. Build
+/// metadata is ignored.
+///
+/// pnpm compares the `version` in each package's manifest, which is ordinary
+/// semver even for a git or tarball package. Pudu has only the lockfile's
+/// version for a node: for a git or tarball dependency that is the version
+/// part of its snapshot key, a URL-like string, and for a folded workspace
+/// package it is `file:<importer>`. For such a package this tie-break can
+/// therefore differ from pnpm's. To stay a total order, every version that
+/// does not parse as semver ranks below every one that does, and two that
+/// do not parse compare as plain strings.
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn parse(v: &str) -> Option<([u64; 3], Vec<&str>)> {
+        let v = v.split_once('+').map_or(v, |(v, _)| v);
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, p.split('.').collect()),
+            None => (v, Vec::new()),
+        };
+        let mut nums = core.split('.').map(|n| n.parse::<u64>().ok());
+        let parsed = [nums.next()??, nums.next()??, nums.next()??];
+        nums.next().is_none().then_some((parsed, pre))
+    }
+    let ((ca, pa), (cb, pb)) = match (parse(a), parse(b)) {
+        (Some(x), Some(y)) => (x, y),
+        (Some(_), None) => return Ordering::Greater,
+        (None, Some(_)) => return Ordering::Less,
+        (None, None) => return a.cmp(b),
+    };
+    ca.cmp(&cb)
+        .then_with(|| match (pa.is_empty(), pb.is_empty()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                for (x, y) in pa.iter().zip(&pb) {
+                    let o = match (x.parse::<u64>(), y.parse::<u64>()) {
+                        (Ok(x), Ok(y)) => x.cmp(&y),
+                        (Ok(_), Err(_)) => Ordering::Less,
+                        (Err(_), Ok(_)) => Ordering::Greater,
+                        (Err(_), Err(_)) => x.cmp(y),
+                    };
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                pa.len().cmp(&pb.len())
+            }
+        })
+}
+
+/// Link `dest`, a bin of `node`'s named `bin_name`, unless a package that
+/// pnpm prefers (`compare_bin_claims`) already holds it. `claims` remembers
+/// which package each bin link came from. On a tie (the same package and
+/// version) the first claim stays, as in pnpm's `reduce`.
+fn link_bin<'g>(
+    tree: &mut Tree,
+    claims: &mut BTreeMap<String, &'g Node>,
+    dest: String,
+    target: String,
+    bin_name: &str,
+    node: &'g Node,
+) {
+    if let Some(held) = claims.get(&dest)
+        && compare_bin_claims(bin_name, node, held) != std::cmp::Ordering::Greater
+    {
+        return;
+    }
+    claims.insert(dest.clone(), node);
+    tree.links.insert(dest, target);
+}
+
 /// Whether a tree of these root `kinds` follows an edge of this kind.
 ///
 /// Production edges always; optional edges only when the tree has optional
@@ -320,6 +467,9 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
     let (nodes, importer) = (spec.nodes, spec.importer);
     let mut tree = Tree::default();
     let reachable = reachable(graph, nodes, importer, spec.kinds);
+    // Which package each `.bin` link came from, so a later package with the
+    // same bin name replaces it only where pnpm would.
+    let mut claims: BTreeMap<String, &Node> = BTreeMap::new();
 
     // Copies and sibling links, one pass over the reachable nodes.
     for key in &reachable {
@@ -341,11 +491,20 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
             if !nodes.contains(&edge.target) {
                 continue;
             }
-            let dest = format!(".pnpm/{}/node_modules/{}", target_name(key), edge.link_name);
+            // A dependency named like the package itself cannot sit beside
+            // it, where the package's own directory is; pnpm links it inside
+            // the package's own `node_modules/` instead (`linkAllPkgs`'
+            // `selfDep`, pnpm 10.21.0).
+            let within = if edge.link_name == node.name {
+                format!("{0}/node_modules/{0}", node.name)
+            } else {
+                edge.link_name.clone()
+            };
+            let dest = format!(".pnpm/{}/node_modules/{within}", target_name(key));
             // From the link's own directory, climb to `.pnpm/`: two levels
             // for the `<tn>/node_modules/` pair, plus one more for each
-            // extra segment the link name itself occupies.
-            let climb = 2 + segments(&edge.link_name) - 1;
+            // segment of the path below it but the link's own name.
+            let climb = 2 + segments(&within) - 1;
             tree.links.insert(
                 dest,
                 format!(
@@ -360,7 +519,9 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
             // `.pnpm/<tn(k)>/node_modules/.bin/`. Three levels below
             // `.pnpm/`: `<tn>`, `node_modules`, `.bin`.
             for (bin_name, bin_path) in bins_of(entries, spec.manifests, target) {
-                tree.links.insert(
+                link_bin(
+                    &mut tree,
+                    &mut claims,
                     format!(".pnpm/{}/node_modules/.bin/{bin_name}", target_name(key)),
                     format!(
                         "{}{}/node_modules/{}/{bin_path}",
@@ -368,6 +529,8 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
                         target_name(&edge.target),
                         target.name
                     ),
+                    bin_name,
+                    target,
                 );
             }
         }
@@ -396,15 +559,19 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
         // A direct dependency's bins go in the importer's own `.bin/`, one
         // level below the tree root.
         for (bin_name, bin_path) in bins_of(entries, spec.manifests, node) {
-            tree.links.insert(
+            link_bin(
+                &mut tree,
+                &mut claims,
                 format!(".bin/{bin_name}"),
                 format!("{}{}/{bin_path}", up(1), store_path(key, &node.name)),
+                bin_name,
+                node,
             );
         }
     }
 
     if spec.hoist {
-        hoist_into(&mut tree, graph, entries, spec, &reachable);
+        hoist_into(&mut tree, &mut claims, graph, entries, spec, &reachable);
     }
 
     tree
@@ -433,9 +600,10 @@ fn installed_root_names(
 /// Planned over this importer's own roots and the platform's surviving
 /// keys, with the importer's own root link names pre-claimed — those pnpm
 /// would install, as its `currentSpecifiers` holds only those.
-fn hoist_into(
+fn hoist_into<'g>(
     tree: &mut Tree,
-    graph: &Graph,
+    claims: &mut BTreeMap<String, &'g Node>,
+    graph: &'g Graph,
     entries: &BTreeMap<String, Entry>,
     spec: &TreeSpec,
     reachable: &BTreeSet<String>,
@@ -467,7 +635,9 @@ fn hoist_into(
 
         // `.pnpm/node_modules/.bin/` is two levels below `.pnpm/`.
         for (bin_name, bin_path) in bins_of(entries, spec.manifests, node) {
-            tree.links.insert(
+            link_bin(
+                tree,
+                claims,
                 format!(".pnpm/node_modules/.bin/{bin_name}"),
                 format!(
                     "{}{}/node_modules/{}/{bin_path}",
@@ -475,6 +645,8 @@ fn hoist_into(
                     target_name(key),
                     node.name
                 ),
+                bin_name,
+                node,
             );
         }
     }
@@ -905,6 +1077,203 @@ snapshots:
         );
     }
 
+    /// `.` depends on `r`, whose two dependencies both expose the bin `x`.
+    /// Both are hoisted and both are in `r`'s own `.bin/`.
+    fn bin_conflict_tree(deps: &[(&str, &str)], bins: &[(&str, &str, &str)]) -> Tree {
+        let mut snapshots: Vec<(&str, &[(&str, &str)])> = vec![("r@1.0.0", deps)];
+        let keys: Vec<String> = deps
+            .iter()
+            .map(|(alias, value)| {
+                if value.contains('@') {
+                    value.to_string()
+                } else {
+                    format!("{alias}@{value}")
+                }
+            })
+            .collect();
+        for k in &keys {
+            snapshots.push((k.as_str(), &[]));
+        }
+        let graph = graph_of(&[("r", "1.0.0")], &snapshots);
+        hoisted_tree(&graph, &all_nodes(&graph), &entries(bins))
+    }
+
+    fn assert_bin_winner(t: &Tree, bin: &str, store_dir: &str, name: &str) {
+        assert_eq!(
+            t.links.get(&format!(".pnpm/node_modules/.bin/{bin}")),
+            Some(&format!("../../{store_dir}/node_modules/{name}/b.js")),
+            "hoisted .bin"
+        );
+        assert_eq!(
+            t.links
+                .get(&format!(".pnpm/r@1.0.0/node_modules/.bin/{bin}")),
+            Some(&format!("../../../{store_dir}/node_modules/{name}/b.js")),
+            "r's own .bin"
+        );
+    }
+
+    /// pnpm links the bin of the package named like it, even when another
+    /// package's alias sorts after it.
+    #[test]
+    fn a_package_named_like_the_bin_wins_it_over_one_sorting_later() {
+        let t = bin_conflict_tree(
+            &[("tool", "1.0.0"), ("tool-cli", "1.0.0")],
+            &[
+                ("tool@1.0.0", "tool", "b.js"),
+                ("tool-cli@1.0.0", "tool", "b.js"),
+            ],
+        );
+        assert_bin_winner(&t, "tool", "tool@1.0.0", "tool");
+    }
+
+    /// Between packages none of which owns the bin, the package name that
+    /// collates last wins: not the first alias, nor the last.
+    #[test]
+    fn between_non_owners_the_later_package_name_wins_not_the_later_alias() {
+        let t = bin_conflict_tree(
+            &[
+                ("a-alias", "alpha@1.0.0"),
+                ("b-alias", "zeta@1.0.0"),
+                ("c-alias", "mid@1.0.0"),
+            ],
+            &[
+                ("alpha@1.0.0", "x", "b.js"),
+                ("zeta@1.0.0", "x", "b.js"),
+                ("mid@1.0.0", "x", "b.js"),
+            ],
+        );
+        assert_bin_winner(&t, "x", "zeta@1.0.0", "zeta");
+    }
+
+    /// One package under three aliases: the highest version wins, held by
+    /// neither the first alias nor the last.
+    #[test]
+    fn between_two_versions_of_one_package_the_higher_wins() {
+        let t = bin_conflict_tree(
+            &[("a", "p@1.0.0"), ("b", "p@2.0.0"), ("c", "p@1.10.0")],
+            &[
+                ("p@1.0.0", "x", "b.js"),
+                ("p@2.0.0", "x", "b.js"),
+                ("p@1.10.0", "x", "b.js"),
+            ],
+        );
+        assert_bin_winner(&t, "x", "p@2.0.0", "p");
+    }
+
+    /// The importer's own `.bin/` resolves a conflict the same way.
+    #[test]
+    fn an_importers_own_bin_directory_prefers_the_owner_too() {
+        let graph = graph_of(
+            &[("tool", "1.0.0"), ("tool-cli", "1.0.0")],
+            &[("tool@1.0.0", &[]), ("tool-cli@1.0.0", &[])],
+        );
+        let t = build_tree(
+            &graph,
+            &all_nodes(&graph),
+            &entries(&[
+                ("tool@1.0.0", "tool", "b.js"),
+                ("tool-cli@1.0.0", "tool", "b.js"),
+            ]),
+            ".",
+        );
+        assert_eq!(
+            t.links.get(".bin/tool"),
+            Some(&"../.pnpm/tool@1.0.0/node_modules/tool/b.js".to_string())
+        );
+    }
+
+    #[test]
+    fn a_scoped_package_does_not_own_its_unscoped_bin_name() {
+        assert_eq!(
+            compare_bin_claims(
+                "tool",
+                &graph_of(&[], &[("@s/tool@1.0.0", &[])]).nodes["@s/tool@1.0.0"],
+                &graph_of(&[], &[("a@1.0.0", &[])]).nodes["a@1.0.0"],
+            ),
+            std::cmp::Ordering::Less,
+            "`@s/tool` collates before `a`, and owns nothing"
+        );
+    }
+
+    /// The character order checked against node's `localeCompare`.
+    #[test]
+    fn package_names_collate_as_locale_compare_does() {
+        use std::cmp::Ordering::*;
+        for (a, b, want) in [
+            ("a_b", "a-b", Less),
+            ("a-b", "a.b", Less),
+            ("a.b", "a0", Less),
+            ("@s/x", "a", Less),
+            ("a9", "aa", Less),
+            ("coffee-script", "coffeescript", Less),
+            ("ab", "aB", Less),
+            ("aB", "ac", Less),
+            ("Ab", "aa", Greater),
+            ("a", "a-b", Less),
+            ("same", "same", Equal),
+        ] {
+            assert_eq!(collate(a, b), want, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn versions_compare_as_semver_does() {
+        use std::cmp::Ordering::*;
+        for (a, b, want) in [
+            ("1.10.0", "1.9.0", Greater),
+            ("1.0.0", "1.0.0-rc.1", Greater),
+            ("1.0.0-rc.2", "1.0.0-rc.10", Less),
+            ("1.0.0-1", "1.0.0-alpha", Less),
+            ("1.0.0-alpha", "1.0.0-alpha.1", Less),
+            ("1.0.0+a", "1.0.0+b", Equal),
+            ("0.0.1", "file:packages/lib", Greater),
+            ("https://x/p.tgz", "1.0.0-rc.1", Less),
+            ("file:a", "file:b", Less),
+        ] {
+            assert_eq!(compare_versions(a, b), want, "{a} vs {b}");
+        }
+    }
+
+    /// A version that is not semver ranks below every one that is, so the
+    /// winner does not depend on the order the candidates are met in.
+    #[test]
+    fn a_non_semver_version_never_wins_whatever_the_order() {
+        let graph = graph_of(
+            &[],
+            &[
+                ("p@1.10.0", &[]),
+                ("p@1.9.0", &[]),
+                ("p@https://x/p.tgz", &[]),
+            ],
+        );
+        let nodes: Vec<&Node> = ["p@1.10.0", "p@1.9.0", "p@https://x/p.tgz"]
+            .iter()
+            .map(|k| &graph.nodes[*k])
+            .collect();
+        assert_eq!(nodes[2].version, "https://x/p.tgz");
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let winner = order
+                .iter()
+                .map(|&i| nodes[i])
+                .reduce(|held, next| {
+                    if compare_bin_claims("x", next, held) == std::cmp::Ordering::Greater {
+                        next
+                    } else {
+                        held
+                    }
+                })
+                .unwrap();
+            assert_eq!(winner.version, "1.10.0", "order {order:?}");
+        }
+    }
+
     #[test]
     fn hoisted_bins_are_linked_under_the_hoisted_dot_bin() {
         let graph = Graph::build(&lockfile()).unwrap();
@@ -1027,6 +1396,67 @@ snapshots:
                 &"../../../@jridgewell+set-array@1.2.1/node_modules/@jridgewell/set-array"
                     .to_string()
             )
+        );
+    }
+
+    /// `a@2.0.0` depends on `a@1.0.0` under its own name. Beside the package
+    /// is where `a@2.0.0`'s own copy sits, so pnpm links the dependency one
+    /// level in, under the package's own `node_modules/` (pnpm 10.21.0,
+    /// `linkAllPkgs`' `selfDep`).
+    #[test]
+    fn a_self_named_dependency_is_linked_inside_the_package_not_beside_it() {
+        let graph = graph_of(
+            &[("a", "2.0.0")],
+            &[("a@2.0.0", &[("a", "1.0.0")]), ("a@1.0.0", &[])],
+        );
+        let t = build_tree(&graph, &all_nodes(&graph), &entries(&[]), ".");
+        assert!(
+            !t.links.contains_key(".pnpm/a@2.0.0/node_modules/a"),
+            "that path is a@2.0.0's own copy: {:?}",
+            t.links
+        );
+        assert!(t.copies.contains_key(".pnpm/a@2.0.0/node_modules/a"));
+        // The link's directory is `.pnpm/a@2.0.0/node_modules/a/node_modules/`,
+        // four levels below `.pnpm/`.
+        assert_eq!(
+            t.links.get(".pnpm/a@2.0.0/node_modules/a/node_modules/a"),
+            Some(&"../../../../a@1.0.0/node_modules/a".to_string())
+        );
+    }
+
+    /// The same for `@s/a`: its name occupies two segments, at both the
+    /// package and the link, so the link's directory is six levels below
+    /// `.pnpm/`.
+    #[test]
+    fn a_scoped_self_named_dependency_climbs_the_extra_levels() {
+        let graph = graph_of(
+            &[("@s/a", "2.0.0")],
+            &[("@s/a@2.0.0", &[("@s/a", "1.0.0")]), ("@s/a@1.0.0", &[])],
+        );
+        let t = build_tree(&graph, &all_nodes(&graph), &entries(&[]), ".");
+        assert!(!t.links.contains_key(".pnpm/@s+a@2.0.0/node_modules/@s/a"));
+        assert_eq!(
+            t.links
+                .get(".pnpm/@s+a@2.0.0/node_modules/@s/a/node_modules/@s/a"),
+            Some(&"../../../../../../@s+a@1.0.0/node_modules/@s/a".to_string())
+        );
+    }
+
+    /// A self-named dependency that is not installed gets no inner link,
+    /// as a pruned sibling gets no sibling link.
+    #[test]
+    fn a_pruned_self_named_dependency_gets_no_inner_link() {
+        let graph = graph_of(
+            &[("a", "2.0.0")],
+            &[("a@2.0.0", &[("a", "1.0.0")]), ("a@1.0.0", &[])],
+        );
+        let nodes: BTreeSet<String> = ["a@2.0.0".to_string()].into();
+        let t = build_tree(&graph, &nodes, &entries(&[]), ".");
+        assert!(t.copies.contains_key(".pnpm/a@2.0.0/node_modules/a"));
+        assert!(
+            !t.links.keys().any(|k| k.starts_with(".pnpm/")),
+            "a link to a pruned package would dangle: {:?}",
+            t.links
         );
     }
 

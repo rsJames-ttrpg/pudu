@@ -1,0 +1,14 @@
+coffee-script@1.12.7	cake	bin/cake
+coffee-script@1.12.7	coffee	bin/coffee
+coffeescript@1.12.7	cake	bin/cake
+coffeescript@1.12.7	coffee	bin/coffee
+esprima@4.0.1	esparse	bin/esparse.js
+esprima@4.0.1	esvalidate	bin/esvalidate.js
+grunt-cli@1.5.0	grunt	bin/grunt
+grunt@1.6.3	grunt	bin/grunt
+js-yaml@3.15.3	js-yaml	bin/js-yaml.js
+nopt@5.0.0	nopt	bin/nopt.js
+resolve@1.22.14	resolve	bin/resolve
+rimraf@2.7.1	rimraf	bin.js
+which@1.3.1	which	bin/which
+which@2.0.2	node-which	bin/node-which
