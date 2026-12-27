@@ -1,0 +1,8 @@
+{
+  "name": "@hoist-collide/skipped",
+  "version": "1.0.0",
+  "private": true,
+  "optionalDependencies": {
+    "has-flag": "npm:fsevents@2.3.3"
+  }
+}

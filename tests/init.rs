@@ -438,15 +438,14 @@ fn existing_toolchain_warning_names_a_parsed_target_as_declared_not_assumed() {
     assert!(!stderr.contains("assumed `:my_node`"), "{stderr}");
 }
 
-/// I8: the `@root//` load label is anchored at the Buck cell root, not at
-/// init's own directory. Running below the lockfile directory must prefix
-/// the label with the path from that directory, and warn that the cell root
-/// is being guessed.
+/// With no `.buckconfig` anywhere, init's own directory is the cell root: no
+/// prefix is guessed from where the lockfile sits, none is recorded, and
+/// nothing is said about a guess.
 #[test]
-fn load_label_is_relative_to_the_lockfile_directory() {
+fn init_without_a_buckconfig_treats_its_own_directory_as_the_cell_root() {
     let d = tempfile::tempdir().unwrap();
     fs::write(d.path().join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
-    let nested = d.path().join("apps/web");
+    let nested = d.path().join("sub");
     fs::create_dir_all(&nested).unwrap();
 
     let out = pudu(&nested).arg("init").output().unwrap();
@@ -458,18 +457,14 @@ fn load_label_is_relative_to_the_lockfile_directory() {
 
     let buck = fs::read_to_string(nested.join("toolchains/BUCK")).unwrap();
     assert!(
-        buck.contains("load(\"@root//apps/web/third-party/js:toolchains.bzl\""),
-        "the load label must resolve to the real directory: {buck}"
+        buck.contains("load(\"@root//third-party/js:toolchains.bzl\""),
+        "{buck}"
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        stderr.contains("cell root"),
-        "an ambiguous cell root must be warned about: {stderr}"
-    );
-    assert!(
-        stderr.contains("pudu::init::cell_root_guess"),
-        "I4: the guess is a typed diagnostic:\n{stderr}"
-    );
+    assert!(!stderr.contains("guess"), "{stderr}");
+    assert!(!stderr.contains("cell root"), "{stderr}");
+    let config = fs::read_to_string(nested.join("pudu.toml")).unwrap();
+    assert!(!config.contains("package_prefix"), "{config}");
 }
 
 /// I8: at the lockfile directory itself there is no prefix and no warning.

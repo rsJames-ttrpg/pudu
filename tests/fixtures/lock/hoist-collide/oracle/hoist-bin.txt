@@ -1,0 +1,10 @@
+cake	coffeescript@1.12.7/node_modules/coffeescript/bin/cake
+coffee	coffeescript@1.12.7/node_modules/coffeescript/bin/coffee
+esparse	esprima@4.0.1/node_modules/esprima/bin/esparse.js
+esvalidate	esprima@4.0.1/node_modules/esprima/bin/esvalidate.js
+grunt	grunt@1.6.3/node_modules/grunt/bin/grunt
+js-yaml	js-yaml@3.15.3/node_modules/js-yaml/bin/js-yaml.js
+node-which	which@2.0.2/node_modules/which/bin/node-which
+nopt	nopt@5.0.0/node_modules/nopt/bin/nopt.js
+resolve	resolve@1.22.14/node_modules/resolve/bin/resolve
+rimraf	rimraf@2.7.1/node_modules/rimraf/bin.js

@@ -1037,20 +1037,6 @@ pub enum DeriveError {
 #[derive(Debug, Clone, PartialEq, Eq, Error, Diagnostic)]
 pub enum InitWarning {
     #[error(
-        "initializing in {init_root}, but pnpm-lock.yaml is in {lockfile_dir}; \
-         assuming the Buck cell root is the latter for the `@root//` load label in toolchains/BUCK"
-    )]
-    #[diagnostic(
-        severity(Warning),
-        code(pudu::init::cell_root_guess),
-        help("edit the load label in toolchains/BUCK if your cell root differs")
-    )]
-    CellRootGuess {
-        init_root: PathBuf,
-        lockfile_dir: PathBuf,
-    },
-
-    #[error(
         "{cell_root} holds a .buckconfig, so it is taken as the Buck cell root; labels get the prefix `{prefix}`"
     )]
     #[diagnostic(
