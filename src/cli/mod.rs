@@ -139,7 +139,7 @@ impl Cli {
                 ConfigCommands::Check { format } => config_check::run(format),
             },
             Commands::Vendor { check, jobs } => vendor::run(check, jobs, no_network, verbose),
-            Commands::Buckify { check } => buckify::run(check),
+            Commands::Buckify { check } => buckify::run(check, verbose),
             Commands::Fixups => Err(stub::unimplemented("fixups", "S7/S8")),
             Commands::Audit => Err(stub::unimplemented("audit", "Phase 2")),
             Commands::Unused => Err(stub::unimplemented("unused", "Phase 2")),

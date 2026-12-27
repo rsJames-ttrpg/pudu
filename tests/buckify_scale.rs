@@ -21,6 +21,10 @@ libc = "glibc"
 [platforms.darwin-arm64]
 os  = "darwin"
 cpu = "arm64"
+
+# esbuild has a postinstall; the lifecycle-script gate refuses it unless listed.
+[scripts]
+allow = ["esbuild"]
 "#;
 
 #[test]
