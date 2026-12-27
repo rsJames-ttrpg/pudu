@@ -276,10 +276,9 @@ fn render_tree(
 ) {
     out.push_str("\nnode_modules_tree(\n");
     out.push_str(&format!("    name = {},\n", starlark_string(name)));
-    // Archive copies and workspace copies share one dict, in destination
-    // order: the rule copies a workspace package's directory as it copies an
-    // extracted archive. The two maps never share a key, since
-    // `store::build` puts each node in exactly one of them.
+    // npm packages go in `copies` (execution dependencies in the rule).
+    // Workspace packages go in `workspace_copies` (ordinary dependencies):
+    // a workspace target can be a build result that depends on the platform.
     let copies: BTreeMap<&str, String> = tree
         .copies
         .iter()
@@ -289,13 +288,20 @@ fn render_tree(
                 format!("//{third_party_label}:{}", target_name(key)),
             )
         })
-        .chain(tree.workspace_copies.iter().filter_map(|(dest, importer)| {
-            Some((dest.as_str(), workspace_targets.get(importer)?.clone()))
-        }))
         .collect();
-    if !copies.is_empty() {
-        out.push_str("    copies = {\n");
-        for (dest, label) in &copies {
+    let workspace_copies: BTreeMap<&str, String> = tree
+        .workspace_copies
+        .iter()
+        .filter_map(|(dest, importer)| {
+            Some((dest.as_str(), workspace_targets.get(importer)?.clone()))
+        })
+        .collect();
+    for (attr, dict) in [("copies", &copies), ("workspace_copies", &workspace_copies)] {
+        if dict.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("    {attr} = {{\n"));
+        for (dest, label) in dict {
             out.push_str(&format!(
                 "        {}: {},\n",
                 starlark_string(dest),
@@ -660,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_copy_is_rendered_as_the_configured_label() {
+    fn a_workspace_copy_is_rendered_under_workspace_copies() {
         let table = one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]));
         let out = render(
             &table,
@@ -669,23 +675,25 @@ mod tests {
             &lib_target(),
         )
         .unwrap();
-        // One `copies` dict, in destination order: `.pnpm/left-pad…` sorts
-        // before `.pnpm/lib@…`.
         assert!(
             out.contains(
                 "    copies = {\n        \
-                 \".pnpm/left-pad@1.3.0/node_modules/left-pad\": \"//third-party/js:left-pad@1.3.0\",\n        \
-                 \".pnpm/lib@file+packages+lib/node_modules/lib\": \"//packages/lib:pkg\",\n    \
-                 },\n"
+                 \".pnpm/left-pad@1.3.0/node_modules/left-pad\": \"//third-party/js:left-pad@1.3.0\",\n    \
+                 },\n    workspace_copies = {\n        \
+                 \".pnpm/lib@file+packages+lib/node_modules/lib\": \"//packages/lib:pkg\",\n    },\n"
             ),
             "{out}"
         );
-        assert_eq!(out.matches("copies = {").count(), 1, "{out}");
+        assert_eq!(out.matches("copies = {").count(), 2, "{out}");
+        assert!(
+            !out.contains("\"//packages/lib:pkg\",\n    },\n    workspace"),
+            "{out}"
+        );
     }
 
-    /// A tree that is nothing but a workspace copy still renders `copies`.
+    /// A tree that is nothing but a workspace copy renders only `workspace_copies`.
     #[test]
-    fn a_tree_with_only_a_workspace_copy_renders_its_copies() {
+    fn a_tree_with_only_a_workspace_copy_renders_workspace_copies() {
         let mut tree = tree_of(&[], &[]);
         tree.workspace_copies.insert(
             ".pnpm/lib@file+packages+lib/node_modules/lib".to_string(),
@@ -695,11 +703,12 @@ mod tests {
         let out = render(&BTreeMap::new(), &trees, "third-party/js", &lib_target()).unwrap();
         assert!(
             out.contains(
-                "    copies = {\n        \
+                "    workspace_copies = {\n        \
                  \".pnpm/lib@file+packages+lib/node_modules/lib\": \"//packages/lib:pkg\",\n    },\n"
             ),
             "{out}"
         );
+        assert!(!out.contains("    copies = {"), "{out}");
     }
 
     #[test]
