@@ -27,6 +27,13 @@ fn fixture() -> tempfile::TempDir {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/01-pure-js");
     let tmp = tempfile::tempdir().unwrap();
     copy_dir(&dir, tmp.path());
+    // A local checkout may hold generated output left by an earlier run; a
+    // clean one does not. Start every test from the clean state.
+    let js = tmp.path().join("third-party/js");
+    for f in ["BUCK", "pudu.bzl"] {
+        let _ = std::fs::remove_file(js.join(f));
+    }
+    let _ = std::fs::remove_dir_all(js.join("config"));
     tmp
 }
 
@@ -69,9 +76,6 @@ fn no_fixups_directory_changes_nothing() {
 #[test]
 fn an_unknown_key_fails_buckify_with_exit_3_and_writes_nothing() {
     let tmp = fixture();
-    for f in FILES {
-        std::fs::remove_file(tmp.path().join("third-party/js").join(f)).unwrap();
-    }
     fixup(&tmp, "debug/fixups.toml", "bogus = 1\n");
     fixup(&tmp, "ms/fixups.toml", "extra_deps = []\n");
     let out = buckify(&tmp);
@@ -177,6 +181,7 @@ fn exclude_platforms_everywhere_makes_the_table_stale() {
 #[test]
 fn a_bin_override_replaces_the_bin_links() {
     let tmp = fixture();
+    assert!(buckify(&tmp).status.success());
     assert!(
         generated(&tmp, "BUCK").contains("\".bin/semver\":"),
         "the fixture has a semver bin"
