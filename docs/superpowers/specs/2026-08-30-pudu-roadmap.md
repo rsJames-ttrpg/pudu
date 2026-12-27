@@ -194,7 +194,7 @@ Debt filed: TD-S5.5-01 … TD-S5.5-14 in [`../TECH_DEBT.md`](../TECH_DEBT.md).
 
 ### S5.6 — Workspaces, musl, and the remaining platforms
 
-S5.6 is split into five pieces, each with its own spec and pull request: workspaces (S5.6a, done: [spec](./2026-12-26-pudu-s5.6a-workspaces-design.md)), CI coverage (S5.6b, done: [spec](./2026-12-26-pudu-s5.6b-ci-coverage-design.md), [plan](../plans/2026-12-26-pudu-s5.6b-ci-coverage.md)), musl (S5.6c, done: [spec](./2026-12-26-pudu-s5.6c-musl-design.md), [plan](../plans/2026-12-26-pudu-s5.6c-musl.md)), `node_run` hardening (S5.6d, done: [spec](./2026-12-27-pudu-s5.6d-node-run-design.md), [plan](../plans/2026-12-27-pudu-s5.6d-node-run.md)), and build cost.
+S5.6 was split into six pieces, each with its own spec and pull request, and all six are done: workspaces (S5.6a, done: [spec](./2026-12-26-pudu-s5.6a-workspaces-design.md)), CI coverage (S5.6b, done: [spec](./2026-12-26-pudu-s5.6b-ci-coverage-design.md), [plan](../plans/2026-12-26-pudu-s5.6b-ci-coverage.md)), musl (S5.6c, done: [spec](./2026-12-26-pudu-s5.6c-musl-design.md), [plan](../plans/2026-12-26-pudu-s5.6c-musl.md)), `node_run` hardening (S5.6d, done: [spec](./2026-12-27-pudu-s5.6d-node-run-design.md), [plan](../plans/2026-12-27-pudu-s5.6d-node-run.md)), build cost (S5.6e, done: [spec](./2026-12-27-pudu-s5.6e-build-cost-design.md), [plan](../plans/2026-12-27-pudu-s5.6e-build-cost.md)), and cleanup (S5.6f, done: [spec](./2026-12-27-pudu-s5.6f-cleanup-design.md), [plan](../plans/2026-12-27-pudu-s5.6f-cleanup.md)).
 
 **Scope:** What S5.5 left out because neither real project needed it.
 
@@ -204,9 +204,11 @@ S5.6 is split into five pieces, each with its own spec and pull request: workspa
 - **Done in S5.6b:** `06-layout`, in the `buck2-build` matrix: `[buck] package_prefix`, `[buck] toolchain_bzl`, a custom `[buck] node_toolchain`, and an importer with only dev dependencies whose production tree builds empty under Buck (TD-S5.5-11, closed).
 - **Done in S5.6c:** `04-musl`, in the `buck2-build` matrix: a platform pair differing only by libc, with the abi constraint on both and a lockfile that carries `libc`. CI checks that the glibc tree holds the gnu rollup and no musl one, that the musl tree (built with `--target-platforms`) holds the musl rollup and no gnu one, and that `node_run` bundles through the execution platform's tree for both `//:bundle` and the musl-configured `//:bundle-musl`, using a fixture-defined execution platform that carries the abi constraint (TD-S5.5-15). No musl host is run.
 - **Done in S5.6d:** `node_run` puts the tree's `.bin` and the toolchain's Node on `PATH` and runs a shell or native bin (TD-S5.5-09, -04, closed); a step that writes into the tree fails the build and created entries are removed (TD-S5.5-06, closed); `node_binary` and `node_test` get a `node_modules` that is a directory of links (TD-S5.5-02, narrowed). `04-musl` checks the `PATH` in CI. Prisma 7.2.0 was tried as a code generator and is documented in the README, not exercised in CI.
-- The remote-execution round trip of an output holding symlinks and hardlinks (TD-S5-01).
+- **Done in S5.6e:** a package is downloaded and unpacked once per execution platform, however many target platforms' trees are built (TD-S5.5-12, closed); Buck not using pudu's vendor cache is accepted (TD-S5.5-13).
+- **Done in S5.6f:** TD-S5.5-18, -16, -08, -17 and -14 are closed; re-checking the CI buck2 jobs when the buck2 pin is bumped (TD-S5.5-10) moved to S9.
+- Unscheduled: the remote-execution round trip of an output holding symlinks and hardlinks (TD-S5-01).
 - Unscheduled: a tool run by `node_binary` or `node_test` that writes inside a package directory still reaches the shared tree and nothing detects it (TD-S5.5-02, narrowed), and a tool that must write inside `node_modules` has no supported path (TD-S5.6d-01).
-- Smaller S5.5 follow-ups (TD-S5.5-08, -10, -12, -13, -14, -16, -17): the hoisting oracle gaining a workspace that pins the ordering rules it cannot distinguish today (TD-S5.5-08); and re-checking the CI buck2 jobs when the buck2 pin is bumped (TD-S5.5-10). The acceptance run adds these follow-ups: a CI fixture for the empty-tree case (TD-S5.5-11, closed in S5.6b), building the host tree once instead of twice (TD-S5.5-12), Buck using pudu's vendor cache (TD-S5.5-13), and tree-build failures that say why (TD-S5.5-14). The final review adds: an execution platform for `node_run` when trees are split by libc (TD-S5.5-15, exercised in S5.6c; accepted); a package depending on another version of itself under its own name, which fails the tree build with `EEXIST` (TD-S5.5-16); and a test, not only the acceptance run, for which package wins a hoisted `.bin` name (TD-S5.5-17).
+- The other S5.5 follow-ups are recorded in `docs/superpowers/TECH_DEBT.md`: the CI fixture for the empty-tree case (TD-S5.5-11, closed in S5.6b), `node_run`'s execution platform when trees are split by libc (TD-S5.5-15, exercised in S5.6c; accepted).
 
 **Exit criteria:**
 - `05-workspace` emits one tree per importer, including a `link:` dependency between importers, and `buck2 run` resolves through it.
@@ -220,14 +222,16 @@ S5.6 is split into five pieces, each with its own spec and pull request: workspa
 
 ### S6 — Lifecycle-script gate
 
-**Scope:** The script gate using `has_install_script` from `packages.toml`. The `[scripts] allow` acknowledgement list. The precise error message contracted in design §6.
+**Status:** done ([spec](./2026-12-27-pudu-s6-script-gate-design.md), [plan](../plans/2026-12-27-pudu-s6-script-gate.md)).
+
+**Scope:** The script gate using `has_install_script` from `packages.toml`. The `[scripts] allow` acknowledgement list. The error message is the one in the [S6 design](./2026-12-27-pudu-s6-script-gate-design.md): it lists every unlisted package and the `allow` line to paste.
 
 **Exit criteria:**
-- `09-install-script-error` asserts the error message byte-for-byte with the tuple substituted.
+- `09-install-script-error` asserts the S6 design's error message byte for byte (every unlisted package and the `allow` line to paste; see [the S6 design](./2026-12-27-pudu-s6-script-gate-design.md)).
 - A package on the `[scripts] allow` list emits normally with its script ignored, and the fact is reported at `-v`.
-- The error names `pudu fixups show <pkg>` as the next action.
+- The error prints the `allow` line to paste; it names `pudu fixups show <pkg>` once S7 adds the command.
 
-**Demo:** A fixture depending on a script-declaring package fails with the design's exact message; adding it to `allow` makes the build pass.
+**Demo:** A fixture depending on a script-declaring package fails with the S6 design's message ([design](./2026-12-27-pudu-s6-script-gate-design.md)), which lists every unlisted package and the `allow` line to paste; adding it to `allow` makes the build pass.
 
 **Touches:** `src/scripts.rs`, `src/cli/buckify.rs`.
 
@@ -318,7 +322,7 @@ Deferred deliberately; sequenced after real-world feedback.
      S5.5 (real projects build, arm64 cross-build)
                            │
                            ▼
-        S5.6 (workspaces, musl, macOS e2e, RE round trip)
+        S5.6 (workspaces, musl, macOS e2e, build cost, cleanup)
                            │
                            ▼
                    S6 (script gate)
@@ -357,11 +361,14 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S4 | [2026-09-01-pudu-s4-buck-emitter-design.md](./2026-09-01-pudu-s4-buck-emitter-design.md) | [2026-09-01-pudu-s4-buck-emitter.md](../plans/2026-09-01-pudu-s4-buck-emitter.md) | ✅ shipped |
 | S5 | [2026-09-10-pudu-s5-store-layout-design.md](./2026-09-10-pudu-s5-store-layout-design.md) | [2026-09-11-pudu-s5-store-layout.md](../plans/2026-09-11-pudu-s5-store-layout.md) | ✅ shipped (14 commits, 447 tests) |
 | S5.5 | [2026-12-25-pudu-s5.5-real-projects-arm64-design.md](./2026-12-25-pudu-s5.5-real-projects-arm64-design.md) | [2026-12-25-pudu-s5.5-real-projects-arm64.md](../plans/2026-12-25-pudu-s5.5-real-projects-arm64.md) | ✅ shipped |
-| S5.6a | [2026-12-26-pudu-s5.6a-workspaces-design.md](./2026-12-26-pudu-s5.6a-workspaces-design.md) | [2026-12-26-pudu-s5.6a-workspaces.md](../plans/2026-12-26-pudu-s5.6a-workspaces.md) | ✅ done (first of five S5.6 pieces) |
-| S5.6b | [2026-12-26-pudu-s5.6b-ci-coverage-design.md](./2026-12-26-pudu-s5.6b-ci-coverage-design.md) | [2026-12-26-pudu-s5.6b-ci-coverage.md](../plans/2026-12-26-pudu-s5.6b-ci-coverage.md) | ✅ done (second of five S5.6 pieces) |
-| S5.6c | [2026-12-26-pudu-s5.6c-musl-design.md](./2026-12-26-pudu-s5.6c-musl-design.md) | [2026-12-26-pudu-s5.6c-musl.md](../plans/2026-12-26-pudu-s5.6c-musl.md) | ✅ done (third of five S5.6 pieces) |
-| S5.6d | [2026-12-27-pudu-s5.6d-node-run-design.md](./2026-12-27-pudu-s5.6d-node-run-design.md) | [2026-12-27-pudu-s5.6d-node-run.md](../plans/2026-12-27-pudu-s5.6d-node-run.md) | ✅ done (fourth of five S5.6 pieces) |
-| S5.6e–S9 | (not yet written) | (not yet written) | ⬜ planned |
+| S5.6a | [2026-12-26-pudu-s5.6a-workspaces-design.md](./2026-12-26-pudu-s5.6a-workspaces-design.md) | [2026-12-26-pudu-s5.6a-workspaces.md](../plans/2026-12-26-pudu-s5.6a-workspaces.md) | ✅ done (first of six S5.6 pieces) |
+| S5.6b | [2026-12-26-pudu-s5.6b-ci-coverage-design.md](./2026-12-26-pudu-s5.6b-ci-coverage-design.md) | [2026-12-26-pudu-s5.6b-ci-coverage.md](../plans/2026-12-26-pudu-s5.6b-ci-coverage.md) | ✅ done (second of six S5.6 pieces) |
+| S5.6c | [2026-12-26-pudu-s5.6c-musl-design.md](./2026-12-26-pudu-s5.6c-musl-design.md) | [2026-12-26-pudu-s5.6c-musl.md](../plans/2026-12-26-pudu-s5.6c-musl.md) | ✅ done (third of six S5.6 pieces) |
+| S5.6d | [2026-12-27-pudu-s5.6d-node-run-design.md](./2026-12-27-pudu-s5.6d-node-run-design.md) | [2026-12-27-pudu-s5.6d-node-run.md](../plans/2026-12-27-pudu-s5.6d-node-run.md) | ✅ done (fourth of six S5.6 pieces) |
+| S5.6e | [2026-12-27-pudu-s5.6e-build-cost-design.md](./2026-12-27-pudu-s5.6e-build-cost-design.md) | [2026-12-27-pudu-s5.6e-build-cost.md](../plans/2026-12-27-pudu-s5.6e-build-cost.md) | ✅ done (fifth of six S5.6 pieces) |
+| S5.6f | [2026-12-27-pudu-s5.6f-cleanup-design.md](./2026-12-27-pudu-s5.6f-cleanup-design.md) | [2026-12-27-pudu-s5.6f-cleanup.md](../plans/2026-12-27-pudu-s5.6f-cleanup.md) | ✅ done (sixth of six S5.6 pieces) |
+| S6 | [2026-12-27-pudu-s6-script-gate-design.md](./2026-12-27-pudu-s6-script-gate-design.md) | [2026-12-27-pudu-s6-script-gate.md](../plans/2026-12-27-pudu-s6-script-gate.md) | ✅ done |
+| S7–S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
 

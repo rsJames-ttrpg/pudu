@@ -1,0 +1,9 @@
+lockfile_path = "pnpm-lock.yaml"
+third_party_dir = "third-party/js"
+
+[platforms.linux-x64]
+os = "linux"
+cpu = "x64"
+
+[registry]
+default = "https://registry.npmjs.org"

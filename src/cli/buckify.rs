@@ -29,7 +29,7 @@ use crate::packages::{self, Loaded};
 use crate::platform::prune::prune;
 use crate::workspace::{self, Folded};
 
-pub fn run(check: bool) -> Result<()> {
+pub fn run(check: bool, verbose: bool) -> Result<()> {
     let (config, lockfile) = load_validated()?;
 
     let graph = Graph::build(&lockfile)?;
@@ -87,6 +87,20 @@ pub fn run(check: bool) -> Result<()> {
         Loaded::Present(t) => &t.entries,
         Loaded::Absent | Loaded::WrongVersion(_) => &empty,
     };
+
+    // Before any write: a package with a lifecycle script needs a human's
+    // acknowledgement in `[scripts] allow`.
+    let report = crate::scripts::gate(entries, &config.scripts.allow)?;
+    if verbose {
+        for key in &report.allowed {
+            eprintln!("note: {key}: lifecycle script not run (allowed in pudu.toml)");
+        }
+    }
+    for name in &report.unused_allow {
+        eprintln!(
+            "warning: `[scripts] allow` entry `{name}` matches no package with a lifecycle script"
+        );
+    }
 
     // Every importer the lockfile lists, including one with no dependencies
     // at all: it has no roots, but still gets its two (empty) trees.
