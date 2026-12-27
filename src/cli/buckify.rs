@@ -21,7 +21,7 @@ use anyhow::Result;
 
 use crate::buck;
 use crate::buck::emit::TreeId;
-use crate::cli::context::{load_fixups, load_validated};
+use crate::cli::context::{load_fixups_checked, load_validated};
 use crate::cli::vendor::build_plan;
 use crate::error::{CliError, ConfigError, FixupError, VendorError, WorkspaceError, render};
 use crate::lock::{Graph, RootKind};
@@ -46,7 +46,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
         }
         .into());
     }
-    let fixups = load_fixups(&config, &graph)?;
+    let fixups = load_fixups_checked(&config, &graph)?;
     let (matrix, warnings) = prune_with(&graph, &config.platforms, &|key, name, platform| {
         fixups.excludes(key, name, platform)
     });

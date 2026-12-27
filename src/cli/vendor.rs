@@ -12,9 +12,14 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use crate::cache::Cache;
-use crate::cli::context::{load_fixups, load_validated};
-use crate::error::{VendorError, VendorWarning, render};
+use crate::cli::context::{
+    load_fixups_checked, load_fixups_with, load_validated, lockfile_names, registry_value,
+    reject_git_registry,
+};
+use crate::config::{Config, FixupRegistry};
+use crate::error::{CliError, VendorError, VendorWarning, render};
 use crate::fetch::{Fetcher, Request};
+use crate::fixup::snapshot;
 use crate::lock::Graph;
 use crate::lock::types::Resolution;
 use crate::packages::{self, Entry, Expected, Loaded, PackageTable};
@@ -42,7 +47,24 @@ pub fn run(check: bool, jobs: usize, no_network: bool, verbose: bool) -> Result<
     let (config, lockfile) = load_validated()?;
 
     let graph = Graph::build(&lockfile)?;
-    let fixups = load_fixups(&config, &graph)?;
+    let base = std::env::current_dir()?;
+    let third_party_dir = base.join(&config.third_party_dir);
+
+    // `--check` reads only the committed snapshot, after checking it is
+    // current. A real run stages the registry first, so the plan sees the
+    // community layer, and installs the snapshot only after the downloads.
+    let mut snapshot = Snapshot::Remove;
+    let fixups = if check {
+        load_fixups_checked(&config, &graph)?
+    } else {
+        reject_git_registry(&config)?;
+        snapshot = stage_snapshot(&config, &graph, &third_party_dir)?;
+        let community = match &snapshot {
+            Snapshot::Install(dir) => Some(dir.path()),
+            Snapshot::Remove => None,
+        };
+        load_fixups_with(&config, &graph, community)?
+    };
     let (matrix, warnings) = prune_with(&graph, &config.platforms, &|key, name, platform| {
         fixups.excludes(key, name, platform)
     });
@@ -52,14 +74,89 @@ pub fn run(check: bool, jobs: usize, no_network: bool, verbose: bool) -> Result<
 
     let plan = build_plan(&graph, &matrix, &config, &fixups)?;
 
-    let base = std::env::current_dir()?;
-    let table_path = base.join(&config.third_party_dir).join("packages.toml");
+    let table_path = third_party_dir.join("packages.toml");
     let loaded = packages::load(&table_path)?;
 
     if check {
         return run_check(&plan, &loaded);
     }
-    run_vendor(plan, loaded, &table_path, jobs, no_network, verbose)
+    run_vendor(
+        plan,
+        loaded,
+        &table_path,
+        snapshot,
+        jobs,
+        no_network,
+        verbose,
+    )
+}
+
+/// What `vendor` does to `<third_party_dir>/community-fixups` once the
+/// downloads have succeeded.
+enum Snapshot {
+    /// Registry `none`: remove the directory if there is one.
+    Remove,
+    /// Replace the directory with this staged one.
+    Install(tempfile::TempDir),
+}
+
+/// Copy the registry's applicable fixups into a fresh directory beside the
+/// final one (so installing is a rename), or `Remove` when there is no
+/// registry. Fixup errors are all printed, and nothing is left behind.
+fn stage_snapshot(config: &Config, graph: &Graph, third_party_dir: &Path) -> Result<Snapshot> {
+    let FixupRegistry::File(registry) = &config.fixups.registry else {
+        return Ok(Snapshot::Remove);
+    };
+    let value = registry_value(config).unwrap_or_default();
+    std::fs::create_dir_all(third_party_dir)
+        .with_context(|| format!("creating {}", third_party_dir.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".pudu-community-")
+        .tempdir_in(third_party_dir)
+        .with_context(|| {
+            format!(
+                "creating a temporary directory in {}",
+                third_party_dir.display()
+            )
+        })?;
+    match snapshot::stage(registry, &value, &lockfile_names(graph), staging.path()) {
+        Ok(_) => Ok(Snapshot::Install(staging)),
+        Err(errors) => {
+            for e in &errors {
+                eprint!("{}", render(e));
+            }
+            Err(CliError::FixupsInvalid {
+                count: errors.len(),
+            }
+            .into())
+        }
+    }
+}
+
+fn install_snapshot(third_party_dir: &Path, snapshot: Snapshot) -> Result<()> {
+    let dest = third_party_dir.join(snapshot::DIR);
+    match std::fs::symlink_metadata(&dest) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&dest),
+        Ok(_) => std::fs::remove_file(&dest),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+    .with_context(|| format!("removing {}", dest.display()))?;
+    if let Snapshot::Install(staged) = snapshot {
+        // A temporary directory is private to its owner; the snapshot should
+        // look like any other directory the user's umask would create.
+        #[cfg(unix)]
+        if let Some(mode) = crate::fsutil::probe_umask_mode(third_party_dir) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                staged.path(),
+                std::fs::Permissions::from_mode(mode | 0o111),
+            );
+        }
+        std::fs::rename(staged.path(), &dest)
+            .with_context(|| format!("installing {}", dest.display()))?;
+    }
+    Ok(())
 }
 
 /// Resolve every surviving package to a URL and an integrity, with no
@@ -190,6 +287,7 @@ fn run_vendor(
     plan: Plan,
     loaded: Loaded,
     table_path: &Path,
+    snapshot: Snapshot,
     jobs: usize,
     no_network: bool,
     verbose: bool,
@@ -278,6 +376,10 @@ fn run_vendor(
         return Err(failures.swap_remove(0).into());
     }
 
+    // Downloads done: the snapshot goes in first, then the table. A failure
+    // between the two leaves a snapshot newer than the table, which the next
+    // `--check` reports.
+    install_snapshot(table_path.parent().unwrap_or(Path::new(".")), snapshot)?;
     let table = PackageTable { entries };
     write_atomic(table_path, &table.render())?;
     eprintln!(
