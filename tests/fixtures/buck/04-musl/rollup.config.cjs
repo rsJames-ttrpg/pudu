@@ -1,6 +1,6 @@
 // Run by the `bundle-spawn` target. rollup and node are started by name, so
-// this config loads only when node_run has put the tree's .bin and the
-// toolchain's Node on PATH.
+// rollup is found only because node_run puts the tree's .bin on PATH; node is
+// started by name as well.
 const { execFileSync } = require("child_process");
 const rollup = execFileSync("rollup", ["--version"], { encoding: "utf8" }).trim();
 const node = execFileSync("node", ["--version"], { encoding: "utf8" }).trim();

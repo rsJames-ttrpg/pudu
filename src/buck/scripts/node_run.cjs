@@ -83,20 +83,35 @@ function linkTree(tree, into) {
 
 // What the tree holds, by path relative to its root, never following a link:
 // a directory, a symlink with its target, or a file with its size and mtime.
+// An entry that vanishes during the walk is skipped: another action sharing
+// the tree may be removing the entries it created, between our readdir and
+// our lstat.
 function snapshot(root) {
   const seen = new Map();
+  const vanished = (e) => e.code === "ENOENT" || e.code === "ENOTDIR";
   (function walk(dir, rel) {
-    for (const name of fs.readdirSync(dir)) {
+    let names;
+    try {
+      names = fs.readdirSync(dir);
+    } catch (e) {
+      if (vanished(e)) return;
+      throw e;
+    }
+    for (const name of names) {
       const p = path.join(dir, name);
       const r = rel === "" ? name : `${rel}/${name}`;
-      const st = fs.lstatSync(p, { bigint: true });
-      if (st.isSymbolicLink()) {
-        seen.set(r, `l ${fs.readlinkSync(p)}`);
-      } else if (st.isDirectory()) {
-        seen.set(r, "d");
-        walk(p, r);
-      } else {
-        seen.set(r, `f ${st.size} ${st.mtimeNs}`);
+      try {
+        const st = fs.lstatSync(p, { bigint: true });
+        if (st.isSymbolicLink()) {
+          seen.set(r, `l ${fs.readlinkSync(p)}`);
+        } else if (st.isDirectory()) {
+          seen.set(r, "d");
+          walk(p, r);
+        } else {
+          seen.set(r, `f ${st.size} ${st.mtimeNs}`);
+        }
+      } catch (e) {
+        if (!vanished(e)) throw e;
       }
     }
   })(root, "");
@@ -117,19 +132,28 @@ function compare(root, before) {
     else if (after.get(r) !== v) changes.push([r, "modified "]);
   }
   if (changes.length === 0) return null;
+  // A removal that fails (a read-only directory, say) is reported, not thrown.
+  const stuck = new Set();
   for (const [r, kind] of changes) {
-    if (kind === "created  ") fs.rmSync(path.join(root, r), { recursive: true, force: true });
+    if (kind !== "created  ") continue;
+    try {
+      fs.rmSync(path.join(root, r), { recursive: true, force: true });
+    } catch (e) {
+      stuck.add(r);
+    }
   }
   changes.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const lines = [
     "node_run: the steps wrote into the node_modules tree, which every target using it shares:",
-    ...changes.slice(0, 10).map(([r, kind]) => `  ${kind} ${r}`),
+    ...changes
+      .slice(0, 10)
+      .map(([r, kind]) => `  ${kind} ${r}${stuck.has(r) ? " (could not be removed)" : ""}`),
   ];
   if (changes.length > 10) lines.push(`  … and ${changes.length - 10} more`);
-  if (changes.some(([, kind]) => kind === "created  ")) {
+  if (stuck.size === 0 && changes.some(([, kind]) => kind === "created  ")) {
     lines.push("The created entries have been removed.");
   }
-  if (changes.some(([, kind]) => kind !== "created  ")) {
+  if (stuck.size > 0 || changes.some(([, kind]) => kind !== "created  ")) {
     lines.push("The tree is damaged: run `buck2 clean` to rebuild it.");
   }
   lines.push(
@@ -144,7 +168,7 @@ function compare(root, before) {
 // file. A Node script is run by this same Node (so it needs no execute bit
 // and no `node` on PATH); a native executable or a script for another
 // interpreter is run directly, which needs its execute bit.
-const NATIVE_MAGIC = ["7f454c46", "feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe"];
+const NATIVE_MAGIC = ["7f454c46", "feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe", "cafebabf"];
 
 // How a target is started, from its first bytes: "node" or "direct".
 function startKind(script) {
@@ -187,7 +211,16 @@ function runStep(step, index, nodeModules, env) {
   }
   const opts = { cwd: work, env, stdio: "inherit" };
   let r;
-  if (startKind(script) === "node") {
+  let kind;
+  try {
+    kind = startKind(script);
+  } catch (e) {
+    throw new StepError(
+      `node_run: step ${index + 1} (${shown}) could not start: cannot read bin ${bin} ` +
+        `(${script}): ${e.message}`,
+    );
+  }
+  if (kind === "node") {
     r = spawnSync(process.execPath, [script, ...args], opts);
   } else {
     try {
@@ -225,22 +258,29 @@ try {
   // `.bin` first and this Node's directory next, so a step's tools can run
   // each other and `node` by name; the inherited PATH follows, and an `env`
   // entry wins over all of it.
-  const inherited = process.env.PATH === undefined ? [] : [process.env.PATH];
+  // An empty inherited PATH is left out: an empty segment means the working
+  // directory.
+  const inherited =
+    typeof process.env.PATH === "string" && process.env.PATH !== "" ? [process.env.PATH] : [];
   const PATH = [path.join(nodeModules, ".bin"), path.dirname(process.execPath), ...inherited].join(
     path.delimiter,
   );
   const env = { ...process.env, PATH, ...manifest.env };
+  // Whatever the steps throw, the tree is compared afterwards; a step's own
+  // failure is printed first, and an unexpected error is rethrown after.
   let failure = null;
+  let unexpected = null;
   try {
     manifest.steps.forEach((step, i) => runStep(step, i, nodeModules, env));
   } catch (e) {
-    if (!(e instanceof StepError)) throw e;
-    failure = e;
+    if (e instanceof StepError) failure = e;
+    else unexpected = e;
   }
+  if (failure) console.error(failure.message);
   const damage = compare(realTree, before);
+  if (damage) console.error(damage);
+  if (unexpected) throw unexpected;
   if (failure || damage) {
-    if (failure) console.error(failure.message);
-    if (damage) console.error(damage);
     process.exitCode = 1;
   } else {
     const produced = path.join(work, out);

@@ -287,8 +287,9 @@ def _node_run_impl(ctx):
     scratch. Any other write into the tree (into a package, say) is detected
     afterwards and fails the action: created entries are removed, and the
     message names what changed.
-    Steps, environment and paths travel as a JSON manifest, and each step is
-    run by the toolchain's Node with no shell.
+    Steps, environment and paths travel as a JSON manifest, and no step goes
+    through a shell. A Node script is run by the toolchain's Node; a shell
+    script or native executable is executed directly.
     """
     tree = ctx.attrs.node_modules[DefaultInfo].default_outputs[0]
     out = ctx.actions.declare_output("out", ctx.attrs.out)
