@@ -37,6 +37,10 @@ switch (cmd) {
   case "resolve": put(a[1], require.resolve(a[0])); break;
   case "env": put(a[1], String(process.env[a[0]])); break;
   case "cwd": put(a[0], process.cwd()); break;
+  case "spawn": {
+    const r = require("child_process").spawnSync(a[0], a.slice(1), { stdio: "inherit" });
+    process.exit(r.error ? 1 : r.status === null ? 1 : r.status);
+  }
   case "lstat": {
     const st = fs.lstatSync(a[0]);
     put(a[1], st.isSymbolicLink() ? "link" : st.isDirectory() ? "dir" : "file");
@@ -47,6 +51,16 @@ switch (cmd) {
     put(a[1], require(p) + " " + p);
     break;
   }
+  case "write-in-pkg": put(path.join(__dirname, a[0]), a[1]); break;
+  case "append-self": fs.appendFileSync(__filename, "\n"); break;
+  case "remove-in-pkg": fs.rmSync(path.join(__dirname, a[0])); break;
+  case "locked-dir": {
+    const d = path.join(__dirname, a[0]);
+    put(path.join(d, "f"), "1");
+    fs.chmodSync(d, 0o555);
+    break;
+  }
+  case "link-in-pkg": fs.symlinkSync(a[1], path.join(__dirname, a[0])); break;
   default: throw new Error("unknown command " + cmd);
 }
 "#;
@@ -90,6 +104,16 @@ fn fake_tree(root: &Path) {
     l("tool", ".pnpm/tool@1.0.0/node_modules/tool");
     l("@sc/pkg", "../.pnpm/@sc+pkg@1.0.0/node_modules/@sc/pkg");
     l(".bin/tool", "../.pnpm/tool@1.0.0/node_modules/tool/cli.js");
+    let sh = ".pnpm/sh-tool@1.0.0/node_modules/sh-tool/run.sh";
+    w(
+        sh,
+        "#!/bin/sh\nmkdir -p \"$(dirname \"$2\")\" && printf '%s' \"$1\" > \"$2\"\n",
+    );
+    std::fs::set_permissions(root.join(sh), std::fs::Permissions::from_mode(0o755)).unwrap();
+    l(
+        ".bin/sh-tool",
+        "../.pnpm/sh-tool@1.0.0/node_modules/sh-tool/run.sh",
+    );
 }
 
 /// One run of the script.
@@ -155,6 +179,8 @@ struct Spec<'a> {
     steps: Value,
     env: Value,
     out: &'a str,
+    /// Runs Node by absolute path with `PATH=""`.
+    empty_path: bool,
 }
 
 impl Default for Spec<'_> {
@@ -165,6 +191,7 @@ impl Default for Spec<'_> {
             steps: json!([]),
             env: json!({}),
             out: "out",
+            empty_path: false,
         }
     }
 }
@@ -219,7 +246,18 @@ fn node_run(spec: Spec) -> Run {
     let script = scripts.join("node_run.cjs");
     std::fs::write(&script, NODE_RUN_CJS).unwrap();
 
-    let output = match std::process::Command::new("node")
+    let mut command = if spec.empty_path {
+        let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join("node"))
+            .find(|p| p.is_file())
+            .expect("node on PATH");
+        let mut c = std::process::Command::new(node);
+        c.env("PATH", "");
+        c
+    } else {
+        std::process::Command::new("node")
+    };
+    let output = match command
         .arg(&script)
         .arg(&manifest)
         .arg(root.join("result"))
@@ -530,4 +568,330 @@ fn the_working_directory_is_stable_under_buck_scratch_path() {
     let first = cwd_of_one_run();
     assert_eq!(first, cwd_of_one_run());
     assert_eq!(first, "/work");
+}
+
+/// Like [`node_run`], but `extra` first adds to the tree (more bins). The
+/// manifest has no sources.
+fn node_run_with(spec: Spec, extra: impl FnOnce(&Path)) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fake_tree(&root.join("tree"));
+    extra(&root.join("tree"));
+    std::fs::create_dir(root.join("scratch")).unwrap();
+    let manifest = root.join("manifest.json");
+    std::fs::write(
+        &manifest,
+        json!({
+            "srcs": {},
+            "node_modules": root.join("tree"),
+            "steps": spec.steps,
+            "env": spec.env,
+            "out": spec.out,
+            "scratch": root.join("scratch"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let script = root.join("node_run.cjs");
+    std::fs::write(&script, NODE_RUN_CJS).unwrap();
+    let output = std::process::Command::new("node")
+        .arg(&script)
+        .arg(&manifest)
+        .arg(root.join("result"))
+        .output()
+        .unwrap();
+    Run {
+        output,
+        root,
+        _dir: dir,
+    }
+}
+
+/// Adds a bin `name` whose store file has `body` and `mode`.
+fn add_bin(tree: &Path, name: &str, body: &[u8], mode: u32) {
+    let rel = format!(".pnpm/{name}@1.0.0/node_modules/{name}/bin");
+    let file = tree.join(&rel);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, body).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    symlink(format!("../{rel}"), tree.join(".bin").join(name)).unwrap();
+}
+
+#[test]
+fn a_step_can_name_a_shell_script_bin() {
+    let run = node_run(Spec {
+        steps: json!([["sh-tool", "hello", "out/x"]]),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    assert_eq!(run.read("x"), "hello");
+}
+
+#[test]
+fn a_step_finds_the_trees_bins_by_name() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "spawn", "sh-tool", "hi", "out/x"]]),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    assert_eq!(run.read("x"), "hi");
+}
+
+#[test]
+fn a_step_finds_node_by_name() {
+    let run = node_run(Spec {
+        steps: json!([[
+            "tool",
+            "spawn",
+            "node",
+            "-e",
+            "require('fs').mkdirSync('out');require('fs').writeFileSync('out/n','n')"
+        ]]),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    assert_eq!(run.read("n"), "n");
+}
+
+#[test]
+fn path_starts_with_the_bin_directory_then_nodes_directory() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "env", "PATH", "out/p"]]),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    let p = run.read("p");
+    let mut segs = p.split(':');
+    assert!(segs.next().unwrap().ends_with("/node_modules/.bin"), "{p}");
+    assert!(
+        Path::new(segs.next().unwrap()).join("node").is_file(),
+        "{p}"
+    );
+}
+
+#[test]
+fn a_path_in_env_wins() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "env", "PATH", "out/p"]]),
+        env: json!({"PATH": "/nonexistent"}),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    assert_eq!(run.read("p"), "/nonexistent");
+}
+
+#[test]
+fn a_native_executable_bin_is_run_directly() {
+    let sh = std::fs::canonicalize("/bin/sh").unwrap();
+    let run = node_run_with(
+        Spec {
+            steps: json!([["native", "-c", "mkdir -p out && printf ok > out/x"]]),
+            ..Spec::default()
+        },
+        |tree| {
+            let rel = ".pnpm/native@1.0.0/node_modules/native/bin";
+            let file = tree.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::copy(&sh, &file).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            symlink(format!("../{rel}"), tree.join(".bin/native")).unwrap();
+        },
+    );
+    run.assert_ok();
+    assert_eq!(run.read("x"), "ok");
+}
+
+#[test]
+fn a_node_shebang_bin_that_is_not_executable_still_runs() {
+    let run = node_run_with(
+        Spec {
+            steps: json!([["njs", "x"]]),
+            ..Spec::default()
+        },
+        |tree| {
+            add_bin(
+                tree,
+                "njs",
+                b"#!/usr/bin/env node\nconst fs = require('fs');\nfs.mkdirSync('out');\nfs.writeFileSync('out/x', 'y');\n",
+                0o644,
+            )
+        },
+    );
+    run.assert_ok();
+    assert_eq!(run.read("x"), "y");
+}
+
+#[test]
+fn a_non_node_bin_that_is_not_executable_fails() {
+    let run = node_run_with(
+        Spec {
+            steps: json!([["shy", "x"]]),
+            ..Spec::default()
+        },
+        |tree| add_bin(tree, "shy", b"#!/bin/sh\ntrue\n", 0o644),
+    );
+    run.assert_failed_naming(&["shy", "not executable"]);
+}
+
+const PKG: &str = ".pnpm/tool@1.0.0/node_modules/tool";
+
+#[test]
+fn a_step_that_creates_a_file_in_a_package_fails_and_the_file_is_removed() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "write-in-pkg", ".cache/x", "1"]]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&[
+        "wrote into the node_modules tree",
+        &format!("created   {PKG}/.cache"),
+        "The created entries have been removed.",
+        "Code generators",
+    ]);
+    assert!(!run.stderr().contains("buck2 clean"), "{}", run.stderr());
+    assert!(!run.stderr().contains(".cache/x"), "{}", run.stderr());
+    assert!(!run.tree().join(PKG).join(".cache").exists());
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn a_step_that_modifies_a_tree_file_fails_as_damaged() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "append-self"]]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&[&format!("modified  {PKG}/cli.js"), "buck2 clean"]);
+    assert!(
+        !run.stderr()
+            .contains("The created entries have been removed."),
+        "{}",
+        run.stderr()
+    );
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn a_step_that_removes_a_tree_file_fails_as_damaged() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "remove-in-pkg", "package.json"]]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&[&format!("removed   {PKG}/package.json"), "buck2 clean"]);
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn a_created_symlink_is_reported_and_removed() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "link-in-pkg", "stray", "../dep"]]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&[&format!("created   {PKG}/stray")]);
+    assert!(
+        std::fs::symlink_metadata(run.tree().join(PKG).join("stray")).is_err(),
+        "the link is still there"
+    );
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn a_failing_step_after_a_write_reports_both() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "write-in-pkg", "a", "1"], ["tool", "fail"]]),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&["exited with status 3", &format!("created   {PKG}/a")]);
+    let err = run.stderr();
+    assert!(
+        err.find("exited with status 3") < err.find("wrote into"),
+        "{err}"
+    );
+    assert!(!run.tree().join(PKG).join("a").exists());
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn more_than_ten_entries_are_summarised() {
+    let steps: Vec<Value> = (1..=12)
+        .map(|i| json!(["tool", "write-in-pkg", format!("f{i:02}"), "1"]))
+        .collect();
+    let run = node_run(Spec {
+        steps: Value::Array(steps),
+        ..Spec::default()
+    });
+    run.assert_failed_naming(&["  … and 2 more"]);
+    assert_eq!(run.stderr().matches("created   ").count(), 10);
+    for i in 1..=12 {
+        assert!(!run.tree().join(PKG).join(format!("f{i:02}")).exists());
+    }
+    assert!(!run.out().exists());
+}
+
+#[test]
+fn a_new_top_level_node_modules_entry_is_not_a_tree_write() {
+    let run = node_run(Spec {
+        steps: json!([
+            ["tool", "write", "node_modules/.cache/x", "c"],
+            ["tool", "copy", "node_modules/.cache/x", "out/x"],
+        ]),
+        ..Spec::default()
+    });
+    run.assert_ok();
+    assert_eq!(run.read("x"), "c+copied");
+}
+
+#[test]
+fn an_empty_inherited_path_does_not_put_the_working_directory_on_path() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "env", "PATH", "out/p"]]),
+        empty_path: true,
+        ..Spec::default()
+    });
+    run.assert_ok();
+    let p = run.read("p");
+    let segs: Vec<&str> = p.split(':').collect();
+    assert_eq!(segs.len(), 2, "{p}");
+    assert!(segs.iter().all(|s| !s.is_empty()), "{p}");
+}
+
+#[test]
+fn a_removal_that_fails_is_reported_and_the_tree_is_called_damaged() {
+    let run = node_run(Spec {
+        steps: json!([["tool", "locked-dir", "locked"]]),
+        ..Spec::default()
+    });
+    // Let the temp directory be dropped.
+    let locked = run.tree().join(PKG).join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    run.assert_failed_naming(&[
+        &format!("created   {PKG}/locked (could not be removed)"),
+        "buck2 clean",
+    ]);
+    assert!(
+        !run.stderr()
+            .contains("The created entries have been removed."),
+        "{}",
+        run.stderr()
+    );
+    assert!(!run.stderr().contains("    at "), "{}", run.stderr());
+}
+
+#[test]
+fn a_step_that_cannot_be_started_still_gets_the_tree_check() {
+    let run = node_run_with(
+        Spec {
+            steps: json!([["tool", "write-in-pkg", "stray", "1"], ["dirbin", "x"]]),
+            ..Spec::default()
+        },
+        |tree| {
+            let rel = ".pnpm/dirbin@1.0.0/node_modules/dirbin/bin";
+            std::fs::create_dir_all(tree.join(rel)).unwrap();
+            symlink(format!("../{rel}"), tree.join(".bin/dirbin")).unwrap();
+        },
+    );
+    run.assert_failed_naming(&["step 2", "dirbin", &format!("created   {PKG}/stray")]);
+    assert!(!run.stderr().contains("    at "), "{}", run.stderr());
+    assert!(
+        std::fs::symlink_metadata(run.tree().join(PKG).join("stray")).is_err(),
+        "stray is still in the tree"
+    );
 }

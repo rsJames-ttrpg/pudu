@@ -8,6 +8,16 @@ node_run(
     out = "out",
 )
 
+# rollup's config starts `rollup` and `node` by name. rollup is found only
+# because node_run puts the tree's .bin on PATH; node is started by name too.
+node_run(
+    name = "bundle-spawn",
+    srcs = ["src/index.js", "package.json", "rollup.config.cjs"],
+    node_modules = "//third-party/js:root_node_modules",
+    steps = [["rollup", "-c", "rollup.config.cjs"]],
+    out = "out",
+)
+
 # Configured for musl, this still runs the build machine's glibc rollup,
 # because the tree is an execution dependency.
 configured_alias(
