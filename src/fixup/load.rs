@@ -26,6 +26,28 @@ pub struct Replacement {
     pub bin: BTreeMap<String, String>,
 }
 
+/// What the packages placed in one tree on one platform ask of the processes
+/// that run Node with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeRuntime {
+    /// The merged `runtime_env`.
+    pub env: BTreeMap<String, String>,
+    /// The union of `extra_deps`, sorted.
+    pub extra_deps: BTreeSet<String>,
+    /// Two packages giving one variable different values.
+    pub conflicts: Vec<EnvConflict>,
+}
+
+/// A variable two packages in one tree give different values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvConflict {
+    pub name: String,
+    pub first_package: String,
+    pub first_value: String,
+    pub second_package: String,
+    pub second_value: String,
+}
+
 /// Every fixup file under `<third_party_dir>/fixups/`, keyed by package name.
 #[derive(Debug, Clone, Default)]
 pub struct FixupSet {
@@ -167,6 +189,43 @@ impl FixupSet {
             Some(l) => l.file.effective(&key.version, platform.map(|(_, p)| p)),
             None => Fields::default(),
         }
+    }
+
+    /// The `runtime_env` and `extra_deps` of `packages` (each `<name>@<version>`,
+    /// in order), as they apply on one platform.
+    pub fn tree_runtime(
+        &self,
+        packages: &BTreeSet<String>,
+        platform_name: &str,
+        platform: &Platform,
+    ) -> TreeRuntime {
+        let mut out = TreeRuntime::default();
+        if self.is_empty() {
+            return out;
+        }
+        // The package that first gave each variable its value.
+        let mut owner: BTreeMap<String, String> = BTreeMap::new();
+        for package in packages {
+            let fields = self.effective(package, Some((platform_name, platform)));
+            out.extra_deps.extend(fields.extra_deps);
+            for (name, value) in fields.runtime_env.unwrap_or_default() {
+                match out.env.get(&name) {
+                    Some(have) if *have != value => out.conflicts.push(EnvConflict {
+                        first_package: owner[&name].clone(),
+                        first_value: have.clone(),
+                        second_package: package.clone(),
+                        second_value: value,
+                        name,
+                    }),
+                    Some(_) => {}
+                    None => {
+                        owner.insert(name.clone(), package.clone());
+                        out.env.insert(name, value);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Whether a fixup removes this package from `platform_name`.
@@ -1095,5 +1154,122 @@ cpu = "arm64"
             );
         }
         assert_eq!(warnings.len(), 3, "{warnings:?}");
+    }
+
+    // --- runtime_env and extra_deps per tree --------------------------------
+
+    fn runtime(files: &[(&str, &str)], packages: &[&str], platform: &str) -> TreeRuntime {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            write(tmp.path(), &format!("fixups/{name}/fixups.toml"), text);
+        }
+        let (set, _) = load(tmp.path()).unwrap();
+        let cfg = config();
+        let packages: BTreeSet<String> = packages.iter().map(|p| p.to_string()).collect();
+        set.tree_runtime(&packages, platform, &cfg.platforms[platform])
+    }
+
+    #[test]
+    fn a_trees_env_and_extra_deps_merge_across_its_packages() {
+        let r = runtime(
+            &[
+                (
+                    "a",
+                    "runtime_env = { A = \"1\" }\nextra_deps = [\"//t:z\", \"//t:m\"]\n",
+                ),
+                (
+                    "b",
+                    "runtime_env = { B = \"2\" }\nextra_deps = [\"//t:m\"]\n",
+                ),
+            ],
+            &["a@1.0.0", "b@1.0.0"],
+            "linux-x64-gnu",
+        );
+        assert!(r.conflicts.is_empty());
+        assert_eq!(
+            r.env,
+            BTreeMap::from([("A".into(), "1".into()), ("B".into(), "2".into())])
+        );
+        assert_eq!(
+            r.extra_deps.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["//t:m", "//t:z"]
+        );
+    }
+
+    #[test]
+    fn only_packages_placed_in_the_tree_contribute() {
+        let r = runtime(
+            &[("a", "runtime_env = { A = \"1\" }\n")],
+            &["b@1.0.0"],
+            "linux-x64-gnu",
+        );
+        assert!(r.env.is_empty() && r.extra_deps.is_empty() && r.conflicts.is_empty());
+    }
+
+    #[test]
+    fn conflicting_values_are_an_error_naming_both_packages() {
+        let r = runtime(
+            &[
+                ("a", "runtime_env = { X = \"one\" }\n"),
+                ("b", "runtime_env = { X = \"two\" }\n"),
+            ],
+            &["a@1.0.0", "b@1.0.0"],
+            "linux-x64-gnu",
+        );
+        assert_eq!(r.conflicts.len(), 1, "{:?}", r.conflicts);
+        let c = &r.conflicts[0];
+        assert_eq!(c.name, "X");
+        assert_eq!(
+            (c.first_package.as_str(), c.first_value.as_str()),
+            ("a@1.0.0", "one")
+        );
+        assert_eq!(
+            (c.second_package.as_str(), c.second_value.as_str()),
+            ("b@1.0.0", "two")
+        );
+    }
+
+    #[test]
+    fn equal_values_are_not_a_conflict() {
+        let r = runtime(
+            &[
+                ("a", "runtime_env = { X = \"same\" }\n"),
+                ("b", "runtime_env = { X = \"same\" }\n"),
+            ],
+            &["a@1.0.0", "b@1.0.0"],
+            "linux-x64-gnu",
+        );
+        assert!(r.conflicts.is_empty());
+        assert_eq!(r.env.get("X").map(String::as_str), Some("same"));
+    }
+
+    #[test]
+    fn a_conflict_on_one_platform_names_that_platform_only() {
+        let a = "runtime_env = { X = \"one\" }\n";
+        let b = "runtime_env = { X = \"base\" }\n[\"cfg(target_os = \\\"linux\\\")\"]\nruntime_env = { X = \"linux\" }\n";
+        let linux = runtime(
+            &[("a", a), ("b", b)],
+            &["a@1.0.0", "b@1.0.0"],
+            "linux-x64-gnu",
+        );
+        let mac = runtime(
+            &[("a", a), ("b", b)],
+            &["a@1.0.0", "b@1.0.0"],
+            "darwin-arm64",
+        );
+        assert_eq!(linux.conflicts.len(), 1, "{:?}", linux.conflicts);
+        assert_eq!(linux.conflicts[0].second_value, "linux");
+        assert_eq!(mac.conflicts.len(), 1);
+        assert_eq!(mac.conflicts[0].second_value, "base");
+    }
+
+    #[test]
+    fn a_platform_varying_env_applies_to_that_platform_only() {
+        let a = "[\"cfg(target_os = \\\"linux\\\")\"]\nruntime_env = { L = \"1\" }\nextra_deps = [\"//t:l\"]\n";
+        let linux = runtime(&[("a", a)], &["a@1.0.0"], "linux-x64-gnu");
+        let mac = runtime(&[("a", a)], &["a@1.0.0"], "darwin-arm64");
+        assert_eq!(linux.env.len(), 1);
+        assert_eq!(linux.extra_deps.len(), 1);
+        assert!(mac.env.is_empty() && mac.extra_deps.is_empty());
     }
 }

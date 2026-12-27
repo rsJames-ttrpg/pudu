@@ -23,7 +23,7 @@ use crate::buck;
 use crate::buck::emit::TreeId;
 use crate::cli::context::{load_fixups, load_validated};
 use crate::cli::vendor::build_plan;
-use crate::error::{ConfigError, VendorError, WorkspaceError, render};
+use crate::error::{CliError, ConfigError, FixupError, VendorError, WorkspaceError, render};
 use crate::lock::{Graph, RootKind};
 use crate::packages::{self, Loaded};
 use crate::platform::prune::prune_with;
@@ -169,6 +169,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
     let prod_kinds = [RootKind::Prod, RootKind::Optional];
     let no_nodes = BTreeSet::new();
     let mut trees: BTreeMap<TreeId, BTreeMap<String, buck::store::Tree>> = BTreeMap::new();
+    let mut env_conflicts = Vec::new();
     for &importer in &importers {
         let folded = fold(&graph, importer, &manifests)?;
         let (tree_graph, added) = match &folded {
@@ -205,12 +206,38 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
                     importer: importer.to_string(),
                     prod,
                 };
-                trees.entry(id).or_default().insert(
-                    platform.clone(),
-                    buck::store::build_without(tree_graph, entries, &spec, &omit),
-                );
+                let mut tree = buck::store::build_without(tree_graph, entries, &spec, &omit);
+                // What the packages placed here ask of whatever runs Node
+                // with this tree.
+                let runtime =
+                    fixups.tree_runtime(&tree.packages, platform, &config.platforms[platform]);
+                env_conflicts.extend(runtime.conflicts.into_iter().map(|c| {
+                    FixupError::RuntimeEnvConflict {
+                        tree: id.describe(),
+                        platform: platform.clone(),
+                        name: c.name,
+                        first_package: c.first_package,
+                        first_value: c.first_value,
+                        second_package: c.second_package,
+                        second_value: c.second_value,
+                    }
+                }));
+                tree.runtime_env = runtime.env;
+                tree.extra_deps = runtime.extra_deps;
+                trees.entry(id).or_default().insert(platform.clone(), tree);
             }
         }
+    }
+
+    // Every conflict is reported together, before a file is written.
+    if !env_conflicts.is_empty() {
+        for e in &env_conflicts {
+            eprint!("{}", render(e));
+        }
+        return Err(CliError::FixupsInvalid {
+            count: env_conflicts.len(),
+        }
+        .into());
     }
 
     // The load() label is a Buck cell path (relative to the cell root), not

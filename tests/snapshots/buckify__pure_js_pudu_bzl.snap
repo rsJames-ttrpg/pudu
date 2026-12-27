@@ -436,6 +436,17 @@ for (const [dest, target] of Object.entries(manifest.links)) {
 }
 '''
 
+NodeModulesInfo = provider(
+    doc = """What a `node_modules_tree` asks of whatever runs Node with it.
+
+    `env` maps each variable to its value (a string, or an `attrs.arg()` that
+    holds `$(location ...)`), and `extra` lists the outputs of the tree's
+    `extra_deps`. A rule that is handed a tree reads this when the dependency
+    carries it; a `node_modules` that is some other directory target has none.
+    """,
+    fields = ["env", "extra"],
+)
+
 def _node_modules_tree_impl(ctx):
     """One importer's node_modules, shaped exactly like pnpm's.
 
@@ -454,6 +465,10 @@ def _node_modules_tree_impl(ctx):
     however many trees use it. `workspace_copies` are ordinary deps, because a
     workspace target may be a build result that depends on the platform. The
     tree itself is still built once per configuration.
+
+    `runtime_env` and `extra_deps` come from the fixups of the packages the
+    tree places. They change nothing in `node_modules`; they travel in
+    `NodeModulesInfo` to the targets that run Node with the tree.
     """
     out = ctx.actions.declare_output("node_modules", dir = True)
     builder = ctx.actions.write("build_tree.cjs", _BUILD_TREE)
@@ -473,7 +488,14 @@ def _node_modules_tree_impl(ctx):
         cmd_args(node, builder, manifest, out.as_output()),
         category = "node_modules_tree",
     )
-    return [DefaultInfo(default_output = out)]
+    extra = []
+    for dep in ctx.attrs.extra_deps:
+        extra.extend(dep[DefaultInfo].default_outputs)
+        extra.extend(dep[DefaultInfo].other_outputs)
+    return [
+        DefaultInfo(default_output = out),
+        NodeModulesInfo(env = ctx.attrs.runtime_env, extra = extra),
+    ]
 
 node_modules_tree = rule(
     impl = _node_modules_tree_impl,
@@ -481,6 +503,8 @@ node_modules_tree = rule(
         "copies": attrs.dict(attrs.string(), attrs.exec_dep(), default = {}),
         "workspace_copies": attrs.dict(attrs.string(), attrs.dep(), default = {}),
         "links": attrs.dict(attrs.string(), attrs.string(), default = {}),
+        "runtime_env": attrs.dict(attrs.string(), attrs.arg(), default = {}),
+        "extra_deps": attrs.list(attrs.dep(), default = []),
         "_node_toolchain": attrs.toolchain_dep(default = "toolchains//:node"),
     },
 )
@@ -589,7 +613,14 @@ def _node_app_dir(ctx):
     )
     return app, tree
 
-def _node_launcher(ctx, app):
+def _tree_runtime(ctx):
+    """The environment and extra outputs a pudu tree carries; none otherwise."""
+    dep = ctx.attrs.node_modules
+    if NodeModulesInfo in dep:
+        return dep[NodeModulesInfo].env, dep[NodeModulesInfo].extra
+    return {}, []
+
+def _node_launcher(ctx, app, env):
     """The `#!/bin/sh` wrapper that runs the app's main module.
 
     `main` is interpolated into a shell script, so it is single-quoted here,
@@ -600,14 +631,34 @@ def _node_launcher(ctx, app):
     hazard the whole `strip_prefix`-and-JSON-manifest design exists to avoid;
     leaving one unquoted interpolation behind would only invite the next
     reader to add another.
+
+    `env` is the tree's `runtime_env`. Each variable is set only when the
+    process does not already have it (`${NAME+x}` is empty only for an unset
+    variable, so one that is set but empty stays), and its value is shell
+    quoted by `cmd_args`, so it reaches Node byte for byte. A value holding
+    `$(location ...)` is a path relative to the project root, which is how
+    `app` is written too.
+
+    Returns the script and the artifacts its arguments name; `write` hands
+    those back separately once it is allowed arguments, so the caller must
+    list them with the rest of what the launcher needs.
     """
     node = ctx.attrs._node_toolchain[NodeToolchainInfo].node
     main = ctx.attrs.main.replace("'", "'\\''")
+    defaults = [
+        cmd_args(
+            "[ -n \"${" + name + "+x}\" ] || export " + name + "=",
+            cmd_args(env[name], quote = "shell"),
+            delimiter = "",
+        )
+        for name in sorted(env.keys())
+    ]
     return ctx.actions.write(
         "run.sh",
         cmd_args(
             "#!/bin/sh",
             "set -e",
+            defaults,
             cmd_args(
                 "exec",
                 node,
@@ -622,29 +673,36 @@ def _node_launcher(ctx, app):
         ),
         is_executable = True,
         with_inputs = True,
+        # A variable's value may be an `attrs.arg()` holding `$(location ...)`.
+        allow_args = True,
     )
 
 def _node_binary_impl(ctx):
     app, tree = _node_app_dir(ctx)
-    launcher = _node_launcher(ctx, app)
+    env, extra = _tree_runtime(ctx)
+    launcher, associated = _node_launcher(ctx, app, env)
 
     # The tree is reached through a symlink that leaves the app output, so
     # buck2 has no structural edge to it. It must be named in both places or
-    # it is not materialized and the link dangles.
+    # it is not materialized and the link dangles. The tree's extra outputs
+    # are named the same way.
+    needed = [app, tree] + extra + associated
     return [
-        DefaultInfo(default_output = launcher, other_outputs = [app, tree]),
-        RunInfo(args = cmd_args(launcher, hidden = [app, tree])),
+        DefaultInfo(default_output = launcher, other_outputs = needed),
+        RunInfo(args = cmd_args(launcher, hidden = needed)),
     ]
 
 def _node_test_impl(ctx):
     app, tree = _node_app_dir(ctx)
-    launcher = _node_launcher(ctx, app)
+    env, extra = _tree_runtime(ctx)
+    launcher, associated = _node_launcher(ctx, app, env)
+    needed = [app, tree] + extra + associated
     return [
-        DefaultInfo(default_output = launcher, other_outputs = [app, tree]),
-        RunInfo(args = cmd_args(launcher, hidden = [app, tree])),
+        DefaultInfo(default_output = launcher, other_outputs = needed),
+        RunInfo(args = cmd_args(launcher, hidden = needed)),
         ExternalRunnerTestInfo(
             type = "node",
-            command = [cmd_args(launcher, hidden = [app, tree])],
+            command = [cmd_args(launcher, hidden = needed)],
         ),
     ]
 
@@ -927,7 +985,16 @@ try {
   const PATH = [path.join(nodeModules, ".bin"), path.dirname(process.execPath), ...inherited].join(
     path.delimiter,
   );
-  const env = { ...process.env, PATH, ...manifest.env };
+  // The tree's `runtime_env` comes first, so the target's own `env` wins over
+  // it by name. A located path in it is written after `%PUDU_ROOT%/`, for the
+  // directory this process was started in (the project root): the steps run
+  // in scratch, where a root-relative path would not resolve.
+  const root = process.cwd() + path.sep;
+  const treeEnv = {};
+  for (const [name, value] of Object.entries(manifest.tree_env || {})) {
+    treeEnv[name] = str(value).split("%PUDU_ROOT%/").join(root);
+  }
+  const env = { ...process.env, PATH, ...treeEnv, ...manifest.env };
   // Whatever the steps throw, the tree is compared afterwards; a step's own
   // failure is printed first, and an unexpected error is rethrown after.
   let failure = null;
@@ -984,16 +1051,29 @@ def _node_run_impl(ctx):
     Steps, environment and paths travel as a JSON manifest, and no step goes
     through a shell. A Node script is run by the toolchain's Node; a shell
     script or native executable is executed directly.
+
+    The tree's `runtime_env` is set for every step (the manifest's `tree_env`);
+    the target's own `env` wins over it, name by name, in the runner. The
+    tree's extra outputs are inputs of the action.
     """
     tree = ctx.attrs.node_modules[DefaultInfo].default_outputs[0]
     out = ctx.actions.declare_output("out", ctx.attrs.out)
     runner = ctx.actions.write("node_run.cjs", _NODE_RUN)
+    env, extra = _tree_runtime(ctx)
+    # A located path is relative to the project root, and the steps run
+    # somewhere else. The placeholder before each one is replaced by the
+    # runner with the project root it was started in.
+    tree_env = {
+        name: cmd_args(value, absolute_prefix = "%PUDU_ROOT%/")
+        for name, value in env.items()
+    }
     manifest = ctx.actions.write_json(
         "node_run_manifest.json",
         {
             "srcs": {src.short_path: src for src in ctx.attrs.srcs},
             "node_modules": tree,
             "steps": ctx.attrs.steps,
+            "tree_env": tree_env,
             "env": ctx.attrs.env,
             "out": ctx.attrs.out,
         },
@@ -1001,7 +1081,7 @@ def _node_run_impl(ctx):
     )
     node = ctx.attrs._node_toolchain[NodeToolchainInfo].node
     ctx.actions.run(
-        cmd_args(node, runner, manifest, out.as_output()),
+        cmd_args(node, runner, manifest, out.as_output(), hidden = extra),
         category = "node_run",
     )
     return [DefaultInfo(default_output = out)]

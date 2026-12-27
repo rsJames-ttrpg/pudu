@@ -1764,7 +1764,7 @@ UTIL_DEPS"#;
             copies: map(t.copies),
             links: map(t.links),
             workspace_copies: map(t.workspace_copies),
-            replaced_copies: BTreeMap::new(),
+            ..Default::default()
         }
     }
 
