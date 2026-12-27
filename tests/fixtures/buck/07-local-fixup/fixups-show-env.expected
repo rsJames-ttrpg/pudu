@@ -1,0 +1,4 @@
+# semver@7.6.3
+bin = { semver-fixup = "bin/semver.js" }
+runtime_env = { PUDU_PROBE_FILE = "$(location //replacements:probe.txt)" }
+extra_deps = ["//replacements:probe.txt"]

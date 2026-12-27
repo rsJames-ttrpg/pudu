@@ -1,7 +1,9 @@
-# Gives the package a marker module (overlay) and drops its link to
-# set-array, which nothing else in the lockfile needs.
+# Gives the package a marker module and a probe script (overlay), a bin that
+# runs the probe, and drops its link to set-array, which nothing else in the
+# lockfile needs.
 omit_deps = ["@jridgewell/set-array"]
 overlay = "overlay"
+bin = { gen-mapping-probe = "probe.js" }
 
 # On macOS the link to sourcemap-codec goes too. trace-mapping still needs
 # it, so the package stays in the tree, just not as gen-mapping's sibling.
