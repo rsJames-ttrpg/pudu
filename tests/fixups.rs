@@ -77,7 +77,7 @@ fn no_fixups_directory_changes_nothing() {
 fn an_unknown_key_fails_buckify_with_exit_3_and_writes_nothing() {
     let tmp = fixture();
     fixup(&tmp, "debug/fixups.toml", "bogus = 1\n");
-    fixup(&tmp, "ms/fixups.toml", "extra_deps = []\n");
+    fixup(&tmp, "ms/fixups.toml", "scripts = {}\n");
     let out = buckify(&tmp);
     assert_eq!(out.status.code(), Some(3));
     let err = stderr_of(&out);
@@ -254,6 +254,24 @@ fn show_prints_one_block_when_platforms_agree() {
     let out = show(tmp.path(), "debug");
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     assert_eq!(stdout_of(&out), "# debug@4.3.4\nlabels = [\"x\"]\n");
+}
+
+#[test]
+fn fixups_show_prints_the_target_keys() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "debug/fixups.toml",
+        "extra_deps = [\"//c:l\"]\nruntime_env = { B = \"2\", A = \"$(location //c:l)\" }\n\
+         replace_with = \"//t:debug\"\nbin = { d = \"d.js\" }\n",
+    );
+    let out = show(tmp.path(), "debug");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_of(&out),
+        "# debug@4.3.4\nbin = { d = \"d.js\" }\nreplace_with = \"//t:debug\"\n\
+         runtime_env = { A = \"$(location //c:l)\", B = \"2\" }\nextra_deps = [\"//c:l\"]\n"
+    );
 }
 
 #[test]

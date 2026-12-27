@@ -689,7 +689,7 @@ pub(crate) fn third_party_dir_label(path: &Path) -> std::result::Result<String, 
 }
 
 /// A Buck target label: `cell//path:target` or `//path:target`.
-fn is_buck_label(s: &str) -> bool {
+pub(crate) fn is_buck_label(s: &str) -> bool {
     let Some((cell_and_path, target)) = s.rsplit_once(':') else {
         return false;
     };
