@@ -464,3 +464,40 @@ fn a_git_registry_is_not_implemented_yet() {
     }
     ok(&pudu(&tmp, &["config", "check"]));
 }
+
+/// The committed snapshot of `08-community-fixup` is what `vendor` makes of
+/// the fixture's own `registry/`: nothing was edited by hand. Only the
+/// manifest's `registry` line differs, since the committed one is a
+/// placeholder that names no real path.
+#[test]
+fn the_committed_fixture_snapshot_matches_its_registry() {
+    let tmp = fixture_named("08-community-fixup");
+    let committed_dir = js(&tmp).join("community-fixups");
+    let committed = tree(&committed_dir);
+    let table = generated(&tmp, "packages.toml");
+    assert!(committed["snapshot.toml"].contains("registry = \"file:///pudu-fixture-registry\"\n"));
+    std::fs::remove_dir_all(&committed_dir).unwrap();
+
+    use_registry(&tmp);
+    ok(&vendor(&tmp));
+
+    let fresh = tree(&committed_dir);
+    let placeholder = |text: &str| -> String {
+        text.lines()
+            .map(|l| {
+                if l.starts_with("registry = ") {
+                    "registry = \"file:///pudu-fixture-registry\"".to_string()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    let mut fresh = fresh;
+    let manifest = fresh.get_mut("snapshot.toml").unwrap();
+    *manifest = placeholder(manifest);
+    assert_eq!(fresh, committed);
+    assert_eq!(generated(&tmp, "packages.toml"), table);
+}

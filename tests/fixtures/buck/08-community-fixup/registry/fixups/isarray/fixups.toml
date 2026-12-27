@@ -1,0 +1,3 @@
+# A community fixup alone: the overlay adds a marker module the app prints.
+overlay = "overlay"
+labels = ["pudu:community-fixture"]

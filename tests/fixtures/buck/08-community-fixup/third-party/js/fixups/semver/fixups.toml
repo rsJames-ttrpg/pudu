@@ -1,0 +1,4 @@
+# Ignores the community fixup for semver entirely: no overlay marker, no
+# community label.
+replace_community = true
+labels = ["local"]
