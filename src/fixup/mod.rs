@@ -6,4 +6,5 @@
 pub mod cfg;
 pub mod load;
 pub mod schema;
+pub mod snapshot;
 pub use load::FixupSet;
