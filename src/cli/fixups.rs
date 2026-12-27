@@ -10,6 +10,15 @@ use crate::cli::context::{load_fixups, load_validated};
 use crate::error::CliError;
 use crate::lock::Graph;
 
+/// Semver versions ascending, then versions that are not semver by string.
+fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let key = |v: &str| {
+        let parsed = Version::parse(v).ok();
+        (parsed.is_none(), parsed, v.to_string())
+    };
+    key(a).cmp(&key(b))
+}
+
 pub fn show(package: &str) -> Result<()> {
     let (config, lockfile) = load_validated()?;
     let graph = Graph::build(&lockfile)?;
@@ -30,10 +39,7 @@ pub fn show(package: &str) -> Result<()> {
         }
         .into());
     }
-    versions.sort_by(|a, b| match (Version::parse(a.0), Version::parse(b.0)) {
-        (Ok(x), Ok(y)) => x.cmp(&y).then_with(|| a.0.cmp(b.0)),
-        _ => a.0.cmp(b.0),
-    });
+    versions.sort_by(|a, b| version_order(a.0, b.0));
 
     if fixups.fixup_dir(package).is_none() {
         println!("# no fixup for {package}");
@@ -61,4 +67,16 @@ pub fn show(package: &str) -> Result<()> {
     }
     println!("{}", blocks.join("\n").trim_end_matches('\n'));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_ascending_then_the_rest_by_string() {
+        let mut v = vec!["5x", "10.0.0", "9.0.0", "1.0.0-rc.1", "1.0.0", "4x"];
+        v.sort_by(|a, b| version_order(a, b));
+        assert_eq!(v, ["1.0.0-rc.1", "1.0.0", "9.0.0", "10.0.0", "4x", "5x"]);
+    }
 }

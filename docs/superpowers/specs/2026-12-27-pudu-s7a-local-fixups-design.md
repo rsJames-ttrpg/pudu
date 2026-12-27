@@ -121,7 +121,8 @@ anywhere.
 
 ### `pudu fixups show <pkg>`
 
-For each version of `<pkg>` in the lockfile, in order, prints the effective
+For each version of `<pkg>` in the lockfile, in ascending semver order (versions
+that are not semver come after, by string), prints the effective
 fixup as TOML with keys in the order listed under Fields, set keys only. When
 every configured platform gives the same result there is one block headed
 `# <name>@<version>`; otherwise one block per platform headed

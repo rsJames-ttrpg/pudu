@@ -479,15 +479,15 @@ One file per package name covers every version of it. `pudu vendor`, `pudu bucki
 
 ```toml
 # third-party/js/fixups/some-package/fixups.toml, every field in one file
-omit_deps  = ["some-dep"]            # drop this dependency edge
-overlay    = "overlay"                            # a directory beside this file, copied over the package
-bin        = { some-tool = "bin/run.js" }       # replaces the bin map
-visibility = ["//packages/..."]                   # replaces ["PUBLIC"] on the package target
-labels     = ["team:web"]                         # set as `labels` on the package target
-# exclude_platforms = ["darwin-arm64"]            # platform names from pudu.toml
+omit_deps  = ["some-dep"]                     # drop this dependency edge
+overlay    = "overlay"                        # a directory beside this file, copied over the package
+bin        = { some-tool = "bin/run.js" }     # replaces the bin map
+visibility = ["//packages/..."]               # replaces ["PUBLIC"] on the package target
+labels     = ["team:web"]                     # set as `labels` on the package target
+# exclude_platforms = ["darwin-arm64"]        # platform names from pudu.toml
 
 ['cfg(target_os = "macos")']
-omit_deps = ["another-dep"]               # only on macOS
+omit_deps = ["another-dep"]                   # only on macOS
 ```
 
 Top-level keys always apply; a table named `cfg(<predicate>)` applies when its predicate holds. List fields from every matching section are joined; `bin` and `overlay` from a later section replace an earlier one.
@@ -496,9 +496,9 @@ Top-level keys always apply; a table named `cfg(<predicate>)` applies when its p
 |---|---|
 | `omit_deps` | The dependency edge is removed from that platform's trees: no sibling link, and a dependency reachable no other way is left out of the tree (not copied, not hoisted). It stays in `packages.toml`. A dependency another package still needs stays, and may still be hoisted. A name the package has no dependency for gives a warning. |
 | `exclude_platforms` | The package does not survive the prune on the named platforms, as if its `os` and `cpu` did not admit them. Excluded on every platform, it leaves `packages.toml`. A name that is not a platform in `pudu.toml` is an error. |
-| `bin` | Replaces the package's bin map in the target and in the `.bin` links of the trees. `packages.toml` is unchanged. |
+| `bin` | Replaces the package's bin map in the target and in the `.bin` links of the trees. `packages.toml` is unchanged. Each path is normalised (`./cli/run.js` becomes `cli/run.js`) and must stay inside the package: an absolute path, or one that `..` takes out of the package, is an error. A name must be one Buck can address: letters, digits, `.`, `+`, `-`, `_`. |
 | `overlay` | A directory beside `fixups.toml`, mirroring the package root, whose files are written over the unpacked package. Files are mode 0644, or 0755 when a declared bin. It may not contain symlinks or files named `BUCK`, `TARGETS`, `BUCK.v2` or `TARGETS.v2`, and may not be the fixup's own directory. pudu does not re-read an overlaid `package.json`. |
-| `visibility` | Replaces `["PUBLIC"]` on the package target. Each entry is `PUBLIC` or a Buck target pattern. The generated trees are in the same Buck package and are unaffected. |
+| `visibility` | Replaces `["PUBLIC"]` on the package target. Each entry is `PUBLIC` or a Buck target pattern, and the list must not be empty: remove the key to keep the default. The generated trees are in the same Buck package and are unaffected. |
 | `labels` | Set as `labels` on the package target, for `buck2 uquery 'attrfilter(labels, ...)'`. |
 
 ### Predicates

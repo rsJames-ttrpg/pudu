@@ -143,8 +143,8 @@ impl FixupSet {
     }
 
     /// `(dependent snapshot key, link name)` for each sibling link a fixup's
-    /// `omit_deps` removes on `platform`. Only the link goes: the dependency
-    /// is still in the graph, so it is still copied into the store.
+    /// `omit_deps` removes on `platform`. The edge is removed from the tree
+    /// build, so a dependency that is reachable no other way leaves that tree.
     pub fn omitted_links(
         &self,
         graph: &Graph,
