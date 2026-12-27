@@ -60,9 +60,11 @@ fn read(rel: &str) -> String {
         .unwrap_or_else(|e| panic!("read {rel}: {e}"))
 }
 
-/// A two-column oracle file as `left → right`.
+/// A two-column oracle file as `left → right`. A left-hand side that
+/// appears twice fails rather than being overwritten.
 fn pairs(file: &str) -> BTreeMap<String, String> {
-    read(&format!("oracle/{file}"))
+    let text = read(&format!("oracle/{file}"));
+    let map: BTreeMap<String, String> = text
         .lines()
         .map(|l| {
             let (left, right) = l
@@ -70,7 +72,13 @@ fn pairs(file: &str) -> BTreeMap<String, String> {
                 .unwrap_or_else(|| panic!("{file}: malformed line {l:?}"));
             (left.to_string(), right.to_string())
         })
-        .collect()
+        .collect();
+    assert_eq!(
+        map.len(),
+        text.lines().count(),
+        "{file}: a left-hand side appears on more than one line"
+    );
+    map
 }
 
 /// `hoist.txt`, without the workspace lines.

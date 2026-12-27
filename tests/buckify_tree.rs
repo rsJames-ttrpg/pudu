@@ -412,6 +412,10 @@ fn sweep_tree(
              which is neither a copied package nor a path inside one; \
              it would dangle, and a dangling link builds clean"
         );
+        assert!(
+            !tree.copies.contains_key(dest) && !tree.workspace_copies.contains_key(dest),
+            "{label}/{importer}: {dest} is both a link and a copy destination"
+        );
         checked += 1;
     }
 
