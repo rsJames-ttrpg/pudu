@@ -301,7 +301,7 @@ impl FixupSet {
 /// `fixups/@scope/<name>/`, in name order. A problem reading a directory is an
 /// error; a stray `fixups.toml` or a package directory without one is a
 /// warning; other files and dot-names are skipped.
-fn package_dirs(
+pub(crate) fn package_dirs(
     root: &Path,
     errors: &mut Vec<FixupError>,
     warnings: &mut Vec<FixupWarning>,
@@ -384,7 +384,7 @@ fn package_dirs(
     out
 }
 
-fn all_fields(file: &FixupFile) -> impl Iterator<Item = &Fields> {
+pub(crate) fn all_fields(file: &FixupFile) -> impl Iterator<Item = &Fields> {
     std::iter::once(&file.top).chain(file.sections.iter().map(|(_, f)| f))
 }
 
@@ -494,7 +494,7 @@ fn check_replace_with(
 
 /// A relative path naming an existing directory that, symlinks resolved,
 /// stays inside the fixup's own directory.
-fn check_overlay(dir: &Path, overlay: &str) -> Result<(), String> {
+pub(crate) fn check_overlay(dir: &Path, overlay: &str) -> Result<(), String> {
     let rel = Path::new(overlay);
     if rel.is_absolute() {
         return Err("must be a relative path".into());

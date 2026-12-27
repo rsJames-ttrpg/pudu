@@ -428,6 +428,40 @@ pub enum FixupError {
     #[diagnostic(code(pudu::fixup::not_supported_yet))]
     NotSupportedYet { path: PathBuf, key: String },
 
+    #[error("fixup file {}: `{key}` is only allowed at the top level, not in a `cfg(...)` section", path.display())]
+    #[diagnostic(code(pudu::fixup::top_level_only))]
+    TopLevelOnly { path: PathBuf, key: String },
+
+    #[error("community fixup file {}: `{key}` is not allowed in a community fixup", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::community_forbidden),
+        help("a community fixup cannot name a target or a platform in your repository")
+    )]
+    CommunityForbidden { path: PathBuf, key: String },
+
+    #[error("fixup registry {} has no `fixups` directory", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::registry_empty),
+        help("a registry holds `fixups/<package>/fixups.toml`")
+    )]
+    RegistryHasNoFixups { path: PathBuf },
+
+    #[error("{} is a symbolic link, which a community fixup directory cannot hold", path.display())]
+    #[diagnostic(code(pudu::fixup::registry_symlink))]
+    SymlinkInRegistry { path: PathBuf },
+
+    #[error("cannot copy {} into the community fixup snapshot", path.display())]
+    #[diagnostic(code(pudu::fixup::snapshot_io))]
+    SnapshotIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("the community fixup snapshot directory {} is not empty", path.display())]
+    #[diagnostic(code(pudu::fixup::snapshot_dest_not_empty))]
+    SnapshotDestNotEmpty { path: PathBuf },
+
     #[error(
         "fixup file {}: `replace_deps` is not supported; set `replace_with` in the fixup of the package to replace",
         path.display()
@@ -670,6 +704,8 @@ impl FixupError {
             P::EnvPath => Self::EnvPath { path },
             P::EnvReserved { name } => Self::EnvReserved { path, name },
             P::ReplaceDeps => Self::ReplaceDeps { path },
+            P::TopLevelOnly { key } => Self::TopLevelOnly { path, key },
+            P::CommunityForbidden { key } => Self::CommunityForbidden { path, key },
             P::WrongType { key, expected } => Self::WrongType {
                 path,
                 key,
