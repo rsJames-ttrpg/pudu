@@ -311,6 +311,15 @@ pub enum ConfigError {
     )]
     BadWorkspacePackageTarget { name: String },
 
+    #[error("`[fixups].registry_rev` is set, but the registry is a `file://` directory")]
+    #[diagnostic(
+        code(pudu::config::registry_rev_with_file_registry),
+        help(
+            "a directory has no revisions: remove `registry_rev`, which applies to a git registry"
+        )
+    )]
+    RegistryRevWithFileRegistry,
+
     #[error("`[workspace.targets]` names `{importer}`, which is not an importer in the lockfile")]
     #[diagnostic(
         code(pudu::config::unknown_workspace_importer),
@@ -344,6 +353,16 @@ pub enum ConfigWarning {
         help("set `[fixups].registry_rev` so fixups resolve reproducibly")
     )]
     UnpinnedFixupRegistry,
+
+    #[error("`[fixups].registry` is a local directory, read again by each `pudu vendor`")]
+    #[diagnostic(
+        severity(Warning),
+        code(pudu::config::unpinned_local_fixup_registry),
+        help(
+            "a change in the directory is picked up by the next `pudu vendor`; `buckify` uses the committed snapshot under `community-fixups/`"
+        )
+    )]
+    UnpinnedLocalFixupRegistry,
 }
 
 // --- Workspace errors ------------------------------------------------------
@@ -449,6 +468,15 @@ pub enum FixupError {
         help("a community fixup cannot name a target or a platform in your repository")
     )]
     CommunityForbidden { path: PathBuf, key: String },
+
+    #[error("community fixup file {}: `runtime_env` value of `{name}` contains `$(`, which a community fixup cannot hold", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::community_forbidden),
+        help(
+            "`runtime_env` is allowed in a community fixup, but a `$(location ...)` value names a target in your repository; use a plain value"
+        )
+    )]
+    CommunityEnvMacro { path: PathBuf, name: String },
 
     #[error("fixup registry {} has no `fixups` directory", path.display())]
     #[diagnostic(
@@ -774,6 +802,7 @@ impl FixupError {
             P::ReplaceDeps => Self::ReplaceDeps { path },
             P::TopLevelOnly { key } => Self::TopLevelOnly { path, key },
             P::CommunityForbidden { key } => Self::CommunityForbidden { path, key },
+            P::CommunityEnvMacro { name } => Self::CommunityEnvMacro { path, name },
             P::WrongType { key, expected } => Self::WrongType {
                 path,
                 key,
@@ -1777,6 +1806,18 @@ mod tests {
             fields: fields.iter().map(|f| format!("`{f}`")).collect(),
         }
         .to_string()
+    }
+
+    #[test]
+    fn the_community_env_message_blames_the_value_not_the_key() {
+        let e = FixupError::CommunityEnvMacro {
+            path: PathBuf::from("community-fixups/a/fixups.toml"),
+            name: "TOOL".into(),
+        };
+        let text = e.to_string();
+        assert!(text.contains("`runtime_env` value of `TOOL`"), "{text}");
+        assert!(text.contains("$("), "{text}");
+        assert!(!text.contains("is not allowed"), "{text}");
     }
 
     #[test]

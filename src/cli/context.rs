@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use crate::config::{Config, FixupRegistry};
 use crate::error::{CliError, ConfigError, VendorError, render};
 use crate::fixup::FixupSet;
+use crate::fixup::load::CommunityDir;
 use crate::lock::Graph;
 use crate::lock::parse_lockfile;
 use crate::lock::types::Lockfile;
@@ -151,7 +152,11 @@ pub fn load_fixups(config: &Config, graph: &Graph) -> Result<FixupSet> {
     let community = std::env::current_dir()?
         .join(&config.third_party_dir)
         .join(crate::fixup::snapshot::DIR);
-    load_fixups_with(config, graph, community.is_dir().then_some(&community))
+    load_fixups_with(
+        config,
+        graph,
+        community.is_dir().then(|| CommunityDir::at(&community)),
+    )
 }
 
 /// `load_fixups` with the community directory given: `None` loads local
@@ -159,9 +164,25 @@ pub fn load_fixups(config: &Config, graph: &Graph) -> Result<FixupSet> {
 pub fn load_fixups_with(
     config: &Config,
     graph: &Graph,
-    community_dir: Option<&Path>,
+    community_dir: Option<CommunityDir<'_>>,
 ) -> Result<FixupSet> {
-    let third_party_dir = std::env::current_dir()?.join(&config.third_party_dir);
+    load_fixups_counting(config, graph, community_dir).map_err(|count| {
+        // The errors were printed already.
+        CliError::FixupsInvalid { count }.into()
+    })
+}
+
+/// `load_fixups_with` that returns the number of errors, all printed, rather
+/// than an error: the caller may have more of its own to add.
+pub fn load_fixups_counting(
+    config: &Config,
+    graph: &Graph,
+    community_dir: Option<CommunityDir<'_>>,
+) -> Result<FixupSet, usize> {
+    let third_party_dir = match std::env::current_dir() {
+        Ok(d) => d.join(&config.third_party_dir),
+        Err(_) => std::path::PathBuf::from(&config.third_party_dir),
+    };
     match FixupSet::load(&third_party_dir, community_dir, config, graph) {
         Ok((set, warnings)) => {
             for w in &warnings {
@@ -173,10 +194,7 @@ pub fn load_fixups_with(
             for e in &errors {
                 eprint!("{}", render(e));
             }
-            Err(CliError::FixupsInvalid {
-                count: errors.len(),
-            }
-            .into())
+            Err(errors.len())
         }
     }
 }

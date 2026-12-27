@@ -266,7 +266,17 @@ fn check_package(name: &str, dir: &Path, errors: &mut Vec<FixupError>) -> Option
         if overlays.contains(overlay) {
             continue;
         }
-        if let Err(reason) = check_overlay(dir, overlay) {
+        // Only plain components: `x/../files` would pass here and fail at
+        // load, under the snapshot's own path.
+        let plain = Path::new(overlay)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        let checked = if plain {
+            check_overlay(dir, overlay)
+        } else {
+            Err("must be a plain relative path, with no `..` or `.` component".to_string())
+        };
+        if let Err(reason) = checked {
             errors.push(FixupError::BadOverlay {
                 path: path.clone(),
                 overlay: overlay.clone(),
@@ -419,6 +429,38 @@ fn scan(dir: &Path) -> io::Result<Vec<Found>> {
     Ok(out)
 }
 
+/// Files in a package directory that are neither its `fixups.toml` nor under
+/// an overlay directory that file names: what a hand edit most likely added.
+/// Empty when nothing stands out, or the file cannot be read.
+fn unexpected_files(dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(dir.join("fixups.toml")) else {
+        return Vec::new();
+    };
+    let Ok(file) = FixupFile::parse(&text) else {
+        return Vec::new();
+    };
+    let overlays: Vec<String> = all_fields(&file)
+        .filter_map(|f| f.overlay.as_deref())
+        .map(|o| {
+            Path::new(o)
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect();
+    regular_files(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(rel, _)| rel)
+        .filter(|rel| rel != "fixups.toml")
+        .filter(|rel| !overlays.iter().any(|o| rel.starts_with(&format!("{o}/"))))
+        .collect()
+}
+
 /// Whether the snapshot under `<third_party_dir>/community-fixups` still
 /// matches `fixups.registry` (`None` for `none`) and the lockfile's package
 /// names, without reading the registry. One line per reason, in a fixed
@@ -495,9 +537,20 @@ pub fn staleness(
             )),
             Found::Package(name) => match manifest.as_ref().and_then(|m| m.packages.get(name)) {
                 None => reasons.push(format!("`{DIR}/{name}` is not listed in `{manifest_name}`")),
-                Some(sha) if *sha != dir_hash(&dir.join(name))? => reasons.push(format!(
-                    "the community fixup for `{name}` has changed since `pudu vendor` copied it"
-                )),
+                Some(sha) if *sha != dir_hash(&dir.join(name))? => {
+                    let mut reason = format!(
+                        "the community fixup for `{name}` has changed since `pudu vendor` copied it"
+                    );
+                    let extra = unexpected_files(&dir.join(name));
+                    if !extra.is_empty() {
+                        let list: Vec<String> = extra
+                            .iter()
+                            .map(|f| format!("`{DIR}/{name}/{f}`"))
+                            .collect();
+                        reason.push_str(&format!(" (not part of it: {})", list.join(", ")));
+                    }
+                    reasons.push(reason);
+                }
                 Some(_) => {}
             },
         }
@@ -668,6 +721,28 @@ mod tests {
             matches!(&errs[..], [FixupError::BadOverlay { .. }]),
             "{errs:?}"
         );
+    }
+
+    #[test]
+    fn an_overlay_with_a_parent_component_is_an_error_naming_the_registry_file() {
+        let r = registry();
+        write(r.path(), "fixups/a/files/x.js", "x");
+        for overlay in ["x/../files", "../a/files", "./files"] {
+            write(
+                r.path(),
+                "fixups/a/fixups.toml",
+                &format!("overlay = \"{overlay}\"\n"),
+            );
+            std::fs::create_dir_all(r.path().join("fixups/a/x")).unwrap();
+            let dest = tempfile::tempdir().unwrap();
+            let errs = stage(r.path(), "x", &names(&["a"]), dest.path()).unwrap_err();
+            match &errs[..] {
+                [FixupError::BadOverlay { path, .. }] => {
+                    assert_eq!(path, &r.path().join("fixups/a/fixups.toml"), "{overlay}");
+                }
+                other => panic!("{overlay}: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -848,6 +923,21 @@ mod tests {
         let reasons = stale(tp.path(), Some("file:///r"), &lock);
         assert_eq!(reasons.len(), 1, "{reasons:?}");
         assert!(reasons[0].contains("`a`"), "{reasons:?}");
+    }
+
+    #[test]
+    fn a_changed_package_names_a_file_that_does_not_belong() {
+        let (tp, lock) = snapshot();
+        write(tp.path(), "community-fixups/a/notes.md", "added");
+        // Inside the overlay directory a file is expected, so not named.
+        write(tp.path(), "community-fixups/a/files/y.js", "added");
+        let reasons = stale(tp.path(), Some("file:///r"), &lock);
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(
+            reasons[0].contains("`community-fixups/a/notes.md`"),
+            "{reasons:?}"
+        );
+        assert!(!reasons[0].contains("y.js"), "{reasons:?}");
     }
 
     #[test]

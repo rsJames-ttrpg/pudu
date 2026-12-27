@@ -102,6 +102,25 @@ impl Package {
     }
 }
 
+/// Where the community layer is read from, and where it is said to be in
+/// diagnostics. They differ while `pudu vendor` reads a staged copy that is
+/// about to be renamed to `shown`.
+#[derive(Debug, Clone, Copy)]
+pub struct CommunityDir<'a> {
+    pub read: &'a Path,
+    pub shown: &'a Path,
+}
+
+impl<'a> CommunityDir<'a> {
+    /// A directory read and named at the same place.
+    pub fn at(dir: &'a Path) -> Self {
+        CommunityDir {
+            read: dir,
+            shown: dir,
+        }
+    }
+}
+
 impl FixupSet {
     /// Read and validate every fixup file: the local ones under
     /// `third_party_dir/fixups`, and, when `community_dir` is given, the
@@ -110,7 +129,7 @@ impl FixupSet {
     /// found is returned, not just the first.
     pub fn load(
         third_party_dir: &Path,
-        community_dir: Option<&Path>,
+        community_dir: Option<CommunityDir<'_>>,
         config: &Config,
         graph: &Graph,
     ) -> Result<(FixupSet, Vec<FixupWarning>), Vec<FixupError>> {
@@ -128,7 +147,8 @@ impl FixupSet {
 
         if let Some(community_dir) = community_dir {
             for (name, loaded) in read_layer(
-                community_dir,
+                community_dir.read,
+                community_dir.shown,
                 Layer::Community,
                 config,
                 graph,
@@ -139,6 +159,7 @@ impl FixupSet {
             }
         }
         for (name, loaded) in read_layer(
+            &root,
             &root,
             Layer::Local,
             config,
@@ -501,6 +522,7 @@ fn validate(
 /// not reported here; `staleness` does that.
 fn read_layer(
     root: &Path,
+    shown_root: &Path,
     layer: Layer,
     config: &Config,
     graph: &Graph,
@@ -513,9 +535,15 @@ fn read_layer(
         warnings.extend(dir_warnings);
     }
     let mut out = Vec::new();
-    for (name, dir) in dirs {
+    for (name, read_dir) in dirs {
+        // Diagnostics and the kept paths name `shown_root`; only the reads
+        // below go to `root`.
+        let dir = match read_dir.strip_prefix(root) {
+            Ok(rel) => shown_root.join(rel),
+            Err(_) => read_dir.clone(),
+        };
         let path = dir.join("fixups.toml");
-        let text = match std::fs::read_to_string(&path) {
+        let text = match std::fs::read_to_string(read_dir.join("fixups.toml")) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if layer == Layer::Local {
@@ -546,7 +574,7 @@ fn read_layer(
                     .map(|p| FixupError::from_problem(path.clone(), p)),
             );
         }
-        validate(&path, &dir, &file, config, errors);
+        validate(&path, &read_dir, &file, config, errors);
 
         let versions: Vec<&crate::lock::graph::Node> = graph
             .nodes
@@ -1466,7 +1494,12 @@ cpu = "arm64"
 
     fn load_layers(root: &Path) -> Loaded2 {
         let community = root.join("community-fixups");
-        FixupSet::load(root, Some(&community), &config(), &graph())
+        FixupSet::load(
+            root,
+            Some(CommunityDir::at(&community)),
+            &config(),
+            &graph(),
+        )
     }
 
     fn strict_config() -> Config {
@@ -1621,8 +1654,13 @@ cpu = "arm64"
         write(tmp.path(), "fixups/a/fixups.toml", "labels = [\"l\"]\n");
         write(tmp.path(), "fixups/b/fixups.toml", "labels = [\"l\"]\n");
         let community = tmp.path().join("community-fixups");
-        let errs =
-            FixupSet::load(tmp.path(), Some(&community), &strict_config(), &graph()).unwrap_err();
+        let errs = FixupSet::load(
+            tmp.path(),
+            Some(CommunityDir::at(&community)),
+            &strict_config(),
+            &graph(),
+        )
+        .unwrap_err();
         match &errs[..] {
             [
                 e @ FixupError::LocalOverrideForbidden {
@@ -1646,10 +1684,28 @@ cpu = "arm64"
             "fixups/a/fixups.toml",
             "replace_community = true\n",
         );
-        assert!(FixupSet::load(tmp.path(), Some(&community), &strict_config(), &graph()).is_err());
+        let errs = FixupSet::load(
+            tmp.path(),
+            Some(CommunityDir::at(&community)),
+            &strict_config(),
+            &graph(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&errs[..], [FixupError::LocalOverrideForbidden { package, .. }] if package == "a"),
+            "{errs:?}"
+        );
         // Without a local fixup for `a`, the community one stands.
         std::fs::remove_dir_all(tmp.path().join("fixups/a")).unwrap();
-        assert!(FixupSet::load(tmp.path(), Some(&community), &strict_config(), &graph()).is_ok());
+        assert!(
+            FixupSet::load(
+                tmp.path(),
+                Some(CommunityDir::at(&community)),
+                &strict_config(),
+                &graph()
+            )
+            .is_ok()
+        );
     }
 
     #[test]
