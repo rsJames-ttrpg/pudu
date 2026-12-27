@@ -116,13 +116,49 @@ fn extract(tgz: &[u8], bins: &[&str]) -> Run {
 /// The same, with `suffix` appended to the output directory argument, to
 /// spell it `out/` or `out/.` without changing the directory it names.
 fn extract_to(tgz: &[u8], bins: &[&str], suffix: &str) -> Run {
+    extract_inner(tgz, bins, suffix, None)
+}
+
+/// An overlay directory made of `files` (path, body) and `links` (path,
+/// target), named in the manifest the way the rule names its source.
+fn extract_overlaid(
+    tgz: &[u8],
+    bins: &[&str],
+    files: &[(&str, &str)],
+    links: &[(&str, &str)],
+) -> Run {
+    extract_inner(tgz, bins, "", Some((files, links)))
+}
+
+type Overlay<'a> = (&'a [(&'a str, &'a str)], &'a [(&'a str, &'a str)]);
+
+fn extract_inner(tgz: &[u8], bins: &[&str], suffix: &str, overlay: Option<Overlay>) -> Run {
     let dir = tempfile::tempdir().unwrap();
+    let overlay_dir = dir.path().join("overlay");
+    if let Some((files, links)) = overlay {
+        std::fs::create_dir(&overlay_dir).unwrap();
+        for (rel, body) in files {
+            let at = overlay_dir.join(rel);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, body).unwrap();
+        }
+        for (rel, target) in links {
+            let at = overlay_dir.join(rel);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, at).unwrap();
+        }
+    }
     let archive = dir.path().join("pkg.tgz");
     std::fs::write(&archive, tgz).unwrap();
     let manifest = dir.path().join("manifest.json");
     std::fs::write(
         &manifest,
-        serde_json::json!({ "archive": archive, "bins": bins }).to_string(),
+        serde_json::json!({
+            "archive": archive,
+            "bins": bins,
+            "overlay": overlay.map(|_| &overlay_dir),
+        })
+        .to_string(),
     )
     .unwrap();
     let scripts = dir.path().join("scripts");
@@ -487,4 +523,53 @@ fn a_ustar_prefix_is_joined_to_the_name() {
     let run = extract(&tar.gz(), &[]);
     run.assert_ok();
     assert_eq!(run.read("deep/file.js"), "ok");
+}
+
+fn plain_package() -> Vec<u8> {
+    Tar::default()
+        .file("package/package.json", 0o644, "{}")
+        .file("package/index.js", 0o644, "packaged")
+        .gz()
+}
+
+#[test]
+fn an_overlay_file_replaces_the_packaged_one() {
+    let run = extract_overlaid(&plain_package(), &[], &[("index.js", "overlaid")], &[]);
+    run.assert_ok();
+    assert_eq!(run.read("index.js"), "overlaid");
+    assert_eq!(run.read("package.json"), "{}");
+}
+
+#[test]
+fn an_overlay_adds_a_new_file_in_a_new_directory() {
+    let run = extract_overlaid(&plain_package(), &[], &[("lib/deep/new.js", "fresh")], &[]);
+    run.assert_ok();
+    assert_eq!(run.read("lib/deep/new.js"), "fresh");
+    let l = listing(&run.out);
+    assert_eq!(l["lib/"], 0o755);
+    assert_eq!(l["lib/deep/"], 0o755);
+    assert_eq!(l["lib/deep/new.js"], 0o644);
+}
+
+#[test]
+fn an_overlaid_bin_is_executable() {
+    let run = extract_overlaid(
+        &plain_package(),
+        &["cli.js"],
+        &[("cli.js", "#!/usr/bin/env node")],
+        &[],
+    );
+    run.assert_ok();
+    assert_eq!(listing(&run.out)["cli.js"], 0o755);
+}
+
+#[test]
+fn a_symlink_in_the_overlay_is_refused() {
+    let run = extract_overlaid(
+        &plain_package(),
+        &[],
+        &[("a.js", "x")],
+        &[("evil.js", "/etc/passwd")],
+    );
+    run.assert_failed_naming("evil.js");
 }
