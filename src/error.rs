@@ -445,6 +445,37 @@ pub enum FixupError {
     )]
     BadEnvName { path: PathBuf, name: String },
 
+    #[error(
+        "fixup file {}: `runtime_env` value of `{name}` has `{text}`, which is not a supported macro",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::bad_env_value),
+        help("only `$(location <label>)` is supported after `$(`")
+    )]
+    BadEnvValue {
+        path: PathBuf,
+        name: String,
+        text: String,
+    },
+
+    #[error("fixup file {}: `runtime_env` cannot set `PATH`", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::env_path),
+        help("the tree's `.bin` directory and the toolchain's Node are put on `PATH` for you")
+    )]
+    EnvPath { path: PathBuf },
+
+    #[error(
+        "fixup file {}: `runtime_env` value of `{name}` contains `%PUDU_ROOT%`, which is reserved",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::env_reserved),
+        help("pudu substitutes that text itself when it runs Node")
+    )]
+    EnvReserved { path: PathBuf, name: String },
+
     #[error("fixup file {}: `{key}` entry `{entry}` is not a Buck target label", path.display())]
     #[diagnostic(
         code(pudu::fixup::bad_label),
@@ -457,8 +488,9 @@ pub enum FixupError {
     },
 
     #[error(
-        "fixup file {}: `replace_with` and {fields} are both in force for `{package}@{version}`",
-        path.display()
+        "fixup file {}: {} for `{package}@{version}`",
+        path.display(),
+        replace_with_clause(fields)
     )]
     #[diagnostic(
         code(pudu::fixup::replace_with_conflict),
@@ -468,7 +500,8 @@ pub enum FixupError {
         path: PathBuf,
         package: String,
         version: String,
-        fields: String,
+        /// The conflicting fields, each already in backticks.
+        fields: Vec<String>,
     },
 
     #[error(
@@ -633,6 +666,9 @@ impl FixupError {
                 predicate,
             },
             P::BadEnvName { name } => Self::BadEnvName { path, name },
+            P::BadEnvValue { name, text } => Self::BadEnvValue { path, name, text },
+            P::EnvPath => Self::EnvPath { path },
+            P::EnvReserved { name } => Self::EnvReserved { path, name },
             P::ReplaceDeps => Self::ReplaceDeps { path },
             P::WrongType { key, expected } => Self::WrongType {
                 path,
@@ -640,6 +676,18 @@ impl FixupError {
                 expected: expected.to_string(),
             },
         }
+    }
+}
+
+/// How the `replace_with` conflict message names the clashing fields.
+fn replace_with_clause(fields: &[String]) -> String {
+    match fields {
+        [one] => format!("`replace_with` and {one} are both in force"),
+        [init @ .., last] => format!(
+            "`replace_with` is in force together with {} and {last}",
+            init.join(", ")
+        ),
+        [] => "`replace_with` is in force".to_string(),
     }
 }
 
@@ -1608,6 +1656,33 @@ fn as_diagnostic(err: &anyhow::Error) -> Option<&dyn Diagnostic> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn conflict(fields: &[&str]) -> String {
+        FixupError::ReplaceWithConflict {
+            path: PathBuf::from("fixups/a/fixups.toml"),
+            package: "a".into(),
+            version: "1.0.0".into(),
+            fields: fields.iter().map(|f| format!("`{f}`")).collect(),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn the_replace_with_conflict_reads_right_for_one_field() {
+        assert_eq!(
+            conflict(&["overlay"]),
+            "fixup file fixups/a/fixups.toml: `replace_with` and `overlay` are both in force for `a@1.0.0`"
+        );
+    }
+
+    #[test]
+    fn the_replace_with_conflict_reads_right_for_several_fields() {
+        assert_eq!(
+            conflict(&["overlay", "visibility", "labels"]),
+            "fixup file fixups/a/fixups.toml: `replace_with` is in force together with `overlay`, `visibility` and `labels` for `a@1.0.0`"
+        );
+        assert!(conflict(&["overlay", "labels"]).contains("together with `overlay` and `labels`"));
+    }
 
     #[test]
     fn script_gate_plain_text_for_two_packages_is_pinned() {

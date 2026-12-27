@@ -6,7 +6,7 @@ use toml::{Table, Value};
 
 use super::cfg::Predicate;
 use crate::buck::format::validate_bin_name;
-use crate::config::Platform;
+use crate::config::{Platform, is_buck_label};
 use crate::tarball::contained_path;
 
 /// Keys that are planned but not acted on yet; rejected so a fixup never
@@ -61,6 +61,17 @@ pub enum FixupProblem {
     },
     /// A `runtime_env` name that is not `[A-Za-z_][A-Za-z0-9_]*`.
     BadEnvName {
+        name: String,
+    },
+    /// A `$(` in a `runtime_env` value that is not `$(location <label>)`.
+    BadEnvValue {
+        name: String,
+        text: String,
+    },
+    /// `runtime_env` setting `PATH`.
+    EnvPath,
+    /// A `runtime_env` value containing the reserved text `%PUDU_ROOT%`.
+    EnvReserved {
         name: String,
     },
     /// `replace_deps`, which `replace_with` supersedes.
@@ -269,11 +280,45 @@ fn check_env(env: &BTreeMap<String, String>, problems: &mut Vec<FixupProblem>) {
     for name in env.keys().filter(|n| !is_env_name(n)) {
         problems.push(FixupProblem::BadEnvName { name: name.clone() });
     }
+    if env.contains_key("PATH") {
+        problems.push(FixupProblem::EnvPath);
+    }
     if env.values().any(|v| has_control(v)) {
         problems.push(FixupProblem::ControlCharacter {
             key: "runtime_env".to_string(),
         });
     }
+    for (name, value) in env {
+        if let Some(text) = bad_macro(value) {
+            problems.push(FixupProblem::BadEnvValue {
+                name: name.clone(),
+                text,
+            });
+        }
+        if value.contains("%PUDU_ROOT%") {
+            problems.push(FixupProblem::EnvReserved { name: name.clone() });
+        }
+    }
+}
+
+/// The first `$(` in `value` that does not open `$(location <label>)`, with
+/// the text up to its closing `)` (or the end of the value).
+fn bad_macro(value: &str) -> Option<String> {
+    let mut rest = value;
+    while let Some(at) = rest.find("$(") {
+        let tail = &rest[at..];
+        let close = tail.find(')');
+        let ok = close.is_some_and(|c| {
+            tail[2..c]
+                .strip_prefix("location ")
+                .is_some_and(is_buck_label)
+        });
+        if !ok {
+            return Some(tail[..close.map_or(tail.len(), |c| c + 1)].to_string());
+        }
+        rest = &tail[close.unwrap() + 1..];
+    }
+    None
 }
 
 /// Parse one table of fields. `section` is the predicate of a section, or
@@ -874,6 +919,61 @@ bin = { tool = "bin/tool.js" }
                 "{name}: {e:?}"
             );
         }
+    }
+
+    fn env_problems(value: &str) -> Vec<FixupProblem> {
+        problems(&format!("runtime_env = {{ A = '{value}' }}\n"))
+    }
+
+    #[test]
+    fn only_location_macros_may_follow_a_dollar_paren() {
+        for ok in [
+            "a$b",
+            "$HOME",
+            "cost $",
+            "$(location //x:y)",
+            "p=$(location //x:y)/z:$(location c//a:b)",
+        ] {
+            assert!(
+                FixupFile::parse(&format!("runtime_env = {{ A = '{ok}' }}\n")).is_ok(),
+                "{ok}"
+            );
+        }
+        for (bad, text) in [
+            ("$(whoami)", "$(whoami)"),
+            ("x $(exe //x:y) y", "$(exe //x:y)"),
+            ("$(location //x:y", "$(location //x:y"),
+            ("$(location nope)", "$(location nope)"),
+            ("$(location )", "$(location )"),
+            ("$(", "$("),
+        ] {
+            assert_eq!(
+                env_problems(bad),
+                vec![FixupProblem::BadEnvValue {
+                    name: "A".into(),
+                    text: text.into()
+                }],
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_env_cannot_set_path() {
+        assert_eq!(
+            problems("runtime_env = { PATH = \"/x\" }\n"),
+            vec![FixupProblem::EnvPath]
+        );
+        assert!(FixupFile::parse("runtime_env = { PATHS = \"/x\" }\n").is_ok());
+    }
+
+    #[test]
+    fn a_value_cannot_contain_the_reserved_root_text() {
+        assert_eq!(
+            env_problems("a%PUDU_ROOT%/b"),
+            vec![FixupProblem::EnvReserved { name: "A".into() }]
+        );
+        assert!(FixupFile::parse("runtime_env = { A = '%PUDU_ROOT' }\n").is_ok());
     }
 
     #[test]

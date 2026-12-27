@@ -473,20 +473,20 @@ fn check_replace_with(
         }
         let mut fields = Vec::new();
         if eff.overlay.is_some() {
-            fields.push("`overlay`");
+            fields.push("`overlay`".to_string());
         }
         if !eff.visibility.is_empty() {
-            fields.push("`visibility`");
+            fields.push("`visibility`".to_string());
         }
         if !eff.labels.is_empty() {
-            fields.push("`labels`");
+            fields.push("`labels`".to_string());
         }
         if !fields.is_empty() {
             errors.push(FixupError::ReplaceWithConflict {
                 path: path.to_path_buf(),
                 package: name.to_string(),
                 version: version.to_string(),
-                fields: fields.join(", "),
+                fields,
             });
         }
     }
@@ -1246,7 +1246,7 @@ cpu = "arm64"
     #[test]
     fn a_conflict_on_one_platform_names_that_platform_only() {
         let a = "runtime_env = { X = \"one\" }\n";
-        let b = "runtime_env = { X = \"base\" }\n[\"cfg(target_os = \\\"linux\\\")\"]\nruntime_env = { X = \"linux\" }\n";
+        let b = "['cfg(target_os = \"linux\")']\nruntime_env = { X = \"linux\" }\n";
         let linux = runtime(
             &[("a", a), ("b", b)],
             &["a@1.0.0", "b@1.0.0"],
@@ -1259,8 +1259,7 @@ cpu = "arm64"
         );
         assert_eq!(linux.conflicts.len(), 1, "{:?}", linux.conflicts);
         assert_eq!(linux.conflicts[0].second_value, "linux");
-        assert_eq!(mac.conflicts.len(), 1);
-        assert_eq!(mac.conflicts[0].second_value, "base");
+        assert!(mac.conflicts.is_empty(), "{:?}", mac.conflicts);
     }
 
     #[test]
