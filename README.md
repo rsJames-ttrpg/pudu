@@ -26,7 +26,7 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 - **S5.6a — workspace packages.** A package one importer depends on from the same workspace is placed in that importer's `node_modules` tree, from either lockfile form, and checked against a real pnpm install.
 
-**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. The rest of S5.6 (`node_run` hardening, build cost) is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Install
 
@@ -139,6 +139,8 @@ node_binary(
 )
 ```
 
+The app's `node_modules` is a directory of links into the tree, so a tool that writes a new top-level entry (`node_modules/.cache`) keeps it in the app's output. A write inside a package directory still reaches the shared tree.
+
 ### Build steps with `node_run`
 
 A bundler or type checker is a build step, not a program to run. Use `node_run`, which runs bins from the tree inside a scratch directory and returns the directory you name as `out`. This is the `BUCK` of `tests/fixtures/buck/02-platform-optional`, where esbuild is a dev dependency:
@@ -155,10 +157,35 @@ node_run(
 )
 ```
 
-- Each step is a list: the first element names a bin in the tree's `.bin`, the rest are its arguments. Steps run in order in one action, under the toolchain's Node and with no shell, and a non-zero exit fails the build. A bin that is not a Node script is not supported. `env` adds environment variables.
+- Each step is a list: the first element names a bin in the tree's `.bin`, the rest are its arguments. Steps run in order in one action, under the toolchain's Node and with no shell, and a non-zero exit fails the build. `env` adds environment variables.
 - `node_modules` is an *execution* dependency, so the tools come from the tree for the machine running the build, whatever platform the result is configured for (see the next section). This relies on the project's execution platform being the build machine's: `.buckconfig` needs `[build] execution_platforms = prelude//platforms:default`, as the fixtures other than `04-musl` have (that one needs its own execution platform and default target platform; see its README). `out` must be a relative path inside the working directory (not empty, `.`, absolute, or containing `..`).
-- The steps see a `node_modules` that is a directory of links into the tree. A tool that writes a new entry at the top level of `node_modules` (`node_modules/.cache`, `node_modules/.vite-temp`) writes into scratch, and the cached tree stays untouched. `.bin` and `.pnpm` are linked whole, so a write under `node_modules/.bin/` or `node_modules/.pnpm/`, or inside a package directory, still reaches the tree.
-- `node_run` does not put the tree's `.bin` or the toolchain's Node on `PATH`; a step reaches other tools only through its own first element.
+- The steps see a `node_modules` that is a directory of links into the tree. A tool that writes a new entry at the top level of `node_modules` (`node_modules/.cache`, `node_modules/.vite-temp`) writes into scratch, and the cached tree stays untouched.
+- A step that writes anywhere else in the tree (under `node_modules/.bin/` or `node_modules/.pnpm/`, or inside a package directory) fails the build. The tree is shared by every target that uses it, so `node_run` compares it with a snapshot taken before the steps ran. The message begins `node_run: the steps wrote into the node_modules tree, which every target using it shares:` and ends `A tool's output belongs outside node_modules, in the directory `out` names. See "Code generators" in pudu's README.` Entries the steps created are removed. A file the steps modified or removed cannot be restored: the message then says the tree is damaged, and `buck2 clean` rebuilds it. Detection is after the fact, and two `node_run` actions running at once on one tree can each report the other's write.
+- `PATH` for the steps is the tree's `node_modules/.bin`, then the directory of the toolchain's Node, then the `PATH` the build inherited, so a tool can start another bin, or `node`, by name. A `PATH` in `env` replaces all of that.
+- A bin may be a Node script, a shell script or a native executable; `node_run` runs it as the program it is, not under Node.
+
+### Code generators
+
+A code generator (Prisma, GraphQL codegen) is a `node_run` step whose output goes to a path outside `node_modules`, the one `out` names. For Prisma 7 the schema names that path:
+
+```prisma
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+```
+
+```python
+node_run(
+    name = "client",
+    srcs = ["prisma/schema.prisma", "package.json"],
+    node_modules = "//third-party/js:root_node_modules",
+    steps = [["prisma", "generate"]],
+    out = "src/generated/prisma",
+)
+```
+
+The application imports the client from that path, not from `@prisma/client`. A generator that writes to a default location inside `node_modules` is not supported: the write is a tree write and fails the build. This was tried with Prisma 7.2.0, built under the CI-pinned buck2 with lifecycle scripts blocked, and the tree was untouched. It is not exercised in CI.
 
 ### Using your own Node
 
