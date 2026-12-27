@@ -50,7 +50,7 @@ pub fn run(check: bool, jobs: usize, no_network: bool, verbose: bool) -> Result<
         eprint!("{}", render(w));
     }
 
-    let plan = build_plan(&graph, &matrix, &config)?;
+    let plan = build_plan(&graph, &matrix, &config, &fixups)?;
 
     let base = std::env::current_dir()?;
     let table_path = base.join(&config.third_party_dir).join("packages.toml");
@@ -68,6 +68,7 @@ pub(crate) fn build_plan(
     graph: &Graph,
     matrix: &crate::platform::prune::Matrix,
     config: &crate::config::Config,
+    fixups: &crate::fixup::FixupSet,
 ) -> Result<Plan> {
     let mut plan = Plan {
         expected: BTreeMap::new(),
@@ -82,6 +83,11 @@ pub(crate) fn build_plan(
         // An injected workspace package is built from the importer's own
         // sources: nothing to fetch, and not an unsupported resolution.
         if node.workspace.is_some() {
+            continue;
+        }
+        // A package a fixup replaces is supplied by a Buck target: no row,
+        // no download, and nothing for the script gate to see.
+        if fixups.replaced(snapshot_key).is_some() {
             continue;
         }
         let key = format!("{}@{}", node.name, node.version);
@@ -439,7 +445,7 @@ mod tests {
             &[("@scope", "https://npm.mycorp.example")],
         ));
 
-        let plan = build_plan(&g, &m, &cfg).unwrap();
+        let plan = build_plan(&g, &m, &cfg, &crate::fixup::FixupSet::default()).unwrap();
         let req = &plan.requests["@scope/pkg@1.0.0"];
         assert_eq!(
             req.url,
@@ -469,7 +475,7 @@ mod tests {
         let m = matrix(&["pkg@1.0.0"]);
         let cfg = config(registry_config("https://registry.npmjs.org", &[]));
 
-        let plan = build_plan(&g, &m, &cfg).unwrap();
+        let plan = build_plan(&g, &m, &cfg, &crate::fixup::FixupSet::default()).unwrap();
         let req = &plan.requests["pkg@1.0.0"];
         assert_eq!(req.url, "https://mirror.example/pkg-1.0.0.tgz");
         assert_eq!(req.integrity, "sha512-def");
@@ -491,7 +497,7 @@ mod tests {
         let m = matrix(&["pkg@1.0.0"]);
         let cfg = config(registry_config("https://registry.npmjs.org", &[]));
 
-        let err = build_plan(&g, &m, &cfg).unwrap_err();
+        let err = build_plan(&g, &m, &cfg, &crate::fixup::FixupSet::default()).unwrap_err();
         match as_vendor_error(&err) {
             VendorError::UnsupportedResolution { packages } => {
                 assert_eq!(packages, &["pkg@1.0.0 (url, no integrity)".to_string()]);
@@ -516,7 +522,7 @@ mod tests {
         let m = matrix(&["pkg@1.0.0"]);
         let cfg = config(registry_config("https://registry.npmjs.org", &[]));
 
-        let err = build_plan(&g, &m, &cfg).unwrap_err();
+        let err = build_plan(&g, &m, &cfg, &crate::fixup::FixupSet::default()).unwrap_err();
         match as_vendor_error(&err) {
             VendorError::UnsupportedResolution { packages } => {
                 assert_eq!(packages, &["pkg@1.0.0 (git)".to_string()]);
@@ -541,7 +547,7 @@ mod tests {
         let m = matrix(&["pkg@1.0.0"]);
         let cfg = config(registry_config("https://registry.npmjs.org", &[]));
 
-        let err = build_plan(&g, &m, &cfg).unwrap_err();
+        let err = build_plan(&g, &m, &cfg, &crate::fixup::FixupSet::default()).unwrap_err();
         match as_vendor_error(&err) {
             VendorError::UnsupportedResolution { packages } => {
                 assert_eq!(packages, &["pkg@1.0.0 (directory)".to_string()]);
@@ -565,7 +571,8 @@ mod tests {
         let m = matrix(&["lib@file:packages/lib(react@18.3.1)"]);
         let cfg = config(registry_config("https://registry.npmjs.org", &[]));
 
-        let plan = build_plan(&g, &m, &cfg).expect("a workspace package is not unsupported");
+        let plan = build_plan(&g, &m, &cfg, &crate::fixup::FixupSet::default())
+            .expect("a workspace package is not unsupported");
         assert!(plan.expected.is_empty());
     }
 
@@ -585,7 +592,7 @@ mod tests {
         let m = matrix(&["lib@file:elsewhere/lib"]);
         let cfg = config(registry_config("https://registry.npmjs.org", &[]));
 
-        let err = build_plan(&g, &m, &cfg).unwrap_err();
+        let err = build_plan(&g, &m, &cfg, &crate::fixup::FixupSet::default()).unwrap_err();
         match as_vendor_error(&err) {
             VendorError::UnsupportedResolution { packages } => {
                 assert_eq!(
@@ -639,7 +646,7 @@ mod tests {
         let m = matrix(&["zgit@1.0.0", "adir@1.0.0", "murl@1.0.0"]);
         let cfg = config(registry_config("https://registry.npmjs.org", &[]));
 
-        let err = build_plan(&g, &m, &cfg).unwrap_err();
+        let err = build_plan(&g, &m, &cfg, &crate::fixup::FixupSet::default()).unwrap_err();
         match as_vendor_error(&err) {
             VendorError::UnsupportedResolution { packages } => {
                 assert_eq!(
@@ -687,7 +694,7 @@ mod tests {
         let m = matrix(&["pkg@1.0.0(peer@1.0.0)", "pkg@1.0.0(peer@2.0.0)"]);
         let cfg = config(registry_config("https://registry.npmjs.org", &[]));
 
-        let plan = build_plan(&g, &m, &cfg).unwrap();
+        let plan = build_plan(&g, &m, &cfg, &crate::fixup::FixupSet::default()).unwrap();
         assert_eq!(plan.requests.len(), 1);
         assert_eq!(plan.expected.len(), 1);
         assert!(plan.requests.contains_key("pkg@1.0.0"));

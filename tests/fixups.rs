@@ -469,3 +469,90 @@ fn an_unquoted_cfg_table_name_says_to_quote_it() {
         stderr_of(&out)
     );
 }
+
+const MS_REPLACED: &str = "replace_with = \"//third-party/local:ms\"\n";
+
+fn vendor(tmp: &tempfile::TempDir, args: &[&str]) -> std::process::Output {
+    common::pudu(tmp.path())
+        .arg("vendor")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn table(tmp: &tempfile::TempDir) -> String {
+    generated(tmp, "packages.toml")
+}
+
+#[test]
+fn a_replaced_package_makes_the_table_stale_then_leaves_it() {
+    let tmp = fixture();
+    assert!(table(&tmp).contains("[\"ms@2.1.2\"]"));
+    fixup(&tmp, "ms/fixups.toml", MS_REPLACED);
+
+    let out = vendor(&tmp, &["--check"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr_of(&out));
+    assert!(stderr_of(&out).contains("ms@2.1.2"), "{}", stderr_of(&out));
+    // buckify agrees with the check.
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr_of(&out));
+
+    let out = vendor(&tmp, &["--no-network"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(!table(&tmp).contains("ms@2.1.2"));
+    let out = vendor(&tmp, &["--check"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+}
+
+#[test]
+fn a_replaced_package_has_no_npm_package_target_and_is_a_workspace_copy() {
+    let tmp = fixture();
+    fixup(&tmp, "ms/fixups.toml", MS_REPLACED);
+    // The table minus `ms`, as `vendor` would leave it.
+    let rows = table(&tmp);
+    let start = rows.find("[\"ms@2.1.2\"]").unwrap();
+    let end = rows[start..]
+        .find("\n\n")
+        .map_or(rows.len(), |n| start + n + 2);
+    std::fs::write(
+        tmp.path().join("third-party/js/packages.toml"),
+        format!("{}{}", &rows[..start], &rows[end..]),
+    )
+    .unwrap();
+
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    assert!(!buck.contains("name = \"ms@2.1.2\""), "{buck}");
+    assert!(!buck.contains("npm_package(\n    name = \"ms"), "{buck}");
+    for r in tree_rules(&buck) {
+        if !r.contains("debug@4.3.4") {
+            continue;
+        }
+        assert!(
+            r.contains("workspace_copies = {\n        \".pnpm/ms@2.1.2/node_modules/ms\": \"//third-party/local:ms\","),
+            "{r}"
+        );
+        // Its ordinary store place, and `debug` still links to it.
+        assert!(r.contains("\"../../ms@2.1.2/node_modules/ms\""), "{r}");
+    }
+    assert!(!tree_rules(&buck).is_empty());
+}
+
+#[test]
+fn only_the_matching_version_is_replaced() {
+    let tmp = fixture();
+    // `semver` is in the lockfile at 6.3.1 and 7.6.3.
+    fixup(
+        &tmp,
+        "semver/fixups.toml",
+        "['cfg(version = \"6.3.1\")']\nreplace_with = \"//third-party/local:semver\"\n",
+    );
+    let out = vendor(&tmp, &["--check"]);
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    assert!(err.contains("semver@6.3.1"), "{err}");
+    assert!(!err.contains("semver@7.6.3"), "{err}");
+}

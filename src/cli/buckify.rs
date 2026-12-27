@@ -54,7 +54,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
         eprint!("{}", render(w));
     }
 
-    let plan = build_plan(&graph, &matrix, &config)?;
+    let plan = build_plan(&graph, &matrix, &config, &fixups)?;
 
     let base = std::env::current_dir()?;
     let third_party_dir = base.join(&config.third_party_dir);
@@ -164,6 +164,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
     // of the graph, which lives for this one pass of the loop: only the
     // trees are kept. Nothing is written until the loop is done, so a fold
     // that fails for any importer still fails before the first file.
+    let replaced = fixups.replacements(&graph);
     let all_kinds = [RootKind::Prod, RootKind::Dev, RootKind::Optional];
     let prod_kinds = [RootKind::Prod, RootKind::Optional];
     let no_nodes = BTreeSet::new();
@@ -198,6 +199,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
                     kinds,
                     hoist: config.store.hoist,
                     manifests: &manifests,
+                    replaced: &replaced,
                 };
                 let id = TreeId {
                     importer: importer.to_string(),

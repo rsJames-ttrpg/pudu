@@ -22,6 +22,9 @@ const GATE_ERROR: &str = "error: 1 package has a lifecycle script and is not in 
 
   [scripts]
   allow = [\"esbuild\"]
+
+  If a package really needs its script, build it with your own Buck target
+  and set `replace_with` in its fixup: see `pudu fixups show <package>`.
 ";
 
 fn copy_dir(src: &Path, dst: &Path) {
@@ -128,4 +131,31 @@ fn an_unused_allow_entry_warns_and_succeeds() {
         "{err}"
     );
     assert!(!err.contains("entry `esbuild`"), "{err}");
+}
+
+#[test]
+fn a_replaced_script_package_passes_the_gate() {
+    let tmp = fixture();
+    let fixups = tmp.path().join("third-party/js/fixups/esbuild");
+    std::fs::create_dir_all(&fixups).unwrap();
+    std::fs::write(
+        fixups.join("fixups.toml"),
+        "replace_with = \"//third-party/local:esbuild\"\n",
+    )
+    .unwrap();
+
+    // The table still has esbuild's row: stale, reported before the gate.
+    let out = common::pudu(tmp.path()).arg("buckify").output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", stderr_of(&out));
+
+    let out = common::pudu(tmp.path())
+        .args(["vendor", "--no-network"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    // No `allow` entry, and no gate failure.
+    let out = common::pudu(tmp.path()).arg("buckify").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let buck = std::fs::read_to_string(tmp.path().join("third-party/js/BUCK")).unwrap();
+    assert!(buck.contains("\"//third-party/local:esbuild\""), "{buck}");
 }

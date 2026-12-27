@@ -457,6 +457,9 @@ error: 1 package has a lifecycle script and is not in `[scripts] allow`:
 
   [scripts]
   allow = ["esbuild"]
+
+  If a package really needs its script, build it with your own Buck target
+  and set `replace_with` in its fixup: see `pudu fixups show <package>`.
 ```
 
 The exit code is 3. Check each package, then paste the `allow` line into `pudu.toml`. The entry is a package name and covers every version of it. A listed package is emitted as usual with its script not run; `pudu buckify -v` lists them. An entry that matches no package with a script produces a warning, so a stale entry does not stay behind.

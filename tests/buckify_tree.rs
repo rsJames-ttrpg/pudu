@@ -398,6 +398,7 @@ fn sweep_tree(
         kinds,
         hoist: true,
         manifests: &BTreeMap::new(),
+        replaced: &BTreeMap::new(),
     };
     let tree = store::build(graph, entries, &spec);
 
