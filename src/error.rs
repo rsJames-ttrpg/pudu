@@ -322,6 +322,92 @@ pub enum ConfigWarning {
 
 // --- Workspace errors ------------------------------------------------------
 
+/// Problems in a fixup file (`fixups/<name>/fixups.toml`), each naming the
+/// file. Built from [`crate::fixup::schema::FixupProblem`] by the loader.
+#[derive(Debug, Error, Diagnostic)]
+pub enum FixupError {
+    #[error("cannot read fixup file {}", path.display())]
+    #[diagnostic(code(pudu::fixup::unreadable))]
+    Unreadable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("fixup file {} is not valid TOML: {reason}", path.display())]
+    #[diagnostic(code(pudu::fixup::syntax))]
+    Syntax { path: PathBuf, reason: String },
+
+    #[error("fixup file {} has an unknown key `{key}`", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::unknown_key),
+        help("known keys: omit_deps, exclude_platforms, bin, overlay, visibility, labels")
+    )]
+    UnknownKey { path: PathBuf, key: String },
+
+    #[error("fixup file {}: `{key}` is not supported yet", path.display())]
+    #[diagnostic(code(pudu::fixup::not_supported_yet))]
+    NotSupportedYet { path: PathBuf, key: String },
+
+    #[error("fixup file {}: bad cfg predicate `{predicate}`: {reason}", path.display())]
+    #[diagnostic(code(pudu::fixup::bad_predicate))]
+    BadPredicate {
+        path: PathBuf,
+        predicate: String,
+        reason: String,
+    },
+
+    #[error(
+        "fixup file {}: `{field}` cannot be set under `cfg({predicate})`; \
+         a package version is one target shared by every platform",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::platform_varying_field),
+        help("only omit_deps and exclude_platforms may depend on target_*")
+    )]
+    PlatformVaryingField {
+        path: PathBuf,
+        field: String,
+        predicate: String,
+    },
+
+    #[error("fixup file {}: `{key}` must be {expected}", path.display())]
+    #[diagnostic(code(pudu::fixup::wrong_type))]
+    WrongType {
+        path: PathBuf,
+        key: String,
+        expected: String,
+    },
+}
+
+impl FixupError {
+    /// Attach the file path to a path-less problem.
+    pub fn from_problem(path: PathBuf, problem: crate::fixup::schema::FixupProblem) -> Self {
+        use crate::fixup::schema::FixupProblem as P;
+        match problem {
+            P::Syntax { reason } => Self::Syntax { path, reason },
+            P::UnknownKey { key } => Self::UnknownKey { path, key },
+            P::NotSupportedYet { key } => Self::NotSupportedYet { path, key },
+            P::BadPredicate { predicate, reason } => Self::BadPredicate {
+                path,
+                predicate,
+                reason,
+            },
+            P::PlatformVaryingField { field, predicate } => Self::PlatformVaryingField {
+                path,
+                field,
+                predicate,
+            },
+            P::WrongType { key, expected } => Self::WrongType {
+                path,
+                key,
+                expected: expected.to_string(),
+            },
+        }
+    }
+}
+
 /// Failures reading a workspace package's `package.json`, and folding a
 /// link-form workspace dependency into a consumer's graph.
 #[derive(Debug, Error, Diagnostic)]
@@ -1266,6 +1352,7 @@ typed_errors! {
     LockError => |_| ExitCode::InputInvalid,
     ScriptGateError => |_| ExitCode::InputInvalid,
     VendorError => VendorError::exit_code,
+    FixupError => |_| ExitCode::InputInvalid,
     WorkspaceError => |_| ExitCode::InputInvalid,
 }
 
@@ -1551,6 +1638,15 @@ mod tests {
                 VendorError::NetworkDisabled {
                     key: "left-pad@1.3.0".to_string(),
                     url: "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz".to_string(),
+                }
+                .into(),
+                ExitCode::InputInvalid,
+            ),
+            (
+                "FixupError",
+                FixupError::UnknownKey {
+                    path: PathBuf::from("fixups/x/fixups.toml"),
+                    key: "bogus".into(),
                 }
                 .into(),
                 ExitCode::InputInvalid,
