@@ -339,3 +339,110 @@ fn other_fixups_subcommands_stay_unimplemented() {
     let out = common::pudu(tmp.path()).arg("fixups").output().unwrap();
     assert_eq!(out.status.code(), Some(4));
 }
+
+#[test]
+fn show_works_for_a_scoped_package() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "@jridgewell/set-array/fixups.toml",
+        "labels = [\"x\"]\n",
+    );
+    let out = show(tmp.path(), "@jridgewell/set-array");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_of(&out),
+        "# @jridgewell/set-array@1.2.1\nlabels = [\"x\"]\n"
+    );
+}
+
+#[test]
+fn show_prints_one_block_for_peer_suffixed_instances_of_one_version() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/03-peer-instances");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+    fixup(
+        &tmp,
+        "use-sync-external-store/fixups.toml",
+        "labels = [\"x\"]\n",
+    );
+    let out = show(tmp.path(), "use-sync-external-store");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_of(&out),
+        "# use-sync-external-store@1.2.0\nlabels = [\"x\"]\n"
+    );
+}
+
+#[test]
+fn show_prints_a_bin_path_normalised() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "debug/fixups.toml",
+        "bin = { dbg = \"./cli/run.js\" }\n",
+    );
+    let out = show(tmp.path(), "debug");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_of(&out),
+        "# debug@4.3.4\nbin = { dbg = \"cli/run.js\" }\n"
+    );
+}
+
+#[test]
+fn buckify_normalises_a_bin_path() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "debug/fixups.toml",
+        "bin = { dbg = \"./cli/run.js\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    assert!(buck.contains("cli/run.js"), "{buck}");
+    assert!(!buck.contains("./cli/run.js"), "{buck}");
+}
+
+#[test]
+fn bin_visibility_and_other_fixup_errors_arrive_together() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "debug/fixups.toml",
+        "bin = { up = \"../x\", abs = \"/x\", \"bad name\" = \"a.js\" }\nvisibility = []\nlabels = [\"a\\nb\"]\n\
+         ['cfg(version = \"1\")']\nbogus = 1\n",
+    );
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3));
+    let err = stderr_of(&out);
+    for want in [
+        "debug/fixups.toml",
+        "`up` = \"../x\"",
+        "`abs` = \"/x\"",
+        "`bad name`",
+        "at least one pattern",
+        "control character",
+        "unknown key `bogus` in the section `cfg(version = \"1\")`",
+    ] {
+        assert!(err.contains(want), "missing {want}: {err}");
+    }
+}
+
+#[test]
+fn an_unquoted_cfg_table_name_says_to_quote_it() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "debug/fixups.toml",
+        "[cfg(target_os = \"linux\")]\nlabels = [\"x\"]\n",
+    );
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        stderr_of(&out).contains("must be quoted"),
+        "{}",
+        stderr_of(&out)
+    );
+}

@@ -81,7 +81,7 @@ pub enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Manage the community fixup registry. [UNIMPLEMENTED — S7/S8]
+    /// Show a package's fixup; the registry commands are not implemented yet.
     Fixups {
         #[command(subcommand)]
         command: Option<FixupsCommands>,

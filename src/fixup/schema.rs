@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use toml::{Table, Value};
 
 use super::cfg::Predicate;
+use crate::buck::format::validate_bin_name;
 use crate::config::Platform;
+use crate::tarball::contained_path;
 
 /// Keys that are planned but not acted on yet; rejected so a fixup never
 /// silently does nothing.
@@ -25,8 +27,26 @@ pub enum FixupProblem {
     /// The file is not valid TOML.
     Syntax {
         reason: String,
+        /// The text has a table header starting `[cfg(`, unquoted.
+        quote_cfg_hint: bool,
     },
     UnknownKey {
+        key: String,
+        /// The `cfg(...)` section the key is in, without the brackets.
+        section: Option<String>,
+    },
+    /// A bin name Buck cannot address as a sub-target.
+    BadBinName {
+        name: String,
+    },
+    /// A bin path that is empty, absolute or escapes the package.
+    BadBinPath {
+        name: String,
+        path: String,
+    },
+    EmptyVisibility,
+    /// A string with a control character (so it would not print on one line).
+    ControlCharacter {
         key: String,
     },
     NotSupportedYet {
@@ -148,7 +168,19 @@ impl Fields {
     }
 }
 
+fn has_control(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
 fn string_list(k: &str, v: &Value, problems: &mut Vec<FixupProblem>) -> Vec<String> {
+    let out = string_list_unchecked(k, v, problems);
+    if out.iter().any(|s| has_control(s)) {
+        problems.push(FixupProblem::ControlCharacter { key: k.to_string() });
+    }
+    out
+}
+
+fn string_list_unchecked(k: &str, v: &Value, problems: &mut Vec<FixupProblem>) -> Vec<String> {
     let strings = v.as_array().and_then(|a| {
         a.iter()
             .map(|x| x.as_str().map(str::to_string))
@@ -161,6 +193,39 @@ fn string_list(k: &str, v: &Value, problems: &mut Vec<FixupProblem>) -> Vec<Stri
         });
         Vec::new()
     })
+}
+
+/// Check each bin name and path the way vendor checks a packaged bin, and
+/// return the map with each path normalised.
+fn normalise_bin(
+    bin: BTreeMap<String, String>,
+    problems: &mut Vec<FixupProblem>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut control = false;
+    for (name, path) in bin {
+        if has_control(&name) || has_control(&path) {
+            control = true;
+            continue;
+        }
+        if validate_bin_name("", &name).is_err() {
+            problems.push(FixupProblem::BadBinName { name: name.clone() });
+        }
+        // A packaged bin may start with `/` (pnpm joins it onto the package
+        // path); a fixup is written by hand, so an absolute path is a mistake.
+        match contained_path(&path).filter(|_| !path.starts_with('/')) {
+            Some(p) => {
+                out.insert(name, p);
+            }
+            None => problems.push(FixupProblem::BadBinPath { name, path }),
+        }
+    }
+    if control {
+        problems.push(FixupProblem::ControlCharacter {
+            key: "bin".to_string(),
+        });
+    }
+    out
 }
 
 /// Parse one table of fields. `section` is the predicate of a section, or
@@ -179,10 +244,20 @@ fn fields(table: &Table, section: Option<&Predicate>, problems: &mut Vec<FixupPr
         match k.as_str() {
             "omit_deps" => f.omit_deps = string_list(k, v, problems),
             "exclude_platforms" => f.exclude_platforms = string_list(k, v, problems),
-            "visibility" => f.visibility = string_list(k, v, problems),
+            "visibility" => {
+                f.visibility = string_list(k, v, problems);
+                if f.visibility.is_empty() && v.as_array().is_some_and(Vec::is_empty) {
+                    problems.push(FixupProblem::EmptyVisibility);
+                }
+            }
             "labels" => f.labels = string_list(k, v, problems),
             "overlay" => match v.as_str() {
-                Some(s) => f.overlay = Some(s.to_string()),
+                Some(s) => {
+                    if has_control(s) {
+                        problems.push(FixupProblem::ControlCharacter { key: k.clone() });
+                    }
+                    f.overlay = Some(s.to_string());
+                }
                 None => problems.push(FixupProblem::WrongType {
                     key: k.clone(),
                     expected: "a string",
@@ -195,7 +270,7 @@ fn fields(table: &Table, section: Option<&Predicate>, problems: &mut Vec<FixupPr
                         .collect::<Option<BTreeMap<_, _>>>()
                 });
                 match map {
-                    Some(m) => f.bin = Some(m),
+                    Some(m) => f.bin = Some(normalise_bin(m, problems)),
                     None => problems.push(FixupProblem::WrongType {
                         key: k.clone(),
                         expected: "a table of strings",
@@ -205,7 +280,10 @@ fn fields(table: &Table, section: Option<&Predicate>, problems: &mut Vec<FixupPr
             r if RESERVED.contains(&r) => {
                 problems.push(FixupProblem::NotSupportedYet { key: k.clone() })
             }
-            _ => problems.push(FixupProblem::UnknownKey { key: k.clone() }),
+            _ => problems.push(FixupProblem::UnknownKey {
+                key: k.clone(),
+                section: None,
+            }),
         }
     }
     f
@@ -219,6 +297,7 @@ impl FixupFile {
             Err(e) => {
                 return Err(vec![FixupProblem::Syntax {
                     reason: e.to_string(),
+                    quote_cfg_hint: text.lines().any(|l| l.starts_with("[cfg(")),
                 }]);
             }
         };
@@ -249,8 +328,14 @@ impl FixupFile {
                     let before = problems.len();
                     let f = fields(body, Some(&pred), &mut problems);
                     for p in &mut problems[before..] {
-                        if let FixupProblem::PlatformVaryingField { predicate, .. } = p {
-                            *predicate = pred_text.to_string();
+                        match p {
+                            FixupProblem::PlatformVaryingField { predicate, .. } => {
+                                *predicate = pred_text.to_string();
+                            }
+                            FixupProblem::UnknownKey { section, .. } => {
+                                *section = Some(k.clone());
+                            }
+                            _ => {}
                         }
                     }
                     sections.push((pred, f));
@@ -355,7 +440,8 @@ bin = { tool = "bin/tool.js" }
         assert_eq!(
             e,
             vec![FixupProblem::UnknownKey {
-                key: "bogus".into()
+                key: "bogus".into(),
+                section: None
             }]
         );
     }
@@ -486,5 +572,144 @@ bin = { tool = "bin/tool.js" }
     #[test]
     fn to_toml_of_default_is_empty() {
         assert_eq!(Fields::default().to_toml(), "");
+    }
+
+    fn problems(text: &str) -> Vec<FixupProblem> {
+        FixupFile::parse(text).unwrap_err()
+    }
+
+    #[test]
+    fn bin_paths_are_normalised() {
+        let f =
+            FixupFile::parse("bin = { isa = \"./cli/run.js\", b = \"a/../b\", c = \"x//y.js\" }\n")
+                .unwrap();
+        let bin = f.top.bin.unwrap();
+        // `contained_path`, as for a packaged bin: `.` and `..` fold away.
+        assert_eq!(bin["isa"], "cli/run.js");
+        assert_eq!(bin["b"], "b");
+        assert_eq!(bin["c"], "x/y.js");
+    }
+
+    #[test]
+    fn a_bin_path_that_escapes_or_is_empty_is_refused_with_all_the_others() {
+        let e = problems(
+            "bin = { up = \"../x\", ok = \"a.js\", dot = \".\" }\nlabels = \"x\"\nbogus = 1\n",
+        );
+        assert!(e.contains(&FixupProblem::BadBinPath {
+            name: "up".into(),
+            path: "../x".into()
+        }));
+        assert!(e.contains(&FixupProblem::BadBinPath {
+            name: "dot".into(),
+            path: ".".into()
+        }));
+        assert_eq!(e.len(), 4, "{e:?}");
+    }
+
+    #[test]
+    fn an_absolute_bin_path_is_refused() {
+        // Packaged bins accept a leading `/` (pnpm joins it onto the package
+        // path); a fixup is stricter, because nobody writes it on purpose.
+        assert_eq!(
+            problems("bin = { a = \"/x\" }\n"),
+            vec![FixupProblem::BadBinPath {
+                name: "a".into(),
+                path: "/x".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_bad_bin_name_is_refused() {
+        let e = problems("bin = { \"bad name\" = \"a.js\", \"bang!\" = \"b.js\" }\n");
+        assert_eq!(e.len(), 2);
+        assert!(e.contains(&FixupProblem::BadBinName {
+            name: "bad name".into()
+        }));
+    }
+
+    #[test]
+    fn an_empty_visibility_is_refused_at_top_level_and_in_a_section() {
+        assert_eq!(
+            problems("visibility = []\n"),
+            vec![FixupProblem::EmptyVisibility]
+        );
+        assert_eq!(
+            problems("['cfg(version = \"1\")']\nvisibility = []\n"),
+            vec![FixupProblem::EmptyVisibility]
+        );
+    }
+
+    #[test]
+    fn a_control_character_in_a_string_is_refused() {
+        for text in [
+            "labels = [\"a\\nb\"]\n",
+            "visibility = [\"//a\\t:b\"]\n",
+            "overlay = \"a\\nb\"\n",
+            "omit_deps = [\"a\\u0007\"]\n",
+            "exclude_platforms = [\"a\\rb\"]\n",
+            "bin = { \"a\\nb\" = \"x.js\" }\n",
+            "bin = { a = \"x\\ny.js\" }\n",
+        ] {
+            let e = problems(text);
+            assert!(
+                e.iter()
+                    .any(|p| matches!(p, FixupProblem::ControlCharacter { .. })),
+                "{text}: {e:?}"
+            );
+        }
+        assert_eq!(
+            problems("labels = [\"a\\nb\"]\n"),
+            vec![FixupProblem::ControlCharacter {
+                key: "labels".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_in_a_section_names_the_section() {
+        assert_eq!(
+            problems("['cfg(version = \"1\")']\nbogus = 1\n"),
+            vec![FixupProblem::UnknownKey {
+                key: "bogus".into(),
+                section: Some("cfg(version = \"1\")".into())
+            }]
+        );
+    }
+
+    #[test]
+    fn an_unquoted_cfg_table_name_gets_a_hint() {
+        let e = problems("[cfg(target_os = \"linux\")]\nlabels = []\n");
+        assert!(matches!(
+            &e[0],
+            FixupProblem::Syntax {
+                quote_cfg_hint: true,
+                ..
+            }
+        ));
+        let e = problems("= nope\n");
+        assert!(matches!(
+            &e[0],
+            FixupProblem::Syntax {
+                quote_cfg_hint: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_later_section_wins_a_scalar_whatever_its_key_sorts_as() {
+        // `*` sorts before `>=0`, so a key-sorted table would put it first;
+        // file order holds only while the `toml` crate keeps it
+        // (`preserve_order`).
+        let f = FixupFile::parse(
+            "['cfg(version = \">=0\")']\noverlay = \"first-in-file\"\n\
+             ['cfg(version = \"*\")']\noverlay = \"last-in-file\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            f.effective("1.5.0", None).overlay.as_deref(),
+            Some("last-in-file")
+        );
     }
 }

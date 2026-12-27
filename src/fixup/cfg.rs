@@ -23,7 +23,7 @@ pub enum Predicate {
 impl Predicate {
     /// Parse the text inside `cfg(` ... `)`.
     pub fn parse(s: &str) -> Result<Predicate, String> {
-        let mut p = Parser { rest: s };
+        let mut p = Parser { rest: s, depth: 0 };
         let pred = p.predicate()?;
         p.skip_ws();
         if !p.rest.is_empty() {
@@ -57,8 +57,13 @@ impl Predicate {
     }
 }
 
+/// The deepest `all`/`any`/`not` nesting a predicate may have.
+const MAX_DEPTH: usize = 64;
+
 struct Parser<'a> {
     rest: &'a str,
+    /// How many `all`/`any`/`not` enclose the predicate being parsed.
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -132,18 +137,30 @@ impl Parser<'_> {
         }
     }
 
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(format!(
+                "the predicate is nested too deeply (more than {MAX_DEPTH} levels)"
+            ));
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
+
     fn predicate(&mut self) -> Result<Predicate, String> {
         let id = self.ident()?.to_string();
         match id.as_str() {
-            "all" => Ok(Predicate::All(self.list()?)),
-            "any" => Ok(Predicate::Any(self.list()?)),
-            "not" => {
-                self.expect('(')?;
-                let p = self.predicate()?;
-                self.eat(',');
-                self.expect(')')?;
+            "all" => Ok(Predicate::All(self.nested(Self::list)?)),
+            "any" => Ok(Predicate::Any(self.nested(Self::list)?)),
+            "not" => self.nested(|s| {
+                s.expect('(')?;
+                let p = s.predicate()?;
+                s.eat(',');
+                s.expect(')')?;
                 Ok(Predicate::Not(Box::new(p)))
-            }
+            }),
             "version" | "target_os" | "target_arch" | "target_env" => {
                 self.expect('=')?;
                 let v = self.string()?.to_string();
@@ -282,5 +299,17 @@ mod tests {
         let a = p(r#"all( target_os="linux" ,  not ( target_env = "musl" ) )"#);
         let b = p(r#"all(target_os = "linux", not(target_env = "musl"))"#);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn nesting_is_capped_at_64() {
+        let nest = |n: usize| format!("{}version = \"1\"{}", "not(".repeat(n), ")".repeat(n));
+        assert!(Predicate::parse(&nest(64)).is_ok());
+        let e = Predicate::parse(&nest(65)).unwrap_err();
+        assert!(e.contains("nested too deeply"), "{e}");
+        let e = Predicate::parse(&nest(20_000)).unwrap_err();
+        assert!(e.contains("nested too deeply"), "{e}");
+        let all = format!("{}version = \"1\"{}", "all(".repeat(65), ")".repeat(65));
+        assert!(Predicate::parse(&all).is_err());
     }
 }

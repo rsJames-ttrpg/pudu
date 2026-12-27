@@ -363,14 +363,63 @@ pub enum FixupError {
 
     #[error("fixup file {} is not valid TOML: {reason}", path.display())]
     #[diagnostic(code(pudu::fixup::syntax))]
-    Syntax { path: PathBuf, reason: String },
+    Syntax {
+        path: PathBuf,
+        reason: String,
+        #[help]
+        help: Option<String>,
+    },
 
-    #[error("fixup file {} has an unknown key `{key}`", path.display())]
+    #[error("fixup file {} has an unknown key `{key}`{}", path.display(), in_section(section))]
     #[diagnostic(
         code(pudu::fixup::unknown_key),
         help("known keys: omit_deps, exclude_platforms, bin, overlay, visibility, labels")
     )]
-    UnknownKey { path: PathBuf, key: String },
+    UnknownKey {
+        path: PathBuf,
+        key: String,
+        section: Option<String>,
+    },
+
+    #[error(
+        "fixup file {}: `bin` name `{name}` cannot be addressed as a Buck2 sub-target",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::bad_bin_name),
+        help("use letters, digits, `.`, `+`, `-` and `_`")
+    )]
+    BadBinName { path: PathBuf, name: String },
+
+    #[error(
+        "fixup file {}: `bin` entry `{name}` = \"{bin_path}\" must be a path inside the package",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::bad_bin_path),
+        help(
+            "a relative path such as `bin/cli.js`; no leading `/`, and `..` may not leave the package"
+        )
+    )]
+    BadBinPath {
+        path: PathBuf,
+        name: String,
+        bin_path: String,
+    },
+
+    #[error("fixup file {}: `visibility` must list at least one pattern", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::empty_visibility),
+        help("remove the key to keep the default")
+    )]
+    EmptyVisibility { path: PathBuf },
+
+    #[error("fixup file {}: a string in `{key}` has a control character", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::control_character),
+        help("control characters, newlines included, are not allowed")
+    )]
+    ControlCharacter { path: PathBuf, key: String },
 
     #[error("fixup file {}: `{key}` is not supported yet", path.display())]
     #[diagnostic(code(pudu::fixup::not_supported_yet))]
@@ -470,13 +519,41 @@ pub enum FixupWarning {
     },
 }
 
+fn in_section(section: &Option<String>) -> String {
+    section
+        .as_ref()
+        .map(|s| format!(" in the section `{s}`"))
+        .unwrap_or_default()
+}
+
 impl FixupError {
     /// Attach the file path to a path-less problem.
     pub fn from_problem(path: PathBuf, problem: crate::fixup::schema::FixupProblem) -> Self {
         use crate::fixup::schema::FixupProblem as P;
         match problem {
-            P::Syntax { reason } => Self::Syntax { path, reason },
-            P::UnknownKey { key } => Self::UnknownKey { path, key },
+            P::Syntax {
+                reason,
+                quote_cfg_hint,
+            } => Self::Syntax {
+                path,
+                reason,
+                help: quote_cfg_hint.then(|| {
+                    "a `cfg(...)` table name must be quoted: ['cfg(target_os = \"linux\")']"
+                        .to_string()
+                }),
+            },
+            P::UnknownKey { key, section } => Self::UnknownKey { path, key, section },
+            P::BadBinName { name } => Self::BadBinName { path, name },
+            P::BadBinPath {
+                name,
+                path: bin_path,
+            } => Self::BadBinPath {
+                path,
+                name,
+                bin_path,
+            },
+            P::EmptyVisibility => Self::EmptyVisibility { path },
+            P::ControlCharacter { key } => Self::ControlCharacter { path, key },
             P::NotSupportedYet { key } => Self::NotSupportedYet { path, key },
             P::BadPredicate { predicate, reason } => Self::BadPredicate {
                 path,
@@ -1736,6 +1813,7 @@ mod tests {
                 FixupError::UnknownKey {
                     path: PathBuf::from("fixups/x/fixups.toml"),
                     key: "bogus".into(),
+                    section: None,
                 }
                 .into(),
                 ExitCode::InputInvalid,

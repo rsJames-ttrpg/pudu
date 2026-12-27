@@ -266,8 +266,6 @@ Split into two sub-stages. S7a builds the machinery and the fields whose meaning
 
 ---
 
----
-
 ### S8 — Community registry
 
 Split into two sub-stages, following muntjac's S7a/S7b precedent — layering is independently demoable without git fetch.
