@@ -100,19 +100,60 @@ fn a_bad_exclude_platform_fails_vendor_check_too() {
     assert!(stderr_of(&out).contains("nowhere"));
 }
 
+/// The text of every `node_modules_tree(...)` rule in a `BUCK`.
+fn tree_rules(buck: &str) -> Vec<&str> {
+    buck.split("node_modules_tree(").skip(1).collect()
+}
+
+fn rule<'a>(buck: &'a str, name: &str) -> &'a str {
+    let at = buck
+        .find(&format!("name = \"{name}\""))
+        .unwrap_or_else(|| panic!("no rule {name}"));
+    let rest = &buck[at..];
+    &rest[..rest.find("\n)\n").unwrap()]
+}
+
 #[test]
-fn omit_deps_removes_the_sibling_link_from_the_generated_tree() {
+fn omit_deps_removes_the_dependency_from_the_generated_tree() {
     let tmp = fixture();
     fixup(&tmp, "debug/fixups.toml", "omit_deps = [\"ms\"]\n");
     let out = buckify(&tmp);
     assert!(out.status.success(), "{}", stderr_of(&out));
     let buck = generated(&tmp, "BUCK");
-    assert!(
-        !buck.contains("\".pnpm/debug@4.3.4/node_modules/ms\":"),
-        "debug still links ms"
+    let rules = tree_rules(&buck);
+    assert!(!rules.is_empty());
+    for r in rules {
+        // No sibling link, no hoisted `.pnpm/node_modules/ms`, no copy.
+        assert!(!r.contains("ms@2.1.2"), "{r}");
+        assert!(!r.contains("node_modules/ms\""), "{r}");
+    }
+    // `debug` itself is still there.
+    assert!(buck.contains("\".pnpm/debug@4.3.4/node_modules/debug\""));
+}
+
+#[test]
+fn omit_deps_under_a_platform_predicate_applies_to_that_platform_only() {
+    let tmp = fixture();
+    let toml = tmp.path().join("pudu.toml");
+    let mut text = std::fs::read_to_string(&toml).unwrap();
+    text.push_str("\n[platforms.darwin-arm64]\nos = \"darwin\"\ncpu = \"arm64\"\n");
+    std::fs::write(&toml, text).unwrap();
+    fixup(
+        &tmp,
+        "debug/fixups.toml",
+        "[\"cfg(target_os = \\\"linux\\\")\"]\nomit_deps = [\"ms\"]\n",
     );
-    // The dependency stays vendored and copied.
-    assert!(buck.contains("\".pnpm/ms@2.1.2/node_modules/ms\": \"//third-party/js:ms@2.1.2\""));
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    let linux = rule(&buck, "root_node_modules--linux-x64-gnu");
+    let darwin = rule(&buck, "root_node_modules--darwin-arm64");
+    assert!(!linux.contains("ms@2.1.2"), "{linux}");
+    assert!(
+        darwin.contains("\".pnpm/debug@4.3.4/node_modules/ms\""),
+        "{darwin}"
+    );
+    assert!(darwin.contains("\".pnpm/node_modules/ms\""), "{darwin}");
 }
 
 #[test]

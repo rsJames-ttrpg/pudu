@@ -341,6 +341,18 @@ pub enum FixupError {
         source: std::io::Error,
     },
 
+    #[error("cannot read fixup directory {}", path.display())]
+    #[diagnostic(code(pudu::fixup::unreadable_dir))]
+    UnreadableDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("{} exists but is not a directory", path.display())]
+    #[diagnostic(code(pudu::fixup::not_a_directory))]
+    NotADirectory { path: PathBuf },
+
     #[error("fixup file {} is not valid TOML: {reason}", path.display())]
     #[diagnostic(code(pudu::fixup::syntax))]
     Syntax { path: PathBuf, reason: String },
@@ -426,6 +438,17 @@ pub enum FixupWarning {
     #[error("fixup file {} is for `{package}`, which the lockfile does not have", path.display())]
     #[diagnostic(severity(Warning), code(pudu::fixup::unused))]
     UnusedFixup { path: PathBuf, package: String },
+
+    #[error("fixup directory {} has no fixups.toml, so it does nothing", dir.display())]
+    #[diagnostic(severity(Warning), code(pudu::fixup::missing_file))]
+    MissingFixupFile { dir: PathBuf },
+
+    #[error(
+        "{} is not read: a fixup file belongs at fixups/<package>/fixups.toml",
+        path.display()
+    )]
+    #[diagnostic(severity(Warning), code(pudu::fixup::misplaced_file))]
+    MisplacedFixupFile { path: PathBuf },
 
     #[error(
         "fixup file {}: `omit_deps` names `{dependency}`, which no version of `{package}` depends on",

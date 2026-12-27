@@ -22,6 +22,8 @@ struct Loaded {
 #[derive(Debug, Clone, Default)]
 pub struct FixupSet {
     files: BTreeMap<String, Loaded>,
+    /// Snapshot keys of workspace packages, which no fixup applies to.
+    workspace_keys: BTreeSet<String>,
 }
 
 impl FixupSet {
@@ -37,11 +39,21 @@ impl FixupSet {
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
 
-        for (name, dir) in package_dirs(&root) {
+        set.workspace_keys = graph
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.workspace.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        for (name, dir) in package_dirs(&root, &mut errors, &mut warnings) {
             let path = dir.join("fixups.toml");
             let text = match std::fs::read_to_string(&path) {
                 Ok(t) => t,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    warnings.push(FixupWarning::MissingFixupFile { dir });
+                    continue;
+                }
                 Err(source) => {
                     errors.push(FixupError::Unreadable { path, source });
                     continue;
@@ -60,8 +72,11 @@ impl FixupSet {
             };
             validate(&path, &dir, &file, config, &mut errors);
 
-            let versions: Vec<&crate::lock::graph::Node> =
-                graph.nodes.values().filter(|n| n.name == name).collect();
+            let versions: Vec<&crate::lock::graph::Node> = graph
+                .nodes
+                .values()
+                .filter(|n| n.name == name && n.workspace.is_none())
+                .collect();
             if versions.is_empty() {
                 warnings.push(FixupWarning::UnusedFixup {
                     path: path.clone(),
@@ -102,6 +117,9 @@ impl FixupSet {
         if self.files.is_empty() {
             return Fields::default();
         }
+        if self.workspace_keys.contains(snapshot_key) {
+            return Fields::default();
+        }
         let Ok(key) = SnapshotKey::parse(snapshot_key) else {
             return Fields::default();
         };
@@ -138,6 +156,10 @@ impl FixupSet {
             return out;
         }
         for (key, node) in &graph.nodes {
+            // Fixups never apply to workspace packages, folded ones included.
+            if node.workspace.is_some() {
+                continue;
+            }
             let omit = self
                 .effective(key, Some((platform_name, platform)))
                 .omit_deps;
@@ -177,27 +199,86 @@ impl FixupSet {
 }
 
 /// `(package name, directory)` for each `fixups/<name>/` and
-/// `fixups/@scope/<name>/`, in name order. Files are ignored.
-fn package_dirs(root: &Path) -> Vec<(String, PathBuf)> {
-    fn subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
-        let Ok(read) = std::fs::read_dir(dir) else {
-            return Vec::new();
+/// `fixups/@scope/<name>/`, in name order. A problem reading a directory is an
+/// error; a stray `fixups.toml` or a package directory without one is a
+/// warning; other files and dot-names are skipped.
+fn package_dirs(
+    root: &Path,
+    errors: &mut Vec<FixupError>,
+    warnings: &mut Vec<FixupWarning>,
+) -> Vec<(String, PathBuf)> {
+    /// Sorted `(name, path, is_dir)` of a directory's entries, no dot-names.
+    fn entries(dir: &Path, errors: &mut Vec<FixupError>) -> Vec<(String, PathBuf, bool)> {
+        let read = match std::fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(source) => {
+                errors.push(FixupError::UnreadableDir {
+                    path: dir.to_path_buf(),
+                    source,
+                });
+                return Vec::new();
+            }
         };
-        read.filter_map(Result::ok)
-            .filter(|e| e.path().is_dir())
-            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
-            .collect()
+        let mut out = Vec::new();
+        for entry in read {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(source) => {
+                    errors.push(FixupError::UnreadableDir {
+                        path: dir.to_path_buf(),
+                        source,
+                    });
+                    continue;
+                }
+            };
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let is_dir = path.is_dir();
+            out.push((name, path, is_dir));
+        }
+        out.sort();
+        out
     }
+
+    match std::fs::metadata(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(source) => {
+            errors.push(FixupError::UnreadableDir {
+                path: root.to_path_buf(),
+                source,
+            });
+            return Vec::new();
+        }
+        Ok(m) if !m.is_dir() => {
+            errors.push(FixupError::NotADirectory {
+                path: root.to_path_buf(),
+            });
+            return Vec::new();
+        }
+        Ok(_) => {}
+    }
+
     let mut out = Vec::new();
-    for (name, dir) in subdirs(root) {
-        if name.starts_with('@') {
-            out.extend(
-                subdirs(&dir)
-                    .into_iter()
-                    .map(|(n, d)| (format!("{name}/{n}"), d)),
-            );
+    for (name, path, is_dir) in entries(root, errors) {
+        if !is_dir {
+            if name == "fixups.toml" {
+                warnings.push(FixupWarning::MisplacedFixupFile { path });
+            }
+        } else if name.starts_with('@') {
+            for (n, p, d) in entries(&path, errors) {
+                if d {
+                    out.push((format!("{name}/{n}"), p));
+                } else if n == "fixups.toml" {
+                    warnings.push(FixupWarning::MisplacedFixupFile { path: p });
+                }
+            }
         } else {
-            out.push((name, dir));
+            out.push((name, path));
         }
     }
     out.sort();
@@ -216,11 +297,12 @@ fn validate(
     config: &Config,
     errors: &mut Vec<FixupError>,
 ) {
-    let mut reported: Vec<&str> = Vec::new();
+    let mut bad_platforms: Vec<&str> = Vec::new();
+    let mut bad_visibility: Vec<&str> = Vec::new();
     for f in all_fields(file) {
         for p in &f.exclude_platforms {
-            if !config.platforms.contains_key(p) && !reported.contains(&p.as_str()) {
-                reported.push(p);
+            if !config.platforms.contains_key(p) && !bad_platforms.contains(&p.as_str()) {
+                bad_platforms.push(p);
                 errors.push(FixupError::UnknownPlatform {
                     path: path.to_path_buf(),
                     platform: p.clone(),
@@ -234,8 +316,8 @@ fn validate(
             }
         }
         for v in &f.visibility {
-            if !is_visibility_pattern(v) && !reported.contains(&v.as_str()) {
-                reported.push(v);
+            if !is_visibility_pattern(v) && !bad_visibility.contains(&v.as_str()) {
+                bad_visibility.push(v);
                 errors.push(FixupError::BadVisibility {
                     path: path.to_path_buf(),
                     entry: v.clone(),
@@ -267,6 +349,9 @@ fn check_overlay(dir: &Path, overlay: &str) -> Result<(), String> {
     let Ok(target) = dir.join(rel).canonicalize() else {
         return Err("does not name an existing directory".into());
     };
+    if target == base {
+        return Err("resolves to the fixup's own directory".into());
+    }
     if !target.starts_with(&base) {
         return Err("resolves to a path outside the fixup's directory".into());
     }
@@ -591,5 +676,143 @@ cpu = "arm64"
 
         let same = BTreeMap::from([("a@1.0.0".to_string(), entry(&[("tool", "bin/tool.js")]))]);
         assert!(set.with_bin_overrides(&same).is_none());
+    }
+
+    fn graph_with_workspace_w() -> Graph {
+        let mut g = graph();
+        let (k, mut n) = node("w", "1.0.0", &["b"]);
+        n.workspace = Some("packages/w".into());
+        g.nodes.insert(k, n);
+        g
+    }
+
+    #[test]
+    fn fixups_never_apply_to_workspace_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/w/fixups.toml",
+            "exclude_platforms = [\"darwin-arm64\"]\nomit_deps = [\"b\"]\nbin = { x = \"x.js\" }\n",
+        );
+        let g = graph_with_workspace_w();
+        let (set, warnings) = FixupSet::load(tmp.path(), &config(), &g).unwrap();
+        let cfg = config();
+        let (dn, d) = cfg.platforms.get_key_value("darwin-arm64").unwrap();
+        assert!(!set.excludes("w@1.0.0", dn, d));
+        assert_eq!(set.effective("w@1.0.0", None), Fields::default());
+        assert!(set.omitted_links(&g, dn, d).is_empty());
+        assert!(
+            matches!(&warnings[..], [FixupWarning::UnusedFixup { package, .. }] if package == "w"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_fixup_for_a_package_with_a_workspace_namesake_still_applies_to_the_real_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fixups/a/fixups.toml", "omit_deps = [\"b\"]\n");
+        let mut g = graph();
+        let (_, mut n) = node("a", "9.0.0", &["b"]);
+        n.workspace = Some("packages/a".into());
+        g.nodes.insert("a@9.0.0".into(), n);
+        let (set, warnings) = FixupSet::load(tmp.path(), &config(), &g).unwrap();
+        let cfg = config();
+        let (ln, l) = cfg.platforms.get_key_value("linux-x64-gnu").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            set.omitted_links(&g, ln, l),
+            BTreeSet::from([("a@1.0.0".to_string(), "b".to_string())])
+        );
+    }
+
+    #[test]
+    fn an_overlay_naming_the_fixup_directory_itself_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        for overlay in ["", ".", "./", "overlay/.."] {
+            write(tmp.path(), "fixups/a/overlay/x.js", "1");
+            write(
+                tmp.path(),
+                "fixups/a/fixups.toml",
+                &format!("overlay = \"{overlay}\"\n"),
+            );
+            let errs = load(tmp.path()).unwrap_err();
+            assert!(
+                matches!(&errs[..], [FixupError::BadOverlay { .. }]),
+                "{overlay:?}: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_platform_name_and_a_visibility_entry_are_reported_separately() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "exclude_platforms = [\"x\"]\nvisibility = [\"x\"]\n",
+        );
+        let errs = load(tmp.path()).unwrap_err();
+        assert_eq!(errs.len(), 2, "{errs:?}");
+    }
+
+    #[test]
+    fn fixups_that_is_a_file_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fixups", "not a directory");
+        let errs = load(tmp.path()).unwrap_err();
+        assert!(
+            matches!(&errs[..], [FixupError::NotADirectory { path }] if path.ends_with("fixups")),
+            "{errs:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_scope_directory_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fixups/@s/b/fixups.toml", "labels = [\"x\"]\n");
+        let scope = tmp.path().join("fixups/@s");
+        std::fs::set_permissions(&scope, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&scope).is_ok();
+        let r = load(tmp.path());
+        std::fs::set_permissions(&scope, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return; // running as a user that ignores permissions
+        }
+        let errs = r.unwrap_err();
+        assert!(
+            matches!(&errs[..], [FixupError::UnreadableDir { path, .. }] if path.ends_with("@s")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn stray_entries_in_the_walk_are_reported_or_skipped_as_specified() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A package directory with no file, and two misplaced files.
+        std::fs::create_dir_all(tmp.path().join("fixups/a")).unwrap();
+        write(tmp.path(), "fixups/fixups.toml", "labels = [\"x\"]\n");
+        write(tmp.path(), "fixups/@s/fixups.toml", "labels = [\"x\"]\n");
+        // Dot-names are skipped without a word.
+        write(tmp.path(), "fixups/.git/fixups.toml", "bogus = 1\n");
+        write(tmp.path(), "fixups/@s/.hidden/fixups.toml", "bogus = 1\n");
+        let (set, warnings) = load(tmp.path()).unwrap();
+        assert!(set.is_empty());
+        assert!(
+            warnings.contains(&FixupWarning::MissingFixupFile {
+                dir: tmp.path().join("fixups/a")
+            }),
+            "{warnings:?}"
+        );
+        for p in ["fixups/fixups.toml", "fixups/@s/fixups.toml"] {
+            assert!(
+                warnings.contains(&FixupWarning::MisplacedFixupFile {
+                    path: tmp.path().join(p)
+                }),
+                "{p}: {warnings:?}"
+            );
+        }
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
     }
 }

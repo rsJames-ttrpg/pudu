@@ -81,6 +81,9 @@ pub fn prune_with(
     let mut views = BTreeMap::new();
     let mut platforms_by_node: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut warnings = Vec::new();
+    // Per package: platforms its own fields admit, and of those the ones a
+    // fixup removed. Equal counts mean every exclusion was asked for.
+    let mut admitted_on: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
 
     for (platform_name, platform) in platforms {
         let mut nodes = BTreeSet::new();
@@ -92,6 +95,11 @@ pub fn prune_with(
             let admitted = admits_platform(&node.meta, platform);
             if admitted && excluded(key, platform_name, platform) {
                 by_fixup.insert(key.clone());
+            }
+            if admitted {
+                let c = admitted_on.entry(key.as_str()).or_default();
+                c.0 += 1;
+                c.1 += usize::from(by_fixup.contains(key));
             }
             if admitted && !by_fixup.contains(key) {
                 nodes.insert(key.clone());
@@ -148,6 +156,8 @@ pub fn prune_with(
         .nodes
         .keys()
         .filter(|k| !platforms_by_node.contains_key(*k))
+        // Excluded only by a fixup is not news: it was asked for.
+        .filter(|k| !admitted_on.get(k.as_str()).is_some_and(|(a, f)| a == f))
         .cloned()
         .collect();
     // Guarded on a non-empty platform set: with zero configured platforms,
@@ -593,6 +603,33 @@ mod tests {
                 .iter()
                 .any(|w| matches!(w, PlatformWarning::RequiredDependencyExcluded { .. }))
         );
+    }
+
+    #[test]
+    fn excluded_everywhere_only_by_a_fixup_is_not_listed() {
+        let g = graph(vec![
+            ("app@1.0.0", node("app", "1.0.0", meta(None, None), vec![])),
+            (
+                "win@1.0.0",
+                node("win", "1.0.0", meta(Some(&["win32"]), None), vec![]),
+            ),
+        ]);
+        let (_, warnings) = prune_with(
+            &g,
+            &platforms(),
+            &exclude(&[
+                ("app@1.0.0", "darwin-arm64"),
+                ("app@1.0.0", "linux-x64-gnu"),
+            ]),
+        );
+        let listed: Vec<_> = warnings
+            .iter()
+            .filter_map(|w| match w {
+                PlatformWarning::ExcludedEverywhere { packages, .. } => Some(packages.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(listed, [vec!["win@1.0.0".to_string()]]);
     }
 
     #[test]

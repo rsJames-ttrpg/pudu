@@ -100,9 +100,11 @@ anywhere.
   name that is not a configured platform is an error. A required dependency
   dropped this way gives no warning, since it was asked for. Excluded
   everywhere, the package leaves `packages.toml`.
-- **`omit_deps = ["<link name>"]`.** In every tree for that platform, the
-  package does not get that dependency's sibling link. A name the package
-  version has no dependency for gets a warning. The dependency stays vendored.
+- **`omit_deps = ["<link name>"]`.** In every tree for that platform the
+  dependency edge is removed: the package gets no sibling link for it, and a
+  dependency reachable no other way is left out of that tree. A name the
+  package version has no dependency for gets a warning. The dependency stays
+  in `packages.toml`.
 - **`bin = { name = "path" }`.** Replaces the package's bin map from
   `packages.toml` in the emitted target and in the trees' `.bin` links.
   `packages.toml` is unchanged.
