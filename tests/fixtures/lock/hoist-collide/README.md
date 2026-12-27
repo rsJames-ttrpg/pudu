@@ -33,7 +33,8 @@ hoisted; what is hoisted is their dependencies.
 | sort by package directory, not snapshot key | `node-fetch@3.0.0` and `node-fetch-beta` (`npm:node-fetch@3.0.0-beta.4`) | both are depth 0. The directory `node-fetch@3.0.0-beta.4/…` sorts before `node-fetch@3.0.0/…` (`-` < `/`), so the beta's `fetch-blob@1.0.6` is hoisted | the key `node-fetch@3.0.0` sorts first: `fetch-blob@3.2.0` |
 | a skipped winner hands its alias on, among direct dependencies | `packages/skipped`, whose one dependency is `has-flag: npm:fsevents@2.3.3`, optional and darwin-only | another importer's direct dependencies claim their aliases first, but a skipped one claims nothing: `has-flag@4.0.0`, through `chalk@4 → supports-color@7`, is hoisted | the skipped package keeps `has-flag`, and nothing is hoisted under it |
 | the same, among a node's children | `chokidar@3.6.0` and `chokidar-previous` (`npm:chokidar@3.5.3`), with the override `chokidar@3.6.0>fsevents: 0.1.6` | both are depth 0 and `chokidar@3.5.3` sorts first, but its darwin-only `fsevents@2.3.3` is skipped: `chokidar@3.6.0`'s `fsevents@0.1.6`, a version from before `fsevents` declared `os`, is hoisted | the skipped package keeps `fsevents` |
-| which hoisted package's bin wins | `cson-parser@4.0.9` and `cson-parser-legacy` (`npm:cson-parser@1.3.5`) | they hoist `coffeescript` and `coffee-script`, which both expose `coffee` and `cake`. pnpm links `coffeescript`'s | the other package's |
+| which hoisted package's bin wins: between non-owners, the package name that collates last | `cson-parser@4.0.9` and `cson-parser-legacy` (`npm:cson-parser@1.3.5`) | they hoist `coffeescript` and `coffee-script`, which both expose `coffee` and `cake`. pnpm links `coffeescript`'s | the other package's |
+| the same: the package named like the bin wins first | `grunt-contrib-clean@2.0.1`, whose peer `grunt` pnpm installs for it | `grunt@1.6.3` and its dependency `grunt-cli@1.5.0` are both hoisted and both expose `grunt`. pnpm links `grunt`'s, the bin's owner, though `grunt-cli` sorts after it | `grunt-cli`'s, by alias or by name order |
 
 The override is the only way found to give one alias both a skipped and an
 installed candidate among packages' own dependencies: no registry package
@@ -43,13 +44,26 @@ depends on an `fsevents` version without `os`.
 hoisted directory but the claim it does not make. That is what lets the bin
 test compare pnpm's workspace-wide `.bin` with the root importer's tree.
 
-## What this fixture does not cover
+## What the bin oracle pins, and what it does not
 
-For two hoisted packages that expose the same bin, pnpm's `@pnpm/link-bins`
-(read in its 1000.3.8 source, not in the copy bundled with pnpm 10.21.0)
-prefers the one whose name is the bin's name, then the package name that
-sorts last by `localeCompare`, then the higher version. Pudu links the bin of
-the alias that sorts last. The two agree here, where neither package owns the
-bin and each is hoisted under its own name, but nothing here has a package
-that owns the bin and sorts first, an alias that sorts apart from its
-package's name, or one package hoisted under two aliases.
+pnpm 10.21.0 settles two packages with one bin name in one `.bin`
+directory with `compareCommandsInConflict` (`@pnpm/link-bins`, read in the
+`dist/pnpm.cjs` of the `pnpm@10.21.0` package, the source the installed
+executable is built from): the package named like the bin wins; then the
+package name that sorts last by `localeCompare`; then the higher version by
+`semver.compare`. `src/buck/store.rs` ports it as `compare_bin_claims`, for
+all three `.bin` directories it emits.
+
+`hoist-bin.txt` pins the first two tie-breaks: `grunt` (the owner wins
+though it sorts first) and `coffee`/`cake` (between non-owners, the later
+name wins). It does not pin:
+
+- the version tie-break: nothing here hoists one package under two aliases;
+- an alias that sorts apart from its package's name, where the comparison
+  must look at the name;
+- names that collate differently from their bytes (`_` against the other
+  punctuation, or uppercase), where `localeCompare` matters;
+- the importer's own `.bin/` and each package's `.bin/`, which the oracle
+  does not capture.
+
+Those are covered by unit tests in `src/buck/store.rs` only.

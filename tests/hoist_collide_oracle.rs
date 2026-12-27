@@ -16,7 +16,8 @@
 //! | sort by package directory, not snapshot key | `fetch-blob → fetch-blob@1.0.6` | `3.2.0`: the key `node-fetch@3.0.0` sorts before `node-fetch@3.0.0-beta.4`, its directory after |
 //! | a skipped winner hands its alias on, among direct dependencies | `has-flag → has-flag@4.0.0` | no `has-flag`: `packages/skipped`'s `has-flag`, an alias of the darwin-only `fsevents`, takes it first |
 //! | the same, among a node's children | `fsevents → fsevents@0.1.6` | no `fsevents`: `chokidar@3.5.3`'s darwin-only `fsevents@2.3.3` sorts first and takes it |
-//! | which hoisted package's bin wins | `.bin/coffee`, `.bin/cake → coffeescript` | `coffee-script`, the other hoisted package with those bins |
+//! | which hoisted package's bin wins: the package name that collates last | `.bin/coffee`, `.bin/cake → coffeescript` | `coffee-script`, the other hoisted package with those bins |
+//! | the same: a package named like the bin wins first | `.bin/grunt → grunt` | `grunt-cli`, whose alias sorts last |
 //!
 //! pnpm hoists the whole workspace into one directory: one plan over every
 //! importer's roots, with only the root importer's names pre-claimed. The
