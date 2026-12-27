@@ -229,7 +229,7 @@ S5.6 was split into six pieces, each with its own spec and pull request, and all
 **Exit criteria:**
 - `09-install-script-error` asserts the S6 design's error message byte for byte (every unlisted package and the `allow` line to paste; see [the S6 design](./2026-12-27-pudu-s6-script-gate-design.md)).
 - A package on the `[scripts] allow` list emits normally with its script ignored, and the fact is reported at `-v`.
-- The error prints the `allow` line to paste; it names `pudu fixups show <pkg>` once S7 adds the command.
+- The error prints the `allow` line to paste; it names `pudu fixups show <pkg>` once S7b adds a field that settles a script (the command itself exists from S7a).
 
 **Demo:** A fixture depending on a script-declaring package fails with the S6 design's message ([design](./2026-12-27-pudu-s6-script-gate-design.md)), which lists every unlisted package and the `allow` line to paste; adding it to `allow` makes the build pass.
 
@@ -239,17 +239,30 @@ S5.6 was split into six pieces, each with its own spec and pull request, and all
 
 ### S7 — Local fixups
 
-**Scope:** `FixupConfig` schema (design §9). `cfg()` predicate parser + evaluator with the npm↔reindeer vocabulary mapping. Local-only layering. Application in the emitter. Overlay materialization.
+Split into two sub-stages. S7a builds the machinery and the fields whose meaning is clear in today's store layout; S7b takes the fields that name Buck labels or an environment, which have no obvious owner while a package target is only an unpacked archive.
+
+#### S7a — Local fixups, first part
+
+**Status:** done ([spec](./2026-12-27-pudu-s7a-local-fixups-design.md), [plan](../plans/2026-12-27-pudu-s7a-local-fixups.md)).
+
+**Scope:** `fixups.toml` per package under `<third_party_dir>/fixups/`. The `cfg()` predicate parser and evaluator with the npm↔reindeer vocabulary mapping. Six fields: `omit_deps`, `exclude_platforms`, `bin`, `overlay`, `visibility`, `labels`. Local-only layering. `pudu fixups show`.
 
 **Exit criteria:**
-- `07-local-fixup` exercises `extra_deps`, `omit_deps`, `replace_deps`, `bin`, `overlay`, `exclude_platforms`, `visibility`, `labels`, `runtime_env`, plus cfg sections.
+- `07-local-fixup` exercises `omit_deps`, `exclude_platforms`, `bin`, `overlay`, `visibility` and `labels`, plus a `version` and a `target_os` section, and CI builds and runs it under buck2.
 - `cfg()` works for `version`, `target_os`, `target_arch`, `target_env`, plus `all`/`any`/`not`.
 - The vocabulary mapping is unit-tested: `target_os = "macos"` matches a platform declaring `os = "darwin"`.
-- `pudu fixups show <pkg>` prints the merged effective fixup as canonical TOML.
+- `pudu fixups show <pkg>` prints the effective fixup as TOML, and CI compares it with a committed expected output.
+- A key pudu does not act on, including the S7b fields, is an error that names it.
 
-**Demo:** A fixup overlays a marker module into a real registry package; CI greps the built output for it.
+**Demo:** A fixup overlays a marker module into a real registry package; CI runs the app and checks that it prints it.
 
 **Touches:** `src/fixup/`, `src/buck/emit.rs`, `src/cli/fixups.rs`.
+
+#### S7b — Local fixups, second part
+
+**Status:** planned.
+
+**Scope:** `extra_deps`, `replace_deps` and `runtime_env`, once their owner in the store layout is decided. Naming `pudu fixups show <pkg>` in the lifecycle-script error, since `replace_deps` is what settles a script package.
 
 ---
 
@@ -328,7 +341,10 @@ Deferred deliberately; sequenced after real-world feedback.
                    S6 (script gate)
                            │
                            ▼
-                   S7 (local fixups)
+              S7a (local fixups)
+                           │
+                           ▼
+              S7b (extra_deps, ...)
                            │
                            ▼
               S8a (community layering)
@@ -368,7 +384,8 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S5.6e | [2026-12-27-pudu-s5.6e-build-cost-design.md](./2026-12-27-pudu-s5.6e-build-cost-design.md) | [2026-12-27-pudu-s5.6e-build-cost.md](../plans/2026-12-27-pudu-s5.6e-build-cost.md) | ✅ done (fifth of six S5.6 pieces) |
 | S5.6f | [2026-12-27-pudu-s5.6f-cleanup-design.md](./2026-12-27-pudu-s5.6f-cleanup-design.md) | [2026-12-27-pudu-s5.6f-cleanup.md](../plans/2026-12-27-pudu-s5.6f-cleanup.md) | ✅ done (sixth of six S5.6 pieces) |
 | S6 | [2026-12-27-pudu-s6-script-gate-design.md](./2026-12-27-pudu-s6-script-gate-design.md) | [2026-12-27-pudu-s6-script-gate.md](../plans/2026-12-27-pudu-s6-script-gate.md) | ✅ done |
-| S7–S9 | (not yet written) | (not yet written) | ⬜ planned |
+| S7a | [2026-12-27-pudu-s7a-local-fixups-design.md](./2026-12-27-pudu-s7a-local-fixups-design.md) | [2026-12-27-pudu-s7a-local-fixups.md](../plans/2026-12-27-pudu-s7a-local-fixups.md) | ✅ done |
+| S7b–S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
 

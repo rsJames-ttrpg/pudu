@@ -93,6 +93,17 @@ pub enum CliError {
     #[diagnostic(code(pudu::config::invalid))]
     ConfigInvalid { count: usize },
 
+    #[error("{count} error(s) in fixup files")]
+    #[diagnostic(code(pudu::fixup::invalid))]
+    FixupsInvalid { count: usize },
+
+    #[error("the lockfile has no package named {name}")]
+    #[diagnostic(
+        code(pudu::fixup::no_such_package),
+        help("workspace packages are not fixup targets")
+    )]
+    PackageNotInLockfile { name: String },
+
     #[error("cannot change directory to {path}")]
     #[diagnostic(
         code(pudu::usage::bad_directory),
@@ -111,16 +122,20 @@ impl CliError {
     /// per problem (or the JSON envelope); the summary that follows would be
     /// a third telling of the same news.
     pub fn already_reported(&self) -> bool {
-        matches!(self, CliError::ConfigInvalid { .. })
+        matches!(
+            self,
+            CliError::ConfigInvalid { .. } | CliError::FixupsInvalid { .. }
+        )
     }
 
     pub fn exit_code(&self) -> ExitCode {
         match self {
             CliError::Unimplemented { .. } => ExitCode::Unimplemented,
             CliError::ConfigExists { .. } | CliError::BadDirectory { .. } => ExitCode::Usage,
-            CliError::ConfigUnreadable { .. } | CliError::ConfigInvalid { .. } => {
-                ExitCode::InputInvalid
-            }
+            CliError::ConfigUnreadable { .. }
+            | CliError::ConfigInvalid { .. }
+            | CliError::FixupsInvalid { .. }
+            | CliError::PackageNotInLockfile { .. } => ExitCode::InputInvalid,
         }
     }
 }
@@ -321,6 +336,243 @@ pub enum ConfigWarning {
 }
 
 // --- Workspace errors ------------------------------------------------------
+
+/// Problems in a fixup file (`fixups/<name>/fixups.toml`), each naming the
+/// file. Built from [`crate::fixup::schema::FixupProblem`] by the loader.
+#[derive(Debug, Error, Diagnostic)]
+pub enum FixupError {
+    #[error("cannot read fixup file {}", path.display())]
+    #[diagnostic(code(pudu::fixup::unreadable))]
+    Unreadable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("cannot read fixup directory {}", path.display())]
+    #[diagnostic(code(pudu::fixup::unreadable_dir))]
+    UnreadableDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("{} exists but is not a directory", path.display())]
+    #[diagnostic(code(pudu::fixup::not_a_directory))]
+    NotADirectory { path: PathBuf },
+
+    #[error("fixup file {} is not valid TOML: {reason}", path.display())]
+    #[diagnostic(code(pudu::fixup::syntax))]
+    Syntax {
+        path: PathBuf,
+        reason: String,
+        #[help]
+        help: Option<String>,
+    },
+
+    #[error("fixup file {} has an unknown key `{key}`{}", path.display(), in_section(section))]
+    #[diagnostic(
+        code(pudu::fixup::unknown_key),
+        help("known keys: omit_deps, exclude_platforms, bin, overlay, visibility, labels")
+    )]
+    UnknownKey {
+        path: PathBuf,
+        key: String,
+        section: Option<String>,
+    },
+
+    #[error(
+        "fixup file {}: `bin` name `{name}` cannot be addressed as a Buck2 sub-target",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::bad_bin_name),
+        help("use letters, digits, `.`, `+`, `-` and `_`")
+    )]
+    BadBinName { path: PathBuf, name: String },
+
+    #[error(
+        "fixup file {}: `bin` entry `{name}` = \"{bin_path}\" must be a path inside the package",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::bad_bin_path),
+        help(
+            "a relative path such as `bin/cli.js`; no leading `/`, and `..` may not leave the package"
+        )
+    )]
+    BadBinPath {
+        path: PathBuf,
+        name: String,
+        bin_path: String,
+    },
+
+    #[error("fixup file {}: `visibility` must list at least one pattern", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::empty_visibility),
+        help("remove the key to keep the default")
+    )]
+    EmptyVisibility { path: PathBuf },
+
+    #[error("fixup file {}: a string in `{key}` has a control character", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::control_character),
+        help("control characters, newlines included, are not allowed")
+    )]
+    ControlCharacter { path: PathBuf, key: String },
+
+    #[error("fixup file {}: `{key}` is not supported yet", path.display())]
+    #[diagnostic(code(pudu::fixup::not_supported_yet))]
+    NotSupportedYet { path: PathBuf, key: String },
+
+    #[error("fixup file {}: bad cfg predicate `{predicate}`: {reason}", path.display())]
+    #[diagnostic(code(pudu::fixup::bad_predicate))]
+    BadPredicate {
+        path: PathBuf,
+        predicate: String,
+        reason: String,
+    },
+
+    #[error(
+        "fixup file {}: `{field}` cannot be set under `cfg({predicate})`; \
+         a package version is one target shared by every platform",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::platform_varying_field),
+        help("only omit_deps and exclude_platforms may depend on target_*")
+    )]
+    PlatformVaryingField {
+        path: PathBuf,
+        field: String,
+        predicate: String,
+    },
+
+    #[error(
+        "fixup file {}: `exclude_platforms` names `{platform}`, which is not a configured platform",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::unknown_platform),
+        help("configured platforms: {configured}")
+    )]
+    UnknownPlatform {
+        path: PathBuf,
+        platform: String,
+        configured: String,
+    },
+
+    #[error("fixup file {}: `overlay` = \"{overlay}\" {reason}", path.display())]
+    #[diagnostic(code(pudu::fixup::bad_overlay))]
+    BadOverlay {
+        path: PathBuf,
+        overlay: String,
+        reason: String,
+    },
+
+    #[error(
+        "fixup file {}: `visibility` entry `{entry}` is not `PUBLIC` or a Buck target pattern",
+        path.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::bad_visibility),
+        help("use `PUBLIC`, `//pkg:name`, `//pkg/...` or `//pkg:`, with an optional cell prefix")
+    )]
+    BadVisibility { path: PathBuf, entry: String },
+
+    #[error("fixup file {}: `{key}` must be {expected}", path.display())]
+    #[diagnostic(code(pudu::fixup::wrong_type))]
+    WrongType {
+        path: PathBuf,
+        key: String,
+        expected: String,
+    },
+}
+
+/// Findings about the fixup files that do not stop a run.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Diagnostic)]
+pub enum FixupWarning {
+    #[error("fixup file {} is for `{package}`, which the lockfile does not have", path.display())]
+    #[diagnostic(severity(Warning), code(pudu::fixup::unused))]
+    UnusedFixup { path: PathBuf, package: String },
+
+    #[error("fixup directory {} has no fixups.toml, so it does nothing", dir.display())]
+    #[diagnostic(severity(Warning), code(pudu::fixup::missing_file))]
+    MissingFixupFile { dir: PathBuf },
+
+    #[error(
+        "{} is not read: a fixup file belongs at fixups/<package>/fixups.toml",
+        path.display()
+    )]
+    #[diagnostic(severity(Warning), code(pudu::fixup::misplaced_file))]
+    MisplacedFixupFile { path: PathBuf },
+
+    #[error(
+        "fixup file {}: `omit_deps` names `{dependency}`, which no version of `{package}` depends on",
+        path.display()
+    )]
+    #[diagnostic(severity(Warning), code(pudu::fixup::omitted_dependency_absent))]
+    OmittedDependencyAbsent {
+        path: PathBuf,
+        package: String,
+        dependency: String,
+    },
+}
+
+fn in_section(section: &Option<String>) -> String {
+    section
+        .as_ref()
+        .map(|s| format!(" in the section `{s}`"))
+        .unwrap_or_default()
+}
+
+impl FixupError {
+    /// Attach the file path to a path-less problem.
+    pub fn from_problem(path: PathBuf, problem: crate::fixup::schema::FixupProblem) -> Self {
+        use crate::fixup::schema::FixupProblem as P;
+        match problem {
+            P::Syntax {
+                reason,
+                quote_cfg_hint,
+            } => Self::Syntax {
+                path,
+                reason,
+                help: quote_cfg_hint.then(|| {
+                    "a `cfg(...)` table name must be quoted: ['cfg(target_os = \"linux\")']"
+                        .to_string()
+                }),
+            },
+            P::UnknownKey { key, section } => Self::UnknownKey { path, key, section },
+            P::BadBinName { name } => Self::BadBinName { path, name },
+            P::BadBinPath {
+                name,
+                path: bin_path,
+            } => Self::BadBinPath {
+                path,
+                name,
+                bin_path,
+            },
+            P::EmptyVisibility => Self::EmptyVisibility { path },
+            P::ControlCharacter { key } => Self::ControlCharacter { path, key },
+            P::NotSupportedYet { key } => Self::NotSupportedYet { path, key },
+            P::BadPredicate { predicate, reason } => Self::BadPredicate {
+                path,
+                predicate,
+                reason,
+            },
+            P::PlatformVaryingField { field, predicate } => Self::PlatformVaryingField {
+                path,
+                field,
+                predicate,
+            },
+            P::WrongType { key, expected } => Self::WrongType {
+                path,
+                key,
+                expected: expected.to_string(),
+            },
+        }
+    }
+}
 
 /// Failures reading a workspace package's `package.json`, and folding a
 /// link-form workspace dependency into a consumer's graph.
@@ -1266,6 +1518,7 @@ typed_errors! {
     LockError => |_| ExitCode::InputInvalid,
     ScriptGateError => |_| ExitCode::InputInvalid,
     VendorError => VendorError::exit_code,
+    FixupError => |_| ExitCode::InputInvalid,
     WorkspaceError => |_| ExitCode::InputInvalid,
 }
 
@@ -1551,6 +1804,16 @@ mod tests {
                 VendorError::NetworkDisabled {
                     key: "left-pad@1.3.0".to_string(),
                     url: "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz".to_string(),
+                }
+                .into(),
+                ExitCode::InputInvalid,
+            ),
+            (
+                "FixupError",
+                FixupError::UnknownKey {
+                    path: PathBuf::from("fixups/x/fixups.toml"),
+                    key: "bogus".into(),
+                    section: None,
                 }
                 .into(),
                 ExitCode::InputInvalid,

@@ -1,0 +1,9 @@
+# Gives the package a marker module (overlay) and drops its link to
+# set-array, which nothing else in the lockfile needs.
+omit_deps = ["@jridgewell/set-array"]
+overlay = "overlay"
+
+# On macOS the link to sourcemap-codec goes too. trace-mapping still needs
+# it, so the package stays in the tree, just not as gen-mapping's sibling.
+['cfg(target_os = "macos")']
+omit_deps = ["@jridgewell/sourcemap-codec"]

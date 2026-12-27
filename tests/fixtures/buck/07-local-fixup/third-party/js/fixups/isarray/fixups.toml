@@ -1,0 +1,5 @@
+# Not on macOS at all; on Linux it is visible to the workspace packages only,
+# and carries a label that `buck2 uquery` can select on.
+exclude_platforms = ["darwin-arm64"]
+visibility = ["//packages/..."]
+labels = ["pudu:fixup-fixture"]

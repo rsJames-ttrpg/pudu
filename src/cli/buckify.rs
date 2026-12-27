@@ -21,12 +21,12 @@ use anyhow::Result;
 
 use crate::buck;
 use crate::buck::emit::TreeId;
-use crate::cli::context::load_validated;
+use crate::cli::context::{load_fixups, load_validated};
 use crate::cli::vendor::build_plan;
 use crate::error::{ConfigError, VendorError, WorkspaceError, render};
 use crate::lock::{Graph, RootKind};
 use crate::packages::{self, Loaded};
-use crate::platform::prune::prune;
+use crate::platform::prune::prune_with;
 use crate::workspace::{self, Folded};
 
 pub fn run(check: bool, verbose: bool) -> Result<()> {
@@ -46,7 +46,10 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
         }
         .into());
     }
-    let (matrix, warnings) = prune(&graph, &config.platforms);
+    let fixups = load_fixups(&config, &graph)?;
+    let (matrix, warnings) = prune_with(&graph, &config.platforms, &|key, name, platform| {
+        fixups.excludes(key, name, platform)
+    });
     for w in &warnings {
         eprint!("{}", render(w));
     }
@@ -88,6 +91,10 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
         Loaded::Absent | Loaded::WrongVersion(_) => &empty,
     };
 
+    // A fixup's `bin` replaces the table's for the trees and the emitter
+    // alike; `packages.toml` itself is untouched. No fixups, no copy.
+    let overridden = fixups.with_bin_overrides(entries);
+
     // Before any write: a package with a lifecycle script needs a human's
     // acknowledgement in `[scripts] allow`.
     let report = crate::scripts::gate(entries, &config.scripts.allow)?;
@@ -101,6 +108,8 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
             "warning: `[scripts] allow` entry `{name}` matches no package with a lifecycle script"
         );
     }
+
+    let entries = overridden.as_ref().unwrap_or(entries);
 
     // Every importer the lockfile lists, including one with no dependencies
     // at all: it has no roots, but still gets its two (empty) trees.
@@ -175,6 +184,8 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
             );
         }
         for (platform, view) in &matrix.views {
+            // `omit_deps` varies by platform: the links it removes here.
+            let omit = fixups.omitted_links(tree_graph, platform, &config.platforms[platform]);
             let nodes: Cow<BTreeSet<String>> = if added.is_empty() {
                 Cow::Borrowed(&view.nodes)
             } else {
@@ -194,7 +205,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
                 };
                 trees.entry(id).or_default().insert(
                     platform.clone(),
-                    buck::store::build(tree_graph, entries, &spec),
+                    buck::store::build_without(tree_graph, entries, &spec, &omit),
                 );
             }
         }
@@ -209,6 +220,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
     // config.rs permits any of those (nothing there requires relative or
     // normalized), so the guarantee that an unparseable label is never
     // emitted lives here, not in validation.
+    let package_emit = buck::emit::package_overrides(entries.keys(), &fixups);
     let generated = buck::generate(
         entries,
         &config.platforms,
@@ -219,6 +231,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
             node_toolchain: &config.buck.node_toolchain,
             toolchain_bzl: config.buck.toolchain_bzl.as_deref(),
             workspace_targets: &workspace_targets,
+            package_emit: &package_emit,
         },
     )?;
 

@@ -463,6 +463,28 @@ pub fn hoist_plan(
     plan
 }
 
+/// [`build`] with each `(dependent snapshot key, link name)` in `omit`
+/// removed from the graph first: no sibling link, no bins seen through it, no
+/// reachability and no hoisting through that edge. A dependency reachable
+/// another way stays.
+pub fn build_without(
+    graph: &Graph,
+    entries: &BTreeMap<String, Entry>,
+    spec: &TreeSpec,
+    omit: &BTreeSet<(String, String)>,
+) -> Tree {
+    if omit.is_empty() {
+        return build(graph, entries, spec);
+    }
+    let mut g = graph.clone();
+    for (key, link) in omit {
+        if let Some(n) = g.nodes.get_mut(key) {
+            n.edges.retain(|e| e.link_name != *link);
+        }
+    }
+    build(&g, entries, spec)
+}
+
 pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) -> Tree {
     let (nodes, importer) = (spec.nodes, spec.importer);
     let mut tree = Tree::default();
@@ -775,6 +797,136 @@ snapshots:
                 manifests: &BTreeMap::new(),
             },
         )
+    }
+
+    fn omit_tree(graph: &Graph, omit: &[(&str, &str)], bins: &[(&str, &str, &str)]) -> Tree {
+        let nodes = all_nodes(graph);
+        let omit: BTreeSet<(String, String)> = omit
+            .iter()
+            .map(|(k, l)| (k.to_string(), l.to_string()))
+            .collect();
+        build_without(
+            graph,
+            &entries(bins),
+            &TreeSpec {
+                importer: ".",
+                nodes: &nodes,
+                kinds: ALL_KINDS,
+                hoist: true,
+                manifests: &BTreeMap::new(),
+            },
+            &omit,
+        )
+    }
+
+    /// `omit_deps`: a dependency reachable only through the omitted edge is
+    /// not copied, linked, hoisted or put on a `.bin`.
+    #[test]
+    fn a_dependency_reachable_only_through_an_omitted_edge_is_absent() {
+        let graph = graph_of(
+            &[("a", "1.0.0")],
+            &[("a@1.0.0", &[("b", "1.0.0")]), ("b@1.0.0", &[])],
+        );
+        let t = omit_tree(&graph, &[("a@1.0.0", "b")], &[("b@1.0.0", "b", "bin/b.js")]);
+        assert!(
+            t.copies
+                .keys()
+                .chain(t.links.keys())
+                .chain(t.links.values())
+                .all(|p| !p.contains("b@1.0.0")),
+            "{t:?}"
+        );
+        assert!(t.links.keys().all(|k| !k.ends_with("/b")));
+        assert!(t.copies.contains_key(".pnpm/a@1.0.0/node_modules/a"));
+        // Without the omission it is there, so the assertions above bite.
+        let plain = omit_tree(&graph, &[], &[("b@1.0.0", "b", "bin/b.js")]);
+        assert!(plain.links.contains_key(".pnpm/a@1.0.0/node_modules/b"));
+        assert!(plain.links.contains_key(".pnpm/node_modules/b"));
+        assert!(
+            plain
+                .links
+                .contains_key(".pnpm/a@1.0.0/node_modules/.bin/b")
+        );
+    }
+
+    /// Reachable another way: still copied and hoisted, but `a` has no link.
+    #[test]
+    fn a_dependency_another_package_needs_stays_and_is_hoisted() {
+        let graph = graph_of(
+            &[("a", "1.0.0"), ("c", "1.0.0")],
+            &[
+                ("a@1.0.0", &[("b", "1.0.0")]),
+                ("c@1.0.0", &[("b", "1.0.0")]),
+                ("b@1.0.0", &[]),
+            ],
+        );
+        let t = omit_tree(&graph, &[("a@1.0.0", "b")], &[("b@1.0.0", "b", "bin/b.js")]);
+        assert!(t.copies.contains_key(".pnpm/b@1.0.0/node_modules/b"));
+        assert!(!t.links.contains_key(".pnpm/a@1.0.0/node_modules/b"));
+        assert!(!t.links.contains_key(".pnpm/a@1.0.0/node_modules/.bin/b"));
+        assert!(t.links.contains_key(".pnpm/c@1.0.0/node_modules/b"));
+        assert!(t.links.contains_key(".pnpm/node_modules/b"));
+    }
+
+    #[test]
+    fn different_omit_sets_give_different_trees() {
+        let graph = graph_of(
+            &[("a", "1.0.0")],
+            &[("a@1.0.0", &[("b", "1.0.0")]), ("b@1.0.0", &[])],
+        );
+        let linux = omit_tree(&graph, &[("a@1.0.0", "b")], &[]);
+        let darwin = omit_tree(&graph, &[], &[]);
+        assert_ne!(linux, darwin);
+        assert!(!linux.copies.contains_key(".pnpm/b@1.0.0/node_modules/b"));
+        assert!(darwin.copies.contains_key(".pnpm/b@1.0.0/node_modules/b"));
+    }
+
+    #[test]
+    fn an_empty_omit_set_is_build() {
+        let graph = Graph::build(&lockfile()).unwrap();
+        let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
+        let spec = TreeSpec {
+            importer: ".",
+            nodes: &nodes,
+            kinds: ALL_KINDS,
+            hoist: true,
+            manifests: &BTreeMap::new(),
+        };
+        let e = entries(&[("ms@2.1.2", "ms", "bin/ms.js")]);
+        assert_eq!(
+            build(&graph, &e, &spec),
+            build_without(&graph, &e, &spec, &BTreeSet::new())
+        );
+    }
+
+    /// A `bin` override is just different entries: the tree's `.bin` links
+    /// follow it, in a dependent's own `.bin` and the hoisted one, and a bin
+    /// the override no longer lists is gone.
+    #[test]
+    fn a_bin_override_changes_every_bin_link() {
+        let graph = graph_of(
+            &[("a", "1.0.0")],
+            &[("a@1.0.0", &[("b", "1.0.0")]), ("b@1.0.0", &[])],
+        );
+        let nodes = all_nodes(&graph);
+        let spec = TreeSpec {
+            importer: ".",
+            nodes: &nodes,
+            kinds: ALL_KINDS,
+            hoist: true,
+            manifests: &BTreeMap::new(),
+        };
+        let before = build(&graph, &entries(&[("b@1.0.0", "old", "bin/old.js")]), &spec);
+        let after = build(&graph, &entries(&[("b@1.0.0", "new", "bin/new.js")]), &spec);
+        for dir in [".pnpm/a@1.0.0/node_modules/.bin", ".pnpm/node_modules/.bin"] {
+            assert!(before.links.contains_key(&format!("{dir}/old")), "{dir}");
+            assert!(!after.links.contains_key(&format!("{dir}/old")), "{dir}");
+            let link = &after.links[&format!("{dir}/new")];
+            assert!(
+                link.ends_with("b@1.0.0/node_modules/b/bin/new.js"),
+                "{link}"
+            );
+        }
     }
 
     fn tree() -> Tree {

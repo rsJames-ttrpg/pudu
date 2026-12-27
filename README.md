@@ -14,7 +14,7 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 ## Status
 
-**S0–S5.5 have shipped: pudu emits BUCK for the package layer and the `node_modules` store, for several platforms, and builds against real projects.**
+**S0–S5.6a and S7a have shipped: pudu emits BUCK for the package layer and the `node_modules` store, for several platforms, and builds against real projects.**
 
 - **S0 — scaffolding.** `pudu init` detects a pnpm workspace, derives a platform matrix from `supportedArchitectures`, and writes `pudu.toml`, a `third-party/js/` skeleton, and a marker-delimited Node toolchain into `toolchains/BUCK`. `pudu config check` validates `pudu.toml`, in human or JSON output.
 - **S1 — lockfile.** `pnpm-lock.yaml` v9 is parsed in full and turned into the instance graph, one node per snapshot key, with peer-dependency instances kept distinct.
@@ -26,7 +26,9 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 - **S5.6a — workspace packages.** A package one importer depends on from the same workspace is placed in that importer's `node_modules` tree, from either lockfile form, and checked against a real pnpm install.
 
-**Not yet.** `fixups` (S7/S8), `audit`, and `unused` are listed in `--help` and exit 2 with the stage that will implement them. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+- **S7a — local fixups.** A `fixups.toml` per package under `<third_party_dir>/fixups/` corrects how pudu handles it: six fields, `cfg()` predicates, and `pudu fixups show`. See [Fixups](#fixups).
+
+**Not yet.** `audit` and `unused`, and `fixups` other than `fixups show`, are listed in `--help` and exit with the stage that will implement them. The rest of the fixup fields (`extra_deps`, `replace_deps`, `runtime_env`) are S7b, and the community registry is later. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Install
 
@@ -461,7 +463,82 @@ The exit code is 3. Check each package, then paste the `allow` line into `pudu.t
 
 If you are upgrading from a version without this gate, run `pudu buckify` once and list the packages it names.
 
-In practice most packages need nothing: esbuild, `@swc/core`, sharp, rollup, lightningcss, and Prisma all ship prebuilt per-platform packages via `optionalDependencies`, which pudu handles natively. Fixups, planned for a later stage, are meant for a package that genuinely needs a build step.
+In practice most packages need nothing: esbuild, `@swc/core`, sharp, rollup, lightningcss, and Prisma all ship prebuilt per-platform packages via `optionalDependencies`, which pudu handles natively. A package that genuinely needs a build step is not something a fixup can settle yet: the fields that would (`extra_deps`, `replace_deps`) are planned for S7b.
+
+## Fixups
+
+A fixup is a small file that corrects how pudu handles one package. It lives beside your `pudu.toml`, under the third-party directory:
+
+```
+third-party/js/fixups/semver/fixups.toml
+third-party/js/fixups/@jridgewell/gen-mapping/fixups.toml
+third-party/js/fixups/@jridgewell/gen-mapping/overlay/pudu-marker.js
+```
+
+One file per package name covers every version of it. `pudu vendor`, `pudu buckify` and `pudu fixups show` read them; no fixup directory means output identical to a run without the feature.
+
+```toml
+# third-party/js/fixups/some-package/fixups.toml, every field in one file
+omit_deps  = ["some-dep"]                     # drop this dependency edge
+overlay    = "overlay"                        # a directory beside this file, copied over the package
+bin        = { some-tool = "bin/run.js" }     # replaces the bin map
+visibility = ["//packages/..."]               # replaces ["PUBLIC"] on the package target
+labels     = ["team:web"]                     # set as `labels` on the package target
+# exclude_platforms = ["darwin-arm64"]        # platform names from pudu.toml
+
+['cfg(target_os = "macos")']
+omit_deps = ["another-dep"]                   # only on macOS
+```
+
+Top-level keys always apply; a table named `cfg(<predicate>)` applies when its predicate holds. List fields from every matching section are joined; `bin` and `overlay` from a later section replace an earlier one.
+
+| field | effect |
+|---|---|
+| `omit_deps` | The dependency edge is removed from that platform's trees: no sibling link, and a dependency reachable no other way is left out of the tree (not copied, not hoisted). It stays in `packages.toml`. A dependency another package still needs stays, and may still be hoisted. A name the package has no dependency for gives a warning. |
+| `exclude_platforms` | The package does not survive the prune on the named platforms, as if its `os` and `cpu` did not admit them. Excluded on every platform, it leaves `packages.toml`. A name that is not a platform in `pudu.toml` is an error. |
+| `bin` | Replaces the package's bin map in the target and in the `.bin` links of the trees. `packages.toml` is unchanged. Each path is normalised (`./cli/run.js` becomes `cli/run.js`) and must stay inside the package: an absolute path, or one that `..` takes out of the package, is an error. A name must be one Buck can address: letters, digits, `.`, `+`, `-`, `_`. |
+| `overlay` | A directory beside `fixups.toml`, mirroring the package root, whose files are written over the unpacked package. Files are mode 0644, or 0755 when a declared bin. It may not contain symlinks or files named `BUCK`, `TARGETS`, `BUCK.v2` or `TARGETS.v2`, and may not be the fixup's own directory. pudu does not re-read an overlaid `package.json`. |
+| `visibility` | Replaces `["PUBLIC"]` on the package target. Each entry is `PUBLIC` or a Buck target pattern, and the list must not be empty: remove the key to keep the default. The generated trees are in the same Buck package and are unaffected. |
+| `labels` | Set as `labels` on the package target, for `buck2 uquery 'attrfilter(labels, ...)'`. |
+
+### Predicates
+
+`version = "<requirement>"` uses cargo's syntax, such as `>=0.33, <1`. A version that is not semver matches nothing, and a pre-release version matches only a requirement that names a pre-release. The platform predicates use reindeer's vocabulary, mapped from a platform in `pudu.toml`:
+
+| predicate | value | platform with |
+|---|---|---|
+| `target_os` | `linux`, `macos`, `windows` | `os` = `linux`, `darwin`, `win32` |
+| `target_arch` | `x86_64`, `aarch64` | `cpu` = `x64`, `arm64` |
+| `target_env` | `gnu`, `musl` | `libc` = `glibc`, `musl` |
+
+A platform with no `libc` matches no `target_env`. `all(...)`, `any(...)` and `not(...)` combine predicates; `all()` is true and `any()` is false.
+
+### What may vary by platform
+
+A package version is one Buck target shared by every platform, so `bin`, `overlay`, `visibility` and `labels` may not appear in a section whose predicate mentions a `target_*` key. They may use `version`. `omit_deps` and `exclude_platforms` may appear anywhere.
+
+### Seeing the result
+
+`pudu fixups show <package>` prints the effective fixup for each version of the package as TOML, one block per platform when they differ:
+
+The [fixture](tests/fixtures/buck/07-local-fixup)'s gen-mapping fixup, which drops one extra link on macOS:
+
+```
+$ pudu fixups show @jridgewell/gen-mapping
+# @jridgewell/gen-mapping@0.3.5 on darwin-arm64
+omit_deps = ["@jridgewell/set-array", "@jridgewell/sourcemap-codec"]
+overlay = "overlay"
+
+# @jridgewell/gen-mapping@0.3.5 on linux-x64-gnu
+omit_deps = ["@jridgewell/set-array"]
+overlay = "overlay"
+```
+
+With no fixup file it prints `# no fixup for <package>`. A package the lockfile does not have is an error.
+
+### Strictness
+
+A key pudu does not act on is an error (exit 3), never silently ignored, and every fixup error is reported together before anything is written. `extra_deps`, `replace_deps`, `runtime_env`, `prefer_tarball`, `[scripts]` and `replace_community` are not supported yet and are rejected by name. A fixup directory with no `fixups.toml`, a `fixups.toml` in the wrong place, or one for a package the lockfile does not have gives a warning. Fixups never apply to workspace packages. The fixture [`07-local-fixup`](tests/fixtures/buck/07-local-fixup) builds and runs one of each field under Buck2 in CI.
 
 ## Scope
 
