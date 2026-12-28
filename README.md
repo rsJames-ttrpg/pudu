@@ -28,11 +28,13 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 - **S7a — local fixups.** A `fixups.toml` per package under `<third_party_dir>/fixups/` corrects how pudu handles it: `omit_deps`, `exclude_platforms`, `bin`, `overlay`, `visibility`, `labels`, `cfg()` predicates, and `pudu fixups show`. See [Fixups](#fixups).
 
-- **S8a — community fixups.** A shared fixup registry (a local directory, for now) is copied by `pudu vendor` into `<third_party_dir>/community-fixups/`, and `pudu buckify` layers it under your own fixups. See [Community fixups](#community-fixups).
+- **S8a — community fixups.** A shared fixup registry is copied by `pudu vendor` into `<third_party_dir>/community-fixups/`, and `pudu buckify` layers it under your own fixups. See [Community fixups](#community-fixups).
+
+- **S8b — a GitHub fixup registry.** A registry can be a public GitHub repository, pinned to a commit; `pudu fixups update` moves the pin and shows what changed. See [Community fixups](#community-fixups).
 
 - **S7b — fixups that bring Buck targets.** `replace_with` supplies a package from your own Buck target, `runtime_env` sets environment variables for anything Node runs with a package in its tree, and `extra_deps` keeps Buck targets built and present beside it. See [Fixups](#fixups).
 
-**Not yet.** `audit` and `unused`, and `fixups` other than `fixups show`, are listed in `--help` and exit with the stage that will implement them. `prefer_tarball` and a `[scripts]` section in a fixup are not supported yet, and a community registry can be a local directory only; fetching one from git is later. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+**Not yet.** `audit` and `unused` are listed in `--help` and exit with the stage that will implement them. `prefer_tarball` and a `[scripts]` section in a fixup are not supported yet, and a community registry can be a local directory or a public GitHub repository; other git hosts and private repositories are not. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Install
 
@@ -603,7 +605,19 @@ registry = "file:///abs/path/to/registry"   # an absolute path; "none" (the defa
 
 `pudu vendor` reads the registry and copies the fixups for the packages in your lockfile into `<third_party_dir>/community-fixups/`, with a `snapshot.toml` that records the registry and a hash of each copied directory. **Commit `community-fixups/`**, with `packages.toml`. A registry change is then a reviewable diff, and CI needs no registry: `pudu buckify` never reads the registry, the network or a cache outside the repository, and a community overlay is an ordinary Buck source under `community-fixups/`. `pudu vendor --check`, `buckify` and `buckify --check` fail with exit 5 when the snapshot is stale (the registry setting changed, a lockfile package's fixup is missing, a directory was edited or added by hand), and `pudu vendor` repairs it. Never edit the snapshot by hand. `registry = "none"` makes `pudu vendor` remove it. If your checkout rewrites line endings (`core.autocrlf`), add `community-fixups/** -text` to `.gitattributes` so the snapshot's bytes, which its hashes cover, stay as `pudu vendor` wrote them.
 
-A `file://` registry is a local directory that each `pudu vendor` reads again, so a change in it is picked up by the next `pudu vendor`; the committed snapshot is what `buckify` uses, and `pudu config check` warns about it. `registry_rev` applies to a git registry only: with a `file://` registry it is a configuration error. A git registry (`registry = "github.com/owner/repo"`) is not available yet: it is a configuration that pudu rejects with exit 4 until a later stage. A relative `file://` path is a configuration error.
+A `file://` registry is a local directory that each `pudu vendor` reads again, so a change in it is picked up by the next `pudu vendor`; the committed snapshot is what `buckify` uses, and `pudu config check` warns about it. `registry_rev` applies to a GitHub registry only: with a `file://` registry it is a configuration error. A relative `file://` path is a configuration error.
+
+**A GitHub registry.** `registry = "github.com/owner/repo"` names a public GitHub repository whose `fixups/` directory is laid out as above. It is pinned to a commit, which must be written as 40 lowercase hex characters (a tag or branch can move, and cannot be checked offline):
+
+```toml
+[fixups]
+registry     = "github.com/owner/repo"
+registry_rev = "0123456789abcdef0123456789abcdef01234567"
+```
+
+`pudu fixups update` writes the pin. It resolves a revision (`--rev <branch, tag or commit>`; the default branch if omitted) to a commit, runs the whole of `pudu vendor` at it, prints what changed in the snapshot, and then, only if all of that succeeded, writes `registry_rev` in `pudu.toml`, leaving the rest of the file as it was. It does not change anything when the pin is already that commit and the snapshot is current, and a fixup at the new commit that does not validate leaves `pudu.toml` and the snapshot as they were. The output lists the packages added, changed (with their files) and removed in the snapshot, and the registry's number of fixups before and after; `git diff` then shows the lines. Until a registry is pinned, `pudu vendor`, `buckify` and their `--check` forms exit 3 and name `pudu fixups update`; `pudu config check` warns.
+
+`pudu vendor` downloads the pinned commit once, as a tarball from GitHub over HTTPS, and keeps its `fixups/` directory in a cache (`PUDU_CACHE_DIR`, else `pudu` under the operating system's cache directory); a later run reads the cache. Only `pudu vendor` and `pudu fixups update` use the network or the cache. `buckify`, `vendor --check`, `fixups show` and `config check` read the repository only, and a snapshot taken at a different commit from the pin makes the first three exit 5. With `--no-network`, both commands work when the commit is cached and fail, naming the commit and the cache directory, when it is not; `fixups update --no-network` also needs `--rev` to be a full commit hash, since nothing else can be resolved. The registry must be public: pudu sends no credentials, and GitHub's unauthenticated rate limit applies. The archive has no checksum, so the trust is in TLS to GitHub and the commit hash in the URL, and the review is of the snapshot diff.
 
 **What a community fixup may hold.** `omit_deps`, `bin`, `overlay`, `labels`, and `runtime_env` values with no `$(...)`, in sections as in a local file. A shared file cannot name a target or a platform of your repository, so these are errors, each naming the file and the key: `replace_with`, `extra_deps`, `visibility`, a `runtime_env` value with `$(location ...)`, `replace_community`, `exclude_platforms`. A symbolic link anywhere in a registry fixup directory is an error.
 

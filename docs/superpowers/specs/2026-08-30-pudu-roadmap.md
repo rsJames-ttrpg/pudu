@@ -280,11 +280,17 @@ Split into two sub-stages, following muntjac's S7a/S7b precedent — layering is
 
 **Exit criteria:** `08-community-fixup` builds and runs the layering under the pinned buck2 (a community-only package, both layers, `replace_community`), `vendor --check` and `buckify --check` pass without the registry, and `pudu fixups show` prints labeled community and local blocks. A test re-vendors the fixture's own registry and compares the committed snapshot.
 
-#### S8b — Git fetch, cache, and the seed repo
+#### S8b — A GitHub fixup registry
 
-**Scope:** `gix` dependency. `~/.cache/pudu/fixups/<sha>/` content-addressed cache, a fetch cache only: since S8a, `vendor` copies what a build needs into the repository, so `buckify` never reads the cache. `pudu fixups update` with structured diff, which bumps the pin (`registry_rev`) and re-vendors the snapshot. `--no-network` integration test. New `pudu-fixups` repo seeded with the platform-quirky tier (sharp, prisma, `@swc/core`, better-sqlite3, canvas), README, CONTRIBUTING, MIT LICENSE, schema-only CI.
+**Status:** done ([spec](./2026-12-28-pudu-s8b-git-registry-design.md), [plan](../plans/2026-12-28-pudu-s8b-git-registry.md)).
 
-**Exit criteria:** `pudu fixups update` fetches, caches by sha, prints a diff, and bumps the pin; `--no-network` errors on cache miss; the seed repo is public with CI green and tagged `seed-v0.1.0`.
+**Scope:** `registry = "github.com/owner/repo"` with `registry_rev` a 40-character commit hash. The registry is fetched as a GitHub tarball over HTTPS with the HTTP client, gzip and tar code pudu already has, into a content-addressed cache `<cache>/fixups/<sha>/`, a fetch cache only: since S8a, `vendor` copies what a build needs into the repository, so `buckify` never reads the cache. Snapshots record the commit and `buckify` reports a snapshot taken at another one as stale. `pudu fixups update [--rev]` resolves a revision, re-vendors, prints a structured diff and writes the pin. `--no-network` integration tests.
+
+**Changed from the original plan:** no `gix` (the tarball needs one small new dependency, `toml_edit`, to write the pin), and the `pudu-fixups` seed repository is deferred: community fixups are data only, and the platform-quirky packages it was to cover mostly need a build step, so a seed fixup would carry little and could not be tested against a real build. It waits until a real fixup exists to put in it.
+
+**Exit criteria:** `pudu fixups update` resolves, fetches, caches by commit, prints a diff, and writes the pin, leaving `pudu.toml` and the snapshot untouched on failure; `--no-network` works on a cache hit and errors naming the commit and cache on a miss; `buckify` and the `--check` commands make no request and exit 5 when the pin and the snapshot disagree; tests run against a mock of GitHub, with no real host contacted.
+
+**Deferred:** the seed repository (sharp, prisma, `@swc/core`, better-sqlite3, canvas), with its README, CONTRIBUTING, license and schema-only CI.
 
 ---
 
@@ -354,7 +360,7 @@ Deferred deliberately; sequenced after real-world feedback.
               S8a (community layering)
                            │
                            ▼
-           S8b (git registry + seed repo)
+           S8b (GitHub registry; seed repo deferred)
                            │
                            ▼
                 S9 (README + publish)
@@ -391,7 +397,8 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S7a | [2026-12-27-pudu-s7a-local-fixups-design.md](./2026-12-27-pudu-s7a-local-fixups-design.md) | [2026-12-27-pudu-s7a-local-fixups.md](../plans/2026-12-27-pudu-s7a-local-fixups.md) | ✅ done |
 | S7b | [2026-12-28-pudu-s7b-fixup-targets-design.md](./2026-12-28-pudu-s7b-fixup-targets-design.md) | [2026-12-28-pudu-s7b-fixup-targets.md](../plans/2026-12-28-pudu-s7b-fixup-targets.md) | ✅ done (S7 complete) |
 | S8a | [2026-12-28-pudu-s8a-community-layering-design.md](./2026-12-28-pudu-s8a-community-layering-design.md) | [2026-12-28-pudu-s8a-community-layering.md](../plans/2026-12-28-pudu-s8a-community-layering.md) | ✅ done |
-| S8b–S9 | (not yet written) | (not yet written) | ⬜ planned |
+| S8b | [2026-12-28-pudu-s8b-git-registry-design.md](./2026-12-28-pudu-s8b-git-registry-design.md) | [2026-12-28-pudu-s8b-git-registry.md](../plans/2026-12-28-pudu-s8b-git-registry.md) | ✅ done (seed repository deferred) |
+| S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
 
