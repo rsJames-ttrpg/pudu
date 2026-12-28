@@ -93,7 +93,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 04-musl, 05-workspace, 06-layout, 07-local-fixup]
+        fixture: [01-pure-js, 02-platform-optional, 03-peer-instances, 04-musl, 05-workspace, 06-layout, 07-local-fixup, 08-community-fixup]
         include:
           # pudu.toml below the cell root: `[buck] package_prefix` in it.
           - fixture: 06-layout
@@ -392,6 +392,59 @@ jobs:
           out=$(cargo run -q -- -C "$FIXTURE" fixups show semver)
           echo "$out"
           test "$out" = "$(cat "$FIXTURE/fixups-show-env.expected")"
+      # 08-community-fixup: the snapshot under third-party/js/community-fixups
+      # layered beneath third-party/js/fixups. The registry named in pudu.toml
+      # is a placeholder; nothing here reads it. The unpinned-registry warning
+      # goes to stderr and is not a failure.
+      - name: the committed snapshot and packages.toml are current without the registry
+        if: matrix.fixture == '08-community-fixup'
+        run: |
+          out=$(cargo run -q -- -C "$FIXTURE" vendor --check 2>&1)
+          echo "$out"
+          echo "$out" | grep -q "packages.toml is up to date"
+          out=$(cargo run -q -- -C "$FIXTURE" buckify --check 2>&1)
+          echo "$out"
+          echo "$out" | grep -q "generated files are up to date"
+      - name: buck2 run (the community overlay reaches the app, replace_community drops it)
+        if: matrix.fixture == '08-community-fixup'
+        run: |
+          out=$(buck2 run //packages/app:main)
+          echo "$out"
+          echo "$out" | grep -qx "community marker: the overlay reached isarray"
+          echo "$out" | grep -qx "community marker: the overlay reached gen-mapping"
+          echo "$out" | grep -qx "set-array link: absent"
+          echo "$out" | grep -qx "semver community overlay: absent"
+        working-directory: ${{ env.FIXTURE }}
+      - name: a local bin replaces the community one, and the layers' labels are unioned
+        if: matrix.fixture == '08-community-fixup'
+        run: |
+          out=$(buck2 build //third-party/js:packages_app_node_modules --show-full-output)
+          out=${out#* }
+          test -L "$out/.bin/local-probe"
+          test ! -e "$out/.bin/community-probe"
+          if find "$out" -name '*set-array*' | grep .; then
+            echo "the tree holds set-array"; exit 1
+          fi
+          out=$(buck2 uquery 'attrfilter(labels, "community", //third-party/js/...)')
+          echo "$out"
+          test "$out" = "root//third-party/js:@jridgewell+gen-mapping@0.3.5"
+          out=$(buck2 uquery 'attrfilter(labels, "local", //third-party/js/...)')
+          echo "$out"
+          echo "$out" | grep -q "gen-mapping@0.3.5"
+          echo "$out" | grep -q "semver@7.6.3"
+        working-directory: ${{ env.FIXTURE }}
+      - name: pudu fixups show prints the layers and the result
+        if: matrix.fixture == '08-community-fixup'
+        run: |
+          out=$(cargo run -q -- -C "$FIXTURE" fixups show isarray 2>/dev/null)
+          echo "$out"
+          test "$out" = "$(cat "$FIXTURE/fixups-show-community.expected")"
+          out=$(cargo run -q -- -C "$FIXTURE" fixups show @jridgewell/gen-mapping 2>/dev/null)
+          echo "$out"
+          test "$out" = "$(cat "$FIXTURE/fixups-show-both.expected")"
+          out=$(cargo run -q -- -C "$FIXTURE" fixups show semver 2>/dev/null)
+          echo "$out"
+          test "$out" = "$(cat "$FIXTURE/fixups-show-replaced.expected")"
       # 02-platform-optional: esbuild, a dev dependency with one native package
       # per platform. These builds take no --target-platforms: the fixture's
       # .buckconfig sets `target_platform_detector_spec` to the prelude's

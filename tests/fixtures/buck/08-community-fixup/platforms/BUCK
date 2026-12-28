@@ -1,0 +1,12 @@
+# The darwin-arm64 platform pudu.toml declares, over exactly the constraint
+# values third-party/js/config/BUCK tests for, so the macOS tree can be built
+# on a Linux host. Linux builds take no --target-platforms: the prelude's
+# default platform is the host's.
+platform(
+    name = "darwin-arm64",
+    constraint_values = [
+        "prelude//cpu/constraints:arm64",
+        "prelude//os/constraints:macos",
+    ],
+    visibility = ["PUBLIC"],
+)

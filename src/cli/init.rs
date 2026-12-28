@@ -373,7 +373,10 @@ fn render_config(
     let registry = registry.as_str().trim_end_matches('/');
     s.push_str(&format!("[registry]\ndefault = \"{registry}\"\n\n"));
     s.push_str("[fixups]\n");
-    s.push_str("# Community fixup registry. Leave as \"none\" until a v0.1.0+ release exists.\n");
+    s.push_str("# Community fixup registry: \"none\", or file:///abs/path to a directory\n");
+    s.push_str("# holding fixups/<name>/fixups.toml. `pudu vendor` copies the applicable\n");
+    s.push_str("# fixups into <third_party_dir>/community-fixups/; commit that directory.\n");
+    s.push_str("# (github.com/owner/repo arrives in S8b.)\n");
     s.push_str("registry              = \"none\"\n");
     s.push_str("allow_local_overrides = true\n\n");
     s.push_str("[scripts]\n");

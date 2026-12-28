@@ -11,7 +11,7 @@ use crate::tarball::contained_path;
 
 /// Keys that are planned but not acted on yet; rejected so a fixup never
 /// silently does nothing.
-const RESERVED: &[&str] = &["prefer_tarball", "scripts", "replace_community"];
+const RESERVED: &[&str] = &["prefer_tarball", "scripts"];
 
 /// A problem found in one fixup file. The loader attaches the file path to
 /// make a [`crate::error::FixupError`].
@@ -76,6 +76,29 @@ pub enum FixupProblem {
     },
     /// `replace_deps`, which `replace_with` supersedes.
     ReplaceDeps,
+    /// A key that only the top level may hold, found in a section.
+    TopLevelOnly {
+        key: String,
+    },
+    /// A key or value a community fixup may not hold.
+    CommunityForbidden {
+        key: String,
+    },
+    /// A `runtime_env` value of a community fixup holding `$(...)`, which
+    /// names a target in the consuming repository. The key itself is allowed.
+    CommunityEnvMacro {
+        name: String,
+    },
+}
+
+/// Which directory a fixup file was read from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Layer {
+    /// `<third_party_dir>/community-fixups/`, the vendored snapshot.
+    Community,
+    /// `<third_party_dir>/fixups/`.
+    #[default]
+    Local,
 }
 
 /// The fields a fixup can set. Empty / `None` means "not set".
@@ -90,11 +113,16 @@ pub struct Fields {
     pub replace_with: Option<String>,
     pub runtime_env: Option<BTreeMap<String, String>>,
     pub extra_deps: Vec<String>,
+    /// The layer `overlay` was set in. Filled in when the layers are merged
+    /// (`FixupSet::effective`); never parsed or printed.
+    pub overlay_layer: Option<Layer>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FixupFile {
     pub top: Fields,
+    /// `replace_community = true`: ignore the community layer. Top level only.
+    pub replace_community: bool,
     /// In file order.
     pub sections: Vec<(Predicate, Fields)>,
 }
@@ -178,7 +206,7 @@ impl Fields {
     }
 
     /// Lists union (first occurrence first); `bin` and `overlay` replace.
-    fn merge(&mut self, other: &Fields) {
+    pub(crate) fn merge(&mut self, other: &Fields) {
         fn union(into: &mut Vec<String>, from: &[String]) {
             for s in from {
                 if !into.contains(s) {
@@ -404,6 +432,7 @@ fn fields(table: &Table, section: Option<&Predicate>, problems: &mut Vec<FixupPr
                 }
             }
             "replace_deps" => problems.push(FixupProblem::ReplaceDeps),
+            "replace_community" => problems.push(FixupProblem::TopLevelOnly { key: k.clone() }),
             r if RESERVED.contains(&r) => {
                 problems.push(FixupProblem::NotSupportedYet { key: k.clone() })
             }
@@ -414,6 +443,44 @@ fn fields(table: &Table, section: Option<&Predicate>, problems: &mut Vec<FixupPr
         }
     }
     f
+}
+
+/// The keys and values a community fixup cannot hold: they name a target or
+/// a platform in the consuming repository. One problem per key per table.
+pub fn community_problems(file: &FixupFile) -> Vec<FixupProblem> {
+    let mut out = Vec::new();
+    let mut env_macros: Vec<String> = Vec::new();
+    let mut forbid = |key: &str| out.push(FixupProblem::CommunityForbidden { key: key.into() });
+    for f in std::iter::once(&file.top).chain(file.sections.iter().map(|(_, f)| f)) {
+        if f.replace_with.is_some() {
+            forbid("replace_with");
+        }
+        if !f.extra_deps.is_empty() {
+            forbid("extra_deps");
+        }
+        if !f.visibility.is_empty() {
+            forbid("visibility");
+        }
+        for (name, value) in f.runtime_env.iter().flatten() {
+            if value.contains("$(") {
+                env_macros.push(name.clone());
+            }
+        }
+        if !f.exclude_platforms.is_empty() {
+            forbid("exclude_platforms");
+        }
+    }
+    if file.replace_community {
+        forbid("replace_community");
+    }
+    env_macros.sort();
+    env_macros.dedup();
+    out.extend(
+        env_macros
+            .into_iter()
+            .map(|name| FixupProblem::CommunityEnvMacro { name }),
+    );
+    out
 }
 
 impl FixupFile {
@@ -473,9 +540,24 @@ impl FixupFile {
                 }),
             }
         }
+        let replace_community = match top_table.remove("replace_community") {
+            None => false,
+            Some(Value::Boolean(b)) => b,
+            Some(_) => {
+                problems.push(FixupProblem::WrongType {
+                    key: "replace_community".to_string(),
+                    expected: "a boolean",
+                });
+                false
+            }
+        };
         let top = fields(&top_table, None, &mut problems);
         if problems.is_empty() {
-            Ok(FixupFile { top, sections })
+            Ok(FixupFile {
+                top,
+                replace_community,
+                sections,
+            })
         } else {
             Err(problems)
         }
@@ -593,7 +675,7 @@ bin = { tool = "bin/tool.js" }
                 vec![FixupProblem::NotSupportedYet { key: k.to_string() }]
             );
         }
-        assert_eq!(RESERVED.len(), 3);
+        assert_eq!(RESERVED.len(), 2);
     }
 
     #[test]
@@ -1027,5 +1109,77 @@ bin = { tool = "bin/tool.js" }
             f.effective("1.5.0", None).overlay.as_deref(),
             Some("last-in-file")
         );
+    }
+
+    #[test]
+    fn replace_community_parses_at_the_top_level() {
+        let f = FixupFile::parse("replace_community = true\n").unwrap();
+        assert!(f.replace_community);
+        assert_eq!(f.top, Fields::default());
+        assert!(
+            !FixupFile::parse("replace_community = false\n")
+                .unwrap()
+                .replace_community
+        );
+        assert!(!FixupFile::parse("").unwrap().replace_community);
+    }
+
+    #[test]
+    fn replace_community_in_a_section_is_an_error() {
+        let e =
+            FixupFile::parse("['cfg(version = \"1\")']\nreplace_community = true\n").unwrap_err();
+        assert_eq!(
+            e,
+            vec![FixupProblem::TopLevelOnly {
+                key: "replace_community".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn community_problems_names_each_forbidden_key() {
+        let f = FixupFile::parse(
+            "replace_with = \"//a:b\"\nextra_deps = [\"//a:c\"]\nvisibility = [\"PUBLIC\"]\n\
+             runtime_env = { X = \"$(location //a:d)\" }\nreplace_community = true\n\
+             exclude_platforms = [\"linux-x64\"]\n",
+        )
+        .unwrap();
+        let keys: Vec<String> = community_problems(&f)
+            .into_iter()
+            .map(|p| match p {
+                FixupProblem::CommunityForbidden { key } => key,
+                FixupProblem::CommunityEnvMacro { name } => {
+                    assert_eq!(name, "X");
+                    "runtime_env".to_string()
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(keys.len(), 6, "{keys:?}");
+        for k in [
+            "replace_with",
+            "extra_deps",
+            "visibility",
+            "runtime_env",
+            "replace_community",
+            "exclude_platforms",
+        ] {
+            assert!(keys.iter().any(|x| x == k), "{k} missing from {keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_forbidden_key_in_a_section_is_found() {
+        let f = FixupFile::parse("['cfg(version = \"1\")']\nextra_deps = [\"//a:c\"]\n").unwrap();
+        assert_eq!(community_problems(&f).len(), 1);
+    }
+
+    #[test]
+    fn a_plain_runtime_env_value_is_allowed_in_a_community_fixup() {
+        let f = FixupFile::parse(
+            "runtime_env = { X = \"1\" }\nomit_deps = [\"a\"]\nlabels = [\"l\"]\nbin = { t = \"b/t\" }\noverlay = \"o\"\n",
+        )
+        .unwrap();
+        assert_eq!(community_problems(&f), vec![]);
     }
 }
