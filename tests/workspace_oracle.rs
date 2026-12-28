@@ -260,6 +260,7 @@ impl Workspace {
             kinds,
             hoist: self.hoist,
             manifests: &self.manifests,
+            replaced: &BTreeMap::new(),
         };
         build(graph, &self.entries, &spec)
     }

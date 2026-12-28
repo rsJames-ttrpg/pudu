@@ -1747,6 +1747,7 @@ UTIL_DEPS"#;
                 kinds: &[RootKind::Prod, RootKind::Dev, RootKind::Optional],
                 hoist: true,
                 manifests,
+                replaced: &BTreeMap::new(),
             },
         )
     }
@@ -1763,6 +1764,7 @@ UTIL_DEPS"#;
             copies: map(t.copies),
             links: map(t.links),
             workspace_copies: map(t.workspace_copies),
+            ..Default::default()
         }
     }
 

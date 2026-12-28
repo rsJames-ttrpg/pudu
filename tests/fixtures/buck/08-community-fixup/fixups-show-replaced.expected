@@ -1,0 +1,13 @@
+# community (replaced by the local fixup): third-party/js/community-fixups/semver/fixups.toml
+# Dropped by the local fixup (replace_community), so none of this applies.
+overlay = "overlay"
+labels = ["community"]
+
+# local: third-party/js/fixups/semver/fixups.toml
+# Ignores the community fixup for semver entirely: no overlay marker, no
+# community label.
+replace_community = true
+labels = ["local"]
+
+# semver@7.6.3
+labels = ["local"]

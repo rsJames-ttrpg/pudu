@@ -8,13 +8,6 @@ sha256 = "25c46a88ee35f8480c4b3762c4ba4efae0d13a0d623703fa856c712e108a0c6b"
 size = 13269
 root = "package"
 
-["@jridgewell/resolve-uri@3.1.3"]
-url = "https://registry.npmjs.org/@jridgewell/resolve-uri/-/resolve-uri-3.1.3.tgz"
-sha512 = "sha512-lhTtjtoEArWBjismtfS761S9Hlyn+nIZqOZVYoZ1Xn82PMNMVnk+jj/NhC4fAXGTs7ydONcJiR5vyQBTMDu27g=="
-sha256 = "09e2fd7a6d33bac00b0f2d8a40701c941fcc25c968be108568650f6a06b8fb22"
-size = 9689
-root = "package"
-
 ["@jridgewell/set-array@1.2.1"]
 url = "https://registry.npmjs.org/@jridgewell/set-array/-/set-array-1.2.1.tgz"
 sha512 = "sha512-R8gLRTZeyp03ymzP/6Lil/28tGeGEzhx1q2k703KGWRAI1VdvPIXdG70VJc2pAMw3NA6JKL5hhFu1sJX0Mnn/A=="

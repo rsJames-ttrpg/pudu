@@ -77,7 +77,7 @@ fn no_fixups_directory_changes_nothing() {
 fn an_unknown_key_fails_buckify_with_exit_3_and_writes_nothing() {
     let tmp = fixture();
     fixup(&tmp, "debug/fixups.toml", "bogus = 1\n");
-    fixup(&tmp, "ms/fixups.toml", "extra_deps = []\n");
+    fixup(&tmp, "ms/fixups.toml", "scripts = {}\n");
     let out = buckify(&tmp);
     assert_eq!(out.status.code(), Some(3));
     let err = stderr_of(&out);
@@ -254,6 +254,24 @@ fn show_prints_one_block_when_platforms_agree() {
     let out = show(tmp.path(), "debug");
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     assert_eq!(stdout_of(&out), "# debug@4.3.4\nlabels = [\"x\"]\n");
+}
+
+#[test]
+fn fixups_show_prints_the_target_keys() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "debug/fixups.toml",
+        "extra_deps = [\"//c:l\"]\nruntime_env = { B = \"2\", A = \"$(location //c:l)\" }\n\
+         replace_with = \"//t:debug\"\nbin = { d = \"d.js\" }\n",
+    );
+    let out = show(tmp.path(), "debug");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(
+        stdout_of(&out),
+        "# debug@4.3.4\nbin = { d = \"d.js\" }\nreplace_with = \"//t:debug\"\n\
+         runtime_env = { A = \"$(location //c:l)\", B = \"2\" }\nextra_deps = [\"//c:l\"]\n"
+    );
 }
 
 #[test]
@@ -450,4 +468,284 @@ fn an_unquoted_cfg_table_name_says_to_quote_it() {
         "{}",
         stderr_of(&out)
     );
+}
+
+const MS_REPLACED: &str = "replace_with = \"//third-party/local:ms\"\n";
+
+fn vendor(tmp: &tempfile::TempDir, args: &[&str]) -> std::process::Output {
+    common::pudu(tmp.path())
+        .arg("vendor")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn table(tmp: &tempfile::TempDir) -> String {
+    generated(tmp, "packages.toml")
+}
+
+#[test]
+fn a_replaced_package_makes_the_table_stale_then_leaves_it() {
+    let tmp = fixture();
+    assert!(table(&tmp).contains("[\"ms@2.1.2\"]"));
+    fixup(&tmp, "ms/fixups.toml", MS_REPLACED);
+
+    let out = vendor(&tmp, &["--check"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr_of(&out));
+    assert!(stderr_of(&out).contains("ms@2.1.2"), "{}", stderr_of(&out));
+    // buckify agrees with the check.
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr_of(&out));
+
+    let out = vendor(&tmp, &["--no-network"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(!table(&tmp).contains("ms@2.1.2"));
+    let out = vendor(&tmp, &["--check"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+}
+
+#[test]
+fn a_replaced_package_has_no_npm_package_target_and_is_a_workspace_copy() {
+    let tmp = fixture();
+    fixup(&tmp, "ms/fixups.toml", MS_REPLACED);
+    // The table minus `ms`, as `vendor` would leave it.
+    let rows = table(&tmp);
+    let start = rows.find("[\"ms@2.1.2\"]").unwrap();
+    let end = rows[start..]
+        .find("\n\n")
+        .map_or(rows.len(), |n| start + n + 2);
+    std::fs::write(
+        tmp.path().join("third-party/js/packages.toml"),
+        format!("{}{}", &rows[..start], &rows[end..]),
+    )
+    .unwrap();
+
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    assert!(!buck.contains("name = \"ms@2.1.2\""), "{buck}");
+    assert!(!buck.contains("npm_package(\n    name = \"ms"), "{buck}");
+    let mut checked = 0;
+    for r in tree_rules(&buck) {
+        if !r.contains("debug@4.3.4") {
+            continue;
+        }
+        checked += 1;
+        assert!(
+            r.contains("workspace_copies = {\n        \".pnpm/ms@2.1.2/node_modules/ms\": \"//third-party/local:ms\","),
+            "{r}"
+        );
+        // Its ordinary store place, and `debug` still links to it.
+        assert!(r.contains("\"../../ms@2.1.2/node_modules/ms\""), "{r}");
+    }
+    assert!(checked > 0, "no tree rule held debug@4.3.4");
+}
+
+#[test]
+fn only_the_matching_version_is_replaced() {
+    let tmp = fixture();
+    // `semver` is in the lockfile at 6.3.1 and 7.6.3.
+    fixup(
+        &tmp,
+        "semver/fixups.toml",
+        "['cfg(version = \"6.3.1\")']\nreplace_with = \"//third-party/local:semver\"\n",
+    );
+    let out = vendor(&tmp, &["--check"]);
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    assert!(err.contains("semver@6.3.1"), "{err}");
+    assert!(!err.contains("semver@7.6.3"), "{err}");
+
+    // With the table brought up to date, the other version is still an
+    // ordinary package, placed in the trees that held it.
+    let out = vendor(&tmp, &["--no-network"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    assert!(
+        buck.contains("npm_package(\n    name = \"semver@7.6.3\""),
+        "{buck}"
+    );
+    assert!(
+        !buck.contains("npm_package(\n    name = \"semver@6.3.1\""),
+        "{buck}"
+    );
+    assert!(
+        tree_rules(&buck)
+            .iter()
+            .any(|r| r.contains("semver@7.6.3") && r.contains("copies")),
+        "{buck}"
+    );
+}
+
+// --- runtime_env and extra_deps ---------------------------------------------
+
+const MS_ENV: &str = "runtime_env = { PUDU_PROBE = \"a b'c\\\"d$e\", PUDU_FILE = \"$(location //:probe.txt)\" }\nextra_deps = [\"//:probe.txt\"]\n";
+
+#[test]
+fn runtime_env_and_extra_deps_land_on_every_tree_holding_the_package() {
+    let tmp = fixture();
+    fixup(&tmp, "ms/fixups.toml", MS_ENV);
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    let (with, without): (Vec<_>, Vec<_>) = tree_rules(&buck)
+        .into_iter()
+        .partition(|r| r.contains("ms@2.1.2"));
+    assert!(!with.is_empty() && !without.is_empty());
+    for r in without {
+        assert!(
+            !r.contains("runtime_env") && !r.contains("extra_deps"),
+            "{r}"
+        );
+    }
+    for r in with {
+        assert!(
+            r.contains("    runtime_env = {\n        \"PUDU_FILE\": \"$(location //:probe.txt)\",\n        \"PUDU_PROBE\": \"a b'c\\\"d$e\",\n    },\n    extra_deps = [\n        \"//:probe.txt\",\n    ],\n"),
+            "{r}"
+        );
+    }
+}
+
+#[test]
+fn a_fixup_without_these_keys_adds_neither_attribute() {
+    let tmp = fixture();
+    fixup(&tmp, "ms/fixups.toml", "labels = [\"x\"]\n");
+    assert!(buckify(&tmp).status.success());
+    let buck = generated(&tmp, "BUCK");
+    assert!(!buck.contains("runtime_env") && !buck.contains("extra_deps"));
+}
+
+#[test]
+fn conflicting_env_fails_with_exit_3_naming_both_packages_and_writes_nothing() {
+    let tmp = fixture();
+    fixup(&tmp, "ms/fixups.toml", "runtime_env = { X = \"one\" }\n");
+    fixup(&tmp, "debug/fixups.toml", "runtime_env = { X = \"two\" }\n");
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3));
+    let err = stderr_of(&out);
+    for want in [
+        "importer `.`",
+        "platform `linux-x64-gnu`",
+        "platform `linux-x64-musl`",
+        "(production tree)",
+        "`X`",
+        "\"one\"",
+        "\"two\"",
+        "`debug@4.3.4`",
+        "`ms@2.1.2`",
+    ] {
+        assert!(err.contains(want), "missing {want}: {err}");
+    }
+    for f in FILES {
+        assert!(
+            !tmp.path().join("third-party/js").join(f).exists(),
+            "{f} written"
+        );
+    }
+}
+
+#[test]
+fn equal_env_in_two_packages_is_not_a_conflict() {
+    let tmp = fixture();
+    fixup(&tmp, "ms/fixups.toml", "runtime_env = { X = \"same\" }\n");
+    fixup(
+        &tmp,
+        "debug/fixups.toml",
+        "runtime_env = { X = \"same\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(generated(&tmp, "BUCK").contains("\"X\": \"same\""));
+}
+
+#[test]
+fn a_platform_varying_env_makes_the_trees_per_platform_targets() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "ms/fixups.toml",
+        "['cfg(target_env = \"musl\")']\nruntime_env = { LIBC = \"musl\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let buck = generated(&tmp, "BUCK");
+    assert!(rule(&buck, "root_node_modules--linux-x64-musl").contains("\"LIBC\": \"musl\""));
+    assert!(!rule(&buck, "root_node_modules--linux-x64-gnu").contains("LIBC"));
+    assert!(rule(&buck, "root_node_modules_prod--linux-x64-musl").contains("LIBC"));
+}
+
+// --- runtime_env value and name checks --------------------------------------
+
+#[test]
+fn a_macro_other_than_location_fails_with_exit_3_naming_file_variable_and_text() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "ms/fixups.toml",
+        "runtime_env = { WHO = \"$(whoami)\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    for want in [
+        "ms/fixups.toml",
+        "`WHO`",
+        "$(whoami)",
+        "$(location <label>)",
+    ] {
+        assert!(err.contains(want), "missing {want}: {err}");
+    }
+    assert!(!tmp.path().join("third-party/js/BUCK").exists());
+}
+
+#[test]
+fn runtime_env_cannot_set_path_or_the_reserved_root_text() {
+    let tmp = fixture();
+    fixup(
+        &tmp,
+        "ms/fixups.toml",
+        "runtime_env = { PATH = \"/x\", A = \"%PUDU_ROOT%/y\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    for want in ["cannot set `PATH`", "`%PUDU_ROOT%`", "reserved"] {
+        assert!(err.contains(want), "missing {want}: {err}");
+    }
+}
+
+#[test]
+fn a_conflict_on_one_platform_names_that_platform_only() {
+    // 07-local-fixup is configured for linux-x64-gnu and darwin-arm64.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/07-local-fixup");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+    // semver sets PUDU_PROBE_FILE on every platform; trace-mapping sets it
+    // differently on Linux only.
+    let f = tmp
+        .path()
+        .join("third-party/js/fixups/@jridgewell/trace-mapping/fixups.toml");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(
+        f,
+        "['cfg(target_os = \"linux\")']\nruntime_env = { PUDU_PROBE_FILE = \"other\" }\n",
+    )
+    .unwrap();
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    let lines: Vec<_> = err
+        .lines()
+        .filter(|l| l.contains("`runtime_env`"))
+        .collect();
+    assert!(!lines.is_empty(), "{err}");
+    for l in &lines {
+        assert!(l.contains("linux-x64-gnu"), "{l}");
+        assert!(!l.contains("darwin-arm64"), "{l}");
+    }
+    assert!(!err.contains("darwin-arm64"), "{err}");
 }

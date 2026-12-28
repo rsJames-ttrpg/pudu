@@ -545,8 +545,17 @@ impl Config {
             errors.push(ConfigError::BadWorkspacePackageTarget { name: name.clone() });
         }
 
-        if self.fixups.registry != FixupRegistry::None && self.fixups.registry_rev.is_none() {
-            warnings.push(ConfigWarning::UnpinnedFixupRegistry);
+        match (&self.fixups.registry, &self.fixups.registry_rev) {
+            (FixupRegistry::File(_), Some(_)) => {
+                errors.push(ConfigError::RegistryRevWithFileRegistry);
+            }
+            (FixupRegistry::File(_), None) => {
+                warnings.push(ConfigWarning::UnpinnedLocalFixupRegistry);
+            }
+            (FixupRegistry::Github { .. }, None) => {
+                warnings.push(ConfigWarning::UnpinnedFixupRegistry);
+            }
+            _ => {}
         }
 
         (errors, warnings)
@@ -689,7 +698,7 @@ pub(crate) fn third_party_dir_label(path: &Path) -> std::result::Result<String, 
 }
 
 /// A Buck target label: `cell//path:target` or `//path:target`.
-fn is_buck_label(s: &str) -> bool {
+pub(crate) fn is_buck_label(s: &str) -> bool {
     let Some((cell_and_path, target)) = s.rsplit_once(':') else {
         return false;
     };
@@ -1385,6 +1394,49 @@ registry_rev = "deadbeef"
                 ConfigWarning::UnpinnedFixupRegistry,
             ]
         );
+    }
+
+    #[test]
+    fn a_file_registry_warns_in_terms_of_a_local_directory() {
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n[fixups]\nregistry=\"file:///r\"\n",
+        );
+        let (errors, warnings) = c.validate(d.path());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.contains(&ConfigWarning::UnpinnedLocalFixupRegistry));
+        assert!(!warnings.contains(&ConfigWarning::UnpinnedFixupRegistry));
+        let w = ConfigWarning::UnpinnedLocalFixupRegistry;
+        let text = format!(
+            "{w} {:?}",
+            miette::Diagnostic::help(&w).map(|h| h.to_string())
+        );
+        assert!(!text.contains("registry_rev"), "{text}");
+        assert!(text.contains("local directory"), "{text}");
+    }
+
+    #[test]
+    fn registry_rev_with_a_file_registry_is_an_error() {
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n[fixups]\nregistry=\"file:///r\"\nregistry_rev=\"abc\"\n",
+        );
+        let (errors, warnings) = c.validate(d.path());
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ConfigError::RegistryRevWithFileRegistry)),
+            "{errors:?}"
+        );
+        assert!(!warnings.iter().any(|w| matches!(
+            w,
+            ConfigWarning::UnpinnedFixupRegistry | ConfigWarning::UnpinnedLocalFixupRegistry
+        )));
+        // A git registry takes a revision.
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n[fixups]\nregistry=\"github.com/o/r\"\nregistry_rev=\"abc\"\n",
+        );
+        assert!(c.validate(d.path()).0.is_empty());
     }
 
     // --- package_prefix ----------------------------------------------------

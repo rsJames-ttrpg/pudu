@@ -1,3 +1,8 @@
+# Any Node process with semver in its tree gets PUDU_PROBE_FILE, the path of
+# a file that extra_deps keeps built and present beside it.
+runtime_env = { PUDU_PROBE_FILE = "$(location //replacements:probe.txt)" }
+extra_deps = ["//replacements:probe.txt"]
+
 # Replaces semver's bin map: `.bin/semver` becomes `.bin/semver-fixup`.
 ['cfg(version = ">=7")']
 bin = { semver-fixup = "bin/semver.js" }

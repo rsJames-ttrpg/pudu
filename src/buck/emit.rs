@@ -56,7 +56,7 @@ impl TreeId {
     }
 
     /// How an error names this tree to the person who must fix it.
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         if self.prod {
             format!("importer `{}` (production tree)", self.importer)
         } else {
@@ -168,6 +168,9 @@ pub struct PackageEmit {
     pub labels: Vec<String>,
     /// The overlay directory, relative to the package's fixup directory.
     pub overlay: Option<String>,
+    /// The directory the overlay is relative to: the local `fixups/<name>` or
+    /// the snapshot's `community-fixups/<name>`.
+    pub overlay_layer: crate::fixup::Layer,
 }
 
 /// The emit overrides for the packages whose fixup sets any. Package-level
@@ -183,6 +186,7 @@ pub fn package_overrides<'a>(
                 visibility: (!f.visibility.is_empty()).then_some(f.visibility),
                 labels: f.labels,
                 overlay: f.overlay,
+                overlay_layer: f.overlay_layer.unwrap_or_default(),
             };
             (o != PackageEmit::default()).then(|| (key.clone(), o))
         })
@@ -190,14 +194,18 @@ pub fn package_overrides<'a>(
 }
 
 /// The overlay's path from the generated `BUCK`: the fixup directory is
-/// `fixups/<name>`, beside it.
-fn overlay_path(key: &str, overlay: &str) -> String {
+/// `fixups/<name>` or `community-fixups/<name>`, beside it.
+fn overlay_path(key: &str, layer: crate::fixup::Layer, overlay: &str) -> String {
     let name = SnapshotKey::parse(key).map_or_else(|_| key.to_string(), |k| k.name);
     let rel: Vec<&str> = overlay
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
         .collect();
-    format!("fixups/{name}/{}", rel.join("/"))
+    let dir = match layer {
+        crate::fixup::Layer::Community => crate::fixup::snapshot::DIR,
+        crate::fixup::Layer::Local => "fixups",
+    };
+    format!("{dir}/{name}/{}", rel.join("/"))
 }
 
 /// `render`, with each package's fixup overrides, keyed by package.
@@ -321,7 +329,7 @@ pub fn render_with(
             if let Some(dir) = &o.overlay {
                 out.push_str(&format!(
                     "    overlay = {},\n",
-                    starlark_string(&overlay_path(key, dir))
+                    starlark_string(&overlay_path(key, o.overlay_layer, dir))
                 ));
             }
         }
@@ -372,6 +380,11 @@ fn render_tree(
         .filter_map(|(dest, importer)| {
             Some((dest.as_str(), workspace_targets.get(importer)?.clone()))
         })
+        .chain(
+            tree.replaced_copies
+                .iter()
+                .map(|(dest, label)| (dest.as_str(), label.clone())),
+        )
         .collect();
     for (attr, dict) in [("copies", &copies), ("workspace_copies", &workspace_copies)] {
         if dict.is_empty() {
@@ -397,6 +410,24 @@ fn render_tree(
             ));
         }
         out.push_str("    },\n");
+    }
+    if !tree.runtime_env.is_empty() {
+        out.push_str("    runtime_env = {\n");
+        for (name, value) in &tree.runtime_env {
+            out.push_str(&format!(
+                "        {}: {},\n",
+                starlark_string(name),
+                starlark_string(value)
+            ));
+        }
+        out.push_str("    },\n");
+    }
+    if !tree.extra_deps.is_empty() {
+        out.push_str("    extra_deps = [\n");
+        for label in &tree.extra_deps {
+            out.push_str(&format!("        {},\n", starlark_string(label)));
+        }
+        out.push_str("    ],\n");
     }
     // A tree is consumed by a `node_binary` in the importer's own
     // package, which is outside `third_party_dir`, so the target cannot
@@ -531,6 +562,22 @@ mod tests {
         );
         assert!(
             out.contains("    overlay = \"fixups/@scope/ms/files\",\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_community_overlay_is_emitted_from_the_snapshot_directory() {
+        let out = with_overrides(
+            "@scope/ms@2.1.2",
+            PackageEmit {
+                overlay: Some("./files".into()),
+                overlay_layer: crate::fixup::Layer::Community,
+                ..PackageEmit::default()
+            },
+        );
+        assert!(
+            out.contains("    overlay = \"community-fixups/@scope/ms/files\",\n"),
             "{out}"
         );
     }
@@ -700,11 +747,11 @@ mod tests {
                 .iter()
                 .map(|(d, k)| (d.to_string(), k.to_string()))
                 .collect(),
-            workspace_copies: BTreeMap::new(),
             links: links
                 .iter()
                 .map(|(d, t)| (d.to_string(), t.to_string()))
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -1199,5 +1246,62 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    // --- runtime_env and extra_deps --------------------------------------
+
+    fn lp_table() -> BTreeMap<String, Entry> {
+        one("left-pad@1.3.0", entry("https://r/lp.tgz", "package", &[]))
+    }
+
+    fn render_trees(per_platform: BTreeMap<String, store::Tree>) -> String {
+        let trees = BTreeMap::from([(tid(".", false), per_platform)]);
+        render(&lp_table(), &trees, "third-party/js", &BTreeMap::new()).unwrap()
+    }
+
+    #[test]
+    fn a_tree_without_env_or_extra_deps_renders_neither_attribute() {
+        let out = render_trees(everywhere(left_pad()));
+        assert!(!out.contains("runtime_env"), "{out}");
+        assert!(!out.contains("extra_deps"), "{out}");
+    }
+
+    #[test]
+    fn runtime_env_and_extra_deps_are_emitted_sorted_on_the_tree() {
+        let mut t = left_pad();
+        t.runtime_env = BTreeMap::from([
+            ("B_VAR".to_string(), "$(location //t:f)".to_string()),
+            ("A_VAR".to_string(), "a b'c\"d$e".to_string()),
+        ]);
+        t.extra_deps = ["//t:z".to_string(), "//t:f".to_string()].into();
+        let out = render_trees(everywhere(t));
+        assert!(
+            out.contains(
+                "    runtime_env = {\n        \"A_VAR\": \"a b'c\\\"d$e\",\n        \
+                 \"B_VAR\": \"$(location //t:f)\",\n    },\n    \
+                 extra_deps = [\n        \"//t:f\",\n        \"//t:z\",\n    ],\n    \
+                 visibility"
+            ),
+            "{out}"
+        );
+    }
+
+    /// Two platforms whose trees differ only in `runtime_env` get one target
+    /// each, as trees that differ in contents do.
+    #[test]
+    fn trees_differing_only_in_env_are_distinct_targets() {
+        let mut a = left_pad();
+        a.runtime_env = BTreeMap::from([("X".to_string(), "1".to_string())]);
+        let b = left_pad();
+        let out = render_trees(on([("linux-x64-gnu", a), ("darwin-arm64", b)]));
+        assert!(
+            out.contains("name = \"root_node_modules--darwin-arm64\""),
+            "{out}"
+        );
+        assert!(
+            out.contains("name = \"root_node_modules--linux-x64-gnu\""),
+            "{out}"
+        );
+        assert_eq!(out.matches("runtime_env").count(), 1, "{out}");
     }
 }

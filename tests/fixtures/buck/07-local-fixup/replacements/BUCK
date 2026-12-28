@@ -1,0 +1,18 @@
+# The directory that stands in for @jridgewell/resolve-uri (see its fixup):
+# a genrule whose default output is the package root, with package.json at
+# its top. Its index.js carries a marker the registry package does not have.
+genrule(
+    name = "resolve-uri",
+    srcs = ["resolve-uri/package.json", "resolve-uri/index.js"],
+    out = "resolve-uri",
+    cmd = "mkdir -p $OUT && cp $SRCDIR/resolve-uri/package.json $SRCDIR/resolve-uri/index.js $OUT/",
+    visibility = ["PUBLIC"],
+)
+
+# A file the app reads at run time, located by semver's `runtime_env` and kept
+# available by its `extra_deps`.
+export_file(
+    name = "probe.txt",
+    src = "probe.txt",
+    visibility = ["PUBLIC"],
+)

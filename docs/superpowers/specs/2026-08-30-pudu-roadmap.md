@@ -229,7 +229,7 @@ S5.6 was split into six pieces, each with its own spec and pull request, and all
 **Exit criteria:**
 - `09-install-script-error` asserts the S6 design's error message byte for byte (every unlisted package and the `allow` line to paste; see [the S6 design](./2026-12-27-pudu-s6-script-gate-design.md)).
 - A package on the `[scripts] allow` list emits normally with its script ignored, and the fact is reported at `-v`.
-- The error prints the `allow` line to paste; it names `pudu fixups show <pkg>` once S7b adds a field that settles a script (the command itself exists from S7a).
+- The error prints the `allow` line to paste; it names `replace_with` and `pudu fixups show <pkg>` (done in S7b).
 
 **Demo:** A fixture depending on a script-declaring package fails with the S6 design's message ([design](./2026-12-27-pudu-s6-script-gate-design.md)), which lists every unlisted package and the `allow` line to paste; adding it to `allow` makes the build pass.
 
@@ -260,9 +260,11 @@ Split into two sub-stages. S7a builds the machinery and the fields whose meaning
 
 #### S7b — Local fixups, second part
 
-**Status:** planned.
+**Status:** done ([spec](./2026-12-28-pudu-s7b-fixup-targets-design.md), [plan](../plans/2026-12-28-pudu-s7b-fixup-targets.md)). S7 is complete.
 
-**Scope:** `extra_deps`, `replace_deps` and `runtime_env`, once their owner in the store layout is decided. Naming `pudu fixups show <pkg>` in the lifecycle-script error, since `replace_deps` is what settles a script package.
+**Scope:** `replace_with`, `runtime_env` and `extra_deps`. The design's `replace_deps` (a replacement set on each dependent) became the package-level `replace_with`, because a pnpm-style store shares one copy of a package among its dependents; `replace_deps` is an error that names `replace_with`. A replaced package is placed in trees from a Buck label as a workspace package is; `runtime_env` and `extra_deps` travel with the tree through a provider that `node_binary`, `node_test` and `node_run` read. The lifecycle-script error names `replace_with` and `pudu fixups show <pkg>`.
+
+**Exit criteria:** `07-local-fixup` replaces a package with a directory target, locates an `extra_deps` file through `runtime_env`, and CI checks the app's output, a `node_run` step, `packages.toml` and `pudu fixups show` under the pinned buck2.
 
 ---
 
@@ -272,13 +274,15 @@ Split into two sub-stages, following muntjac's S7a/S7b precedent — layering is
 
 #### S8a — Community layering (no-network modes)
 
-**Scope:** `RegistryConfig` enum (`None`/`FileUrl`/`Git`). Community ⊕ local layering. `replace_community` escape hatch. `allow_local_overrides = false`.
+**Status:** done ([spec](./2026-12-28-pudu-s8a-community-layering-design.md), [plan](../plans/2026-12-28-pudu-s8a-community-layering.md)).
 
-**Exit criteria:** `08-community-fixup` snapshot-tests the layering algorithm; `replace_community` drops the community layer; `pudu fixups show` prints labeled community and local blocks.
+**Scope:** `RegistryConfig` enum (`None`/`FileUrl`/`Git`). Community ⊕ local layering. `replace_community` escape hatch. `allow_local_overrides = false`. Design choice: `pudu vendor` snapshots the applicable community fixups into `<third_party_dir>/community-fixups/`, committed, and `buckify` reads only the repository. A community overlay is then an ordinary Buck source, CI needs no registry, and a registry update is a reviewable diff. A git registry is exit 4 (S8b).
+
+**Exit criteria:** `08-community-fixup` builds and runs the layering under the pinned buck2 (a community-only package, both layers, `replace_community`), `vendor --check` and `buckify --check` pass without the registry, and `pudu fixups show` prints labeled community and local blocks. A test re-vendors the fixture's own registry and compares the committed snapshot.
 
 #### S8b — Git fetch, cache, and the seed repo
 
-**Scope:** `gix` dependency. `~/.cache/pudu/fixups/<sha>/` content-addressed cache. `pudu fixups update` with structured diff. `--no-network` integration test. New `pudu-fixups` repo seeded with the platform-quirky tier (sharp, prisma, `@swc/core`, better-sqlite3, canvas), README, CONTRIBUTING, MIT LICENSE, schema-only CI.
+**Scope:** `gix` dependency. `~/.cache/pudu/fixups/<sha>/` content-addressed cache, a fetch cache only: since S8a, `vendor` copies what a build needs into the repository, so `buckify` never reads the cache. `pudu fixups update` with structured diff, which bumps the pin (`registry_rev`) and re-vendors the snapshot. `--no-network` integration test. New `pudu-fixups` repo seeded with the platform-quirky tier (sharp, prisma, `@swc/core`, better-sqlite3, canvas), README, CONTRIBUTING, MIT LICENSE, schema-only CI.
 
 **Exit criteria:** `pudu fixups update` fetches, caches by sha, prints a diff, and bumps the pin; `--no-network` errors on cache miss; the seed repo is public with CI green and tagged `seed-v0.1.0`.
 
@@ -344,7 +348,7 @@ Deferred deliberately; sequenced after real-world feedback.
               S7a (local fixups)
                            │
                            ▼
-              S7b (extra_deps, ...)
+              S7b (replace_with, runtime_env, extra_deps)
                            │
                            ▼
               S8a (community layering)
@@ -385,7 +389,9 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S5.6f | [2026-12-27-pudu-s5.6f-cleanup-design.md](./2026-12-27-pudu-s5.6f-cleanup-design.md) | [2026-12-27-pudu-s5.6f-cleanup.md](../plans/2026-12-27-pudu-s5.6f-cleanup.md) | ✅ done (sixth of six S5.6 pieces) |
 | S6 | [2026-12-27-pudu-s6-script-gate-design.md](./2026-12-27-pudu-s6-script-gate-design.md) | [2026-12-27-pudu-s6-script-gate.md](../plans/2026-12-27-pudu-s6-script-gate.md) | ✅ done |
 | S7a | [2026-12-27-pudu-s7a-local-fixups-design.md](./2026-12-27-pudu-s7a-local-fixups-design.md) | [2026-12-27-pudu-s7a-local-fixups.md](../plans/2026-12-27-pudu-s7a-local-fixups.md) | ✅ done |
-| S7b–S9 | (not yet written) | (not yet written) | ⬜ planned |
+| S7b | [2026-12-28-pudu-s7b-fixup-targets-design.md](./2026-12-28-pudu-s7b-fixup-targets-design.md) | [2026-12-28-pudu-s7b-fixup-targets.md](../plans/2026-12-28-pudu-s7b-fixup-targets.md) | ✅ done (S7 complete) |
+| S8a | [2026-12-28-pudu-s8a-community-layering-design.md](./2026-12-28-pudu-s8a-community-layering-design.md) | [2026-12-28-pudu-s8a-community-layering.md](../plans/2026-12-28-pudu-s8a-community-layering.md) | ✅ done |
+| S8b–S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
 

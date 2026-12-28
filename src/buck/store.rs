@@ -21,6 +21,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::fixup::load::Replacement;
 use crate::lock::graph::{EdgeKind, Graph, Node, RootKind};
 use crate::lock::snapshot_key::target_name;
 use crate::packages::Entry;
@@ -37,8 +38,21 @@ pub struct Tree {
     /// placed there. Its files come from that importer's Buck target, not
     /// from the package table, so it is never also in `copies`.
     pub workspace_copies: BTreeMap<String, String>,
+    /// Destination path in the tree → Buck label of a package a fixup's
+    /// `replace_with` supplies. An ordinary lockfile node at its ordinary
+    /// store path, so never also in `copies`; rendered with the workspace
+    /// copies, as the same kind of dependency.
+    pub replaced_copies: BTreeMap<String, String>,
     /// Destination path in the tree → relative symlink target.
     pub links: BTreeMap<String, String>,
+    /// The `<name>@<version>` of every npm package placed here, copied or
+    /// replaced; the packages whose fixups' `runtime_env` and `extra_deps`
+    /// travel with the tree. Workspace packages are not here.
+    pub packages: BTreeSet<String>,
+    /// Variables the packages here need wherever Node runs with the tree.
+    pub runtime_env: BTreeMap<String, String>,
+    /// Buck labels that must be present wherever Node runs with the tree.
+    pub extra_deps: BTreeSet<String>,
 }
 
 /// `n` levels of `../`, or the empty string for zero.
@@ -64,17 +78,20 @@ fn store_path(key: &str, dir: &str) -> String {
 /// The package table is keyed `<name>@<version>`, not by snapshot key, so a
 /// peer-suffixed instance looks its bins up by its package's key. A
 /// workspace package has no row there; its bins come from its manifest, and
-/// one with no manifest has none.
+/// one with no manifest has none. A replaced package has no row either: its
+/// bins are its fixup's.
 fn bins_of<'a>(
     entries: &'a BTreeMap<String, Entry>,
-    manifests: &'a BTreeMap<String, Manifest>,
+    spec: &TreeSpec<'a>,
     node: &Node,
 ) -> impl Iterator<Item = (&'a String, &'a String)> {
+    let package = format!("{}@{}", node.name, node.version);
     let bins = match &node.workspace {
-        Some(importer) => manifests.get(importer).map(|m| &m.bin),
-        None => entries
-            .get(&format!("{}@{}", node.name, node.version))
-            .map(|e| &e.bin),
+        Some(importer) => spec.manifests.get(importer).map(|m| &m.bin),
+        None => match spec.replaced.get(&package) {
+            Some(r) => Some(&r.bin),
+            None => entries.get(&package).map(|e| &e.bin),
+        },
     };
     bins.into_iter().flatten()
 }
@@ -306,6 +323,8 @@ pub struct TreeSpec<'a> {
     /// Importer key → its `package.json`, for each workspace package a tree
     /// may place. A workspace package's bins come from here.
     pub manifests: &'a BTreeMap<String, Manifest>,
+    /// `<name>@<version>` → what supplies a package a fixup replaces.
+    pub replaced: &'a BTreeMap<String, Replacement>,
 }
 
 /// A node's installed children in pnpm's order: production edges, then
@@ -499,11 +518,16 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
             continue;
         };
         let dest = store_path(key, &node.name);
+        let package = format!("{}@{}", node.name, node.version);
         match &node.workspace {
             Some(importer) => tree.workspace_copies.insert(dest, importer.clone()),
-            None => tree
-                .copies
-                .insert(dest, format!("{}@{}", node.name, node.version)),
+            None => {
+                tree.packages.insert(package.clone());
+                match spec.replaced.get(&package) {
+                    Some(r) => tree.replaced_copies.insert(dest, r.label.clone()),
+                    None => tree.copies.insert(dest, package),
+                }
+            }
         };
 
         for edge in node.edges.iter().filter(|e| follows(spec.kinds, e.kind)) {
@@ -540,7 +564,7 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
             // A package's dependencies' bins are visible to it, at
             // `.pnpm/<tn(k)>/node_modules/.bin/`. Three levels below
             // `.pnpm/`: `<tn>`, `node_modules`, `.bin`.
-            for (bin_name, bin_path) in bins_of(entries, spec.manifests, target) {
+            for (bin_name, bin_path) in bins_of(entries, spec, target) {
                 link_bin(
                     &mut tree,
                     &mut claims,
@@ -580,7 +604,7 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
 
         // A direct dependency's bins go in the importer's own `.bin/`, one
         // level below the tree root.
-        for (bin_name, bin_path) in bins_of(entries, spec.manifests, node) {
+        for (bin_name, bin_path) in bins_of(entries, spec, node) {
             link_bin(
                 &mut tree,
                 &mut claims,
@@ -656,7 +680,7 @@ fn hoist_into<'g>(
         );
 
         // `.pnpm/node_modules/.bin/` is two levels below `.pnpm/`.
-        for (bin_name, bin_path) in bins_of(entries, spec.manifests, node) {
+        for (bin_name, bin_path) in bins_of(entries, spec, node) {
             link_bin(
                 tree,
                 claims,
@@ -776,6 +800,7 @@ snapshots:
                 kinds: ALL_KINDS,
                 hoist: false,
                 manifests: &BTreeMap::new(),
+                replaced: &BTreeMap::new(),
             },
         )
     }
@@ -795,6 +820,7 @@ snapshots:
                 kinds: ALL_KINDS,
                 hoist: true,
                 manifests: &BTreeMap::new(),
+                replaced: &BTreeMap::new(),
             },
         )
     }
@@ -814,9 +840,90 @@ snapshots:
                 kinds: ALL_KINDS,
                 hoist: true,
                 manifests: &BTreeMap::new(),
+                replaced: &BTreeMap::new(),
             },
             &omit,
         )
+    }
+
+    /// `a -> b -> c`, `a` the importer's root, with `b` replaced.
+    fn replaced_tree(bin: &[(&str, &str)]) -> Tree {
+        let graph = graph_of(
+            &[("a", "1.0.0")],
+            &[
+                ("a@1.0.0", &[("b", "1.0.0")]),
+                ("b@1.0.0", &[("c", "1.0.0")]),
+                ("c@1.0.0", &[]),
+            ],
+        );
+        let replaced = BTreeMap::from([(
+            "b@1.0.0".to_string(),
+            Replacement {
+                label: "//third-party/local:b".to_string(),
+                bin: bin
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            },
+        )]);
+        build(
+            &graph,
+            &entries(&[("a@1.0.0", "a", "a.js")]),
+            &TreeSpec {
+                importer: ".",
+                nodes: &all_nodes(&graph),
+                kinds: ALL_KINDS,
+                hoist: true,
+                manifests: &BTreeMap::new(),
+                replaced: &replaced,
+            },
+        )
+    }
+
+    #[test]
+    fn a_replaced_package_is_placed_from_its_label_at_its_store_path() {
+        let t = replaced_tree(&[]);
+        let store = ".pnpm/b@1.0.0/node_modules/b";
+        assert!(!t.copies.contains_key(store), "{:?}", t.copies);
+        assert_eq!(
+            t.replaced_copies.get(store),
+            Some(&"//third-party/local:b".to_string())
+        );
+        assert!(t.workspace_copies.is_empty());
+        assert!(t.copies.contains_key(".pnpm/a@1.0.0/node_modules/a"));
+        assert!(t.copies.contains_key(".pnpm/c@1.0.0/node_modules/c"));
+    }
+
+    #[test]
+    fn a_replaced_package_keeps_its_dependency_links() {
+        let t = replaced_tree(&[]);
+        assert_eq!(
+            t.links.get(".pnpm/b@1.0.0/node_modules/c"),
+            Some(&"../../c@1.0.0/node_modules/c".to_string())
+        );
+        assert_eq!(
+            t.links.get(".pnpm/a@1.0.0/node_modules/b"),
+            Some(&"../../b@1.0.0/node_modules/b".to_string())
+        );
+    }
+
+    #[test]
+    fn a_replaced_package_has_bins_only_from_its_fixup() {
+        let none = replaced_tree(&[]);
+        assert!(
+            !none.links.keys().any(|k| k.contains(".bin/b")),
+            "{:?}",
+            none.links
+        );
+        let t = replaced_tree(&[("b", "bin/b.js")]);
+        assert_eq!(
+            t.links.get(".pnpm/a@1.0.0/node_modules/.bin/b"),
+            Some(&"../../../b@1.0.0/node_modules/b/bin/b.js".to_string())
+        );
+        assert_eq!(
+            t.links.get(".pnpm/node_modules/.bin/b"),
+            Some(&"../../b@1.0.0/node_modules/b/bin/b.js".to_string())
+        );
     }
 
     /// `omit_deps`: a dependency reachable only through the omitted edge is
@@ -891,6 +998,7 @@ snapshots:
             kinds: ALL_KINDS,
             hoist: true,
             manifests: &BTreeMap::new(),
+            replaced: &BTreeMap::new(),
         };
         let e = entries(&[("ms@2.1.2", "ms", "bin/ms.js")]);
         assert_eq!(
@@ -915,6 +1023,7 @@ snapshots:
             kinds: ALL_KINDS,
             hoist: true,
             manifests: &BTreeMap::new(),
+            replaced: &BTreeMap::new(),
         };
         let before = build(&graph, &entries(&[("b@1.0.0", "old", "bin/old.js")]), &spec);
         let after = build(&graph, &entries(&[("b@1.0.0", "new", "bin/new.js")]), &spec);
@@ -1893,6 +2002,7 @@ snapshots:
                 kinds: ALL_KINDS,
                 hoist: false,
                 manifests,
+                replaced: &BTreeMap::new(),
             },
         )
     }
@@ -2011,6 +2121,7 @@ snapshots:
                 kinds,
                 hoist,
                 manifests: &BTreeMap::new(),
+                replaced: &BTreeMap::new(),
             },
         )
     }

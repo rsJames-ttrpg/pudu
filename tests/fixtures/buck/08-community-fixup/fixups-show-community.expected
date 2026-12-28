@@ -1,0 +1,8 @@
+# community: third-party/js/community-fixups/isarray/fixups.toml
+# A community fixup alone: the overlay adds a marker module the app prints.
+overlay = "overlay"
+labels = ["pudu:community-fixture"]
+
+# isarray@2.0.5
+overlay = "overlay"
+labels = ["pudu:community-fixture"]

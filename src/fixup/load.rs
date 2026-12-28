@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::schema::{Fields, FixupFile};
-use crate::config::{Config, Platform, is_visibility_pattern};
+use super::schema::{Fields, FixupFile, Layer, community_problems};
+use crate::config::{Config, Platform, is_buck_label, is_visibility_pattern};
 use crate::error::{FixupError, FixupWarning};
 use crate::lock::Graph;
 use crate::lock::snapshot_key::SnapshotKey;
@@ -15,22 +15,121 @@ use crate::packages::Entry;
 #[derive(Debug, Clone)]
 struct Loaded {
     dir: PathBuf,
+    /// `dir/fixups.toml`.
+    path: PathBuf,
     file: FixupFile,
 }
 
-/// Every fixup file under `<third_party_dir>/fixups/`, keyed by package name.
+/// A package a fixup's `replace_with` supplies from a Buck target: the label,
+/// and the fixup's `bin` map (the target's `package.json` is never read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacement {
+    pub label: String,
+    pub bin: BTreeMap<String, String>,
+}
+
+/// What the packages placed in one tree on one platform ask of the processes
+/// that run Node with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeRuntime {
+    /// The merged `runtime_env`.
+    pub env: BTreeMap<String, String>,
+    /// The union of `extra_deps`, sorted.
+    pub extra_deps: BTreeSet<String>,
+    /// Two packages giving one variable different values.
+    pub conflicts: Vec<EnvConflict>,
+}
+
+/// A variable two packages in one tree give different values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvConflict {
+    pub name: String,
+    pub first_package: String,
+    pub first_value: String,
+    pub second_package: String,
+    pub second_value: String,
+}
+
+/// Every fixup file under `<third_party_dir>/fixups/` and
+/// `<third_party_dir>/community-fixups/`, keyed by package name.
 #[derive(Debug, Clone, Default)]
 pub struct FixupSet {
-    files: BTreeMap<String, Loaded>,
+    files: BTreeMap<String, Package>,
     /// Snapshot keys of workspace packages, which no fixup applies to.
     workspace_keys: BTreeSet<String>,
 }
 
+/// One package's fixup in each layer.
+#[derive(Debug, Clone, Default)]
+struct Package {
+    community: Option<Loaded>,
+    local: Option<Loaded>,
+}
+
+impl Package {
+    /// A local `replace_community = true` over an existing community fixup.
+    fn community_replaced(&self) -> bool {
+        self.community.is_some()
+            && self
+                .local
+                .as_ref()
+                .is_some_and(|l| l.file.replace_community)
+    }
+
+    /// The layers in force, community first.
+    fn active(&self) -> impl Iterator<Item = (Layer, &Loaded)> {
+        let community = if self.community_replaced() {
+            None
+        } else {
+            self.community.as_ref()
+        };
+        community
+            .map(|l| (Layer::Community, l))
+            .into_iter()
+            .chain(self.local.as_ref().map(|l| (Layer::Local, l)))
+    }
+
+    fn effective(&self, version: &str, platform: Option<&Platform>) -> Fields {
+        let mut out = Fields::default();
+        for (layer, loaded) in self.active() {
+            let fields = loaded.file.effective(version, platform);
+            out.merge(&fields);
+            if fields.overlay.is_some() {
+                out.overlay_layer = Some(layer);
+            }
+        }
+        out
+    }
+}
+
+/// Where the community layer is read from, and where it is said to be in
+/// diagnostics. They differ while `pudu vendor` reads a staged copy that is
+/// about to be renamed to `shown`.
+#[derive(Debug, Clone, Copy)]
+pub struct CommunityDir<'a> {
+    pub read: &'a Path,
+    pub shown: &'a Path,
+}
+
+impl<'a> CommunityDir<'a> {
+    /// A directory read and named at the same place.
+    pub fn at(dir: &'a Path) -> Self {
+        CommunityDir {
+            read: dir,
+            shown: dir,
+        }
+    }
+}
+
 impl FixupSet {
-    /// Read and validate every fixup file. Every problem found is returned,
-    /// not just the first.
+    /// Read and validate every fixup file: the local ones under
+    /// `third_party_dir/fixups`, and, when `community_dir` is given, the
+    /// snapshot there (`<package>/fixups.toml`; `snapshot.toml` and anything
+    /// else at its top level is not a package and is ignored). Every problem
+    /// found is returned, not just the first.
     pub fn load(
         third_party_dir: &Path,
+        community_dir: Option<CommunityDir<'_>>,
         config: &Config,
         graph: &Graph,
     ) -> Result<(FixupSet, Vec<FixupWarning>), Vec<FixupError>> {
@@ -46,58 +145,33 @@ impl FixupSet {
             .map(|(k, _)| k.clone())
             .collect();
 
-        for (name, dir) in package_dirs(&root, &mut errors, &mut warnings) {
-            let path = dir.join("fixups.toml");
-            let text = match std::fs::read_to_string(&path) {
-                Ok(t) => t,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    warnings.push(FixupWarning::MissingFixupFile { dir });
-                    continue;
-                }
-                Err(source) => {
-                    errors.push(FixupError::Unreadable { path, source });
-                    continue;
-                }
-            };
-            let file = match FixupFile::parse(&text) {
-                Ok(f) => f,
-                Err(problems) => {
-                    errors.extend(
-                        problems
-                            .into_iter()
-                            .map(|p| FixupError::from_problem(path.clone(), p)),
-                    );
-                    continue;
-                }
-            };
-            validate(&path, &dir, &file, config, &mut errors);
-
-            let versions: Vec<&crate::lock::graph::Node> = graph
-                .nodes
-                .values()
-                .filter(|n| n.name == name && n.workspace.is_none())
-                .collect();
-            if versions.is_empty() {
-                warnings.push(FixupWarning::UnusedFixup {
-                    path: path.clone(),
-                    package: name.clone(),
-                });
-            } else {
-                for dep in all_fields(&file).flat_map(|f| &f.omit_deps) {
-                    let has_edge = versions
-                        .iter()
-                        .any(|n| n.edges.iter().any(|e| e.link_name == *dep));
-                    let warning = FixupWarning::OmittedDependencyAbsent {
-                        path: path.clone(),
-                        package: name.clone(),
-                        dependency: dep.clone(),
-                    };
-                    if !has_edge && !warnings.contains(&warning) {
-                        warnings.push(warning);
-                    }
-                }
+        if let Some(community_dir) = community_dir {
+            for (name, loaded) in read_layer(
+                community_dir.read,
+                community_dir.shown,
+                Layer::Community,
+                config,
+                graph,
+                &mut errors,
+                &mut warnings,
+            ) {
+                set.files.entry(name).or_default().community = Some(loaded);
             }
-            set.files.insert(name, Loaded { dir, file });
+        }
+        for (name, loaded) in read_layer(
+            &root,
+            &root,
+            Layer::Local,
+            config,
+            graph,
+            &mut errors,
+            &mut warnings,
+        ) {
+            set.files.entry(name).or_default().local = Some(loaded);
+        }
+
+        for (name, package) in &set.files {
+            check_layers(name, package, config, graph, &mut errors, &mut warnings);
         }
 
         if errors.is_empty() {
@@ -107,8 +181,56 @@ impl FixupSet {
         }
     }
 
+    /// `name`'s community file, its local file, and whether the local one
+    /// drops the community one with `replace_community`.
+    pub fn layers(&self, name: &str) -> (Option<&Path>, Option<&Path>, bool) {
+        match self.files.get(name) {
+            Some(p) => (
+                p.community.as_ref().map(|l| l.path.as_path()),
+                p.local.as_ref().map(|l| l.path.as_path()),
+                p.community_replaced(),
+            ),
+            None => (None, None, false),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
+    }
+
+    /// The `replace_with` label in force for this snapshot key's version;
+    /// `None` for a workspace package or one without the key.
+    pub fn replaced(&self, snapshot_key: &str) -> Option<&str> {
+        if self.workspace_keys.contains(snapshot_key) {
+            return None;
+        }
+        let key = SnapshotKey::parse(snapshot_key).ok()?;
+        self.files
+            .get(&key.name)?
+            .active()
+            .filter_map(|(_, l)| l.file.replace_with(&key.version))
+            .last()
+    }
+
+    /// Each replaced package, keyed `<name>@<version>` as the package table
+    /// is (peer instances share one).
+    pub fn replacements(&self, graph: &Graph) -> BTreeMap<String, Replacement> {
+        let mut out = BTreeMap::new();
+        if self.is_empty() {
+            return out;
+        }
+        for (key, node) in &graph.nodes {
+            if let Some(label) = self.replaced(key) {
+                out.insert(
+                    format!("{}@{}", node.name, node.version),
+                    Replacement {
+                        label: label.to_string(),
+                        bin: self.effective(key, None).bin.unwrap_or_default(),
+                    },
+                );
+            }
+        }
+        out
     }
 
     /// The merged fixup for one snapshot key on one platform. A package with
@@ -124,9 +246,46 @@ impl FixupSet {
             return Fields::default();
         };
         match self.files.get(&key.name) {
-            Some(l) => l.file.effective(&key.version, platform.map(|(_, p)| p)),
+            Some(p) => p.effective(&key.version, platform.map(|(_, p)| p)),
             None => Fields::default(),
         }
+    }
+
+    /// The `runtime_env` and `extra_deps` of `packages` (each `<name>@<version>`,
+    /// in order), as they apply on one platform.
+    pub fn tree_runtime(
+        &self,
+        packages: &BTreeSet<String>,
+        platform_name: &str,
+        platform: &Platform,
+    ) -> TreeRuntime {
+        let mut out = TreeRuntime::default();
+        if self.is_empty() {
+            return out;
+        }
+        // The package that first gave each variable its value.
+        let mut owner: BTreeMap<String, String> = BTreeMap::new();
+        for package in packages {
+            let fields = self.effective(package, Some((platform_name, platform)));
+            out.extra_deps.extend(fields.extra_deps);
+            for (name, value) in fields.runtime_env.unwrap_or_default() {
+                match out.env.get(&name) {
+                    Some(have) if *have != value => out.conflicts.push(EnvConflict {
+                        first_package: owner[&name].clone(),
+                        first_value: have.clone(),
+                        second_package: package.clone(),
+                        second_value: value,
+                        name,
+                    }),
+                    Some(_) => {}
+                    None => {
+                        owner.insert(name.clone(), package.clone());
+                        out.env.insert(name, value);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Whether a fixup removes this package from `platform_name`.
@@ -137,9 +296,14 @@ impl FixupSet {
             .any(|p| p == platform_name)
     }
 
-    /// The directory holding `name`'s `fixups.toml`.
+    /// The directory holding `name`'s `fixups.toml`: the local one, else the
+    /// community one.
     pub fn fixup_dir(&self, name: &str) -> Option<&Path> {
-        self.files.get(name).map(|l| l.dir.as_path())
+        let p = self.files.get(name)?;
+        p.local
+            .as_ref()
+            .or(p.community.as_ref())
+            .map(|l| l.dir.as_path())
     }
 
     /// `(dependent snapshot key, link name)` for each sibling link a fixup's
@@ -202,7 +366,7 @@ impl FixupSet {
 /// `fixups/@scope/<name>/`, in name order. A problem reading a directory is an
 /// error; a stray `fixups.toml` or a package directory without one is a
 /// warning; other files and dot-names are skipped.
-fn package_dirs(
+pub(crate) fn package_dirs(
     root: &Path,
     errors: &mut Vec<FixupError>,
     warnings: &mut Vec<FixupWarning>,
@@ -285,7 +449,7 @@ fn package_dirs(
     out
 }
 
-fn all_fields(file: &FixupFile) -> impl Iterator<Item = &Fields> {
+pub(crate) fn all_fields(file: &FixupFile) -> impl Iterator<Item = &Fields> {
     std::iter::once(&file.top).chain(file.sections.iter().map(|(_, f)| f))
 }
 
@@ -299,6 +463,7 @@ fn validate(
 ) {
     let mut bad_platforms: Vec<&str> = Vec::new();
     let mut bad_visibility: Vec<&str> = Vec::new();
+    let mut bad_labels: Vec<(&str, &str)> = Vec::new();
     for f in all_fields(file) {
         for p in &f.exclude_platforms {
             if !config.platforms.contains_key(p) && !bad_platforms.contains(&p.as_str()) {
@@ -324,6 +489,21 @@ fn validate(
                 });
             }
         }
+        for (key, entries) in [
+            ("replace_with", f.replace_with.as_slice()),
+            ("extra_deps", f.extra_deps.as_slice()),
+        ] {
+            for e in entries {
+                if !is_buck_label(e) && !bad_labels.contains(&(key, e.as_str())) {
+                    bad_labels.push((key, e.as_str()));
+                    errors.push(FixupError::BadLabel {
+                        path: path.to_path_buf(),
+                        key: key.to_string(),
+                        entry: e.clone(),
+                    });
+                }
+            }
+        }
         if let Some(overlay) = &f.overlay
             && let Err(reason) = check_overlay(dir, overlay)
         {
@@ -336,9 +516,200 @@ fn validate(
     }
 }
 
+/// Read one layer's package directories: parse, then check what needs
+/// `pudu.toml` or the disk. A community file also may not hold what a snapshot
+/// cannot (`community_problems`). The community directory's stray entries are
+/// not reported here; `staleness` does that.
+fn read_layer(
+    root: &Path,
+    shown_root: &Path,
+    layer: Layer,
+    config: &Config,
+    graph: &Graph,
+    errors: &mut Vec<FixupError>,
+    warnings: &mut Vec<FixupWarning>,
+) -> Vec<(String, Loaded)> {
+    let mut dir_warnings = Vec::new();
+    let dirs = package_dirs(root, errors, &mut dir_warnings);
+    if layer == Layer::Local {
+        warnings.extend(dir_warnings);
+    }
+    let mut out = Vec::new();
+    for (name, read_dir) in dirs {
+        // Diagnostics and the kept paths name `shown_root`; only the reads
+        // below go to `root`.
+        let dir = match read_dir.strip_prefix(root) {
+            Ok(rel) => shown_root.join(rel),
+            Err(_) => read_dir.clone(),
+        };
+        let path = dir.join("fixups.toml");
+        let text = match std::fs::read_to_string(read_dir.join("fixups.toml")) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if layer == Layer::Local {
+                    warnings.push(FixupWarning::MissingFixupFile { dir });
+                }
+                continue;
+            }
+            Err(source) => {
+                errors.push(FixupError::Unreadable { path, source });
+                continue;
+            }
+        };
+        let file = match FixupFile::parse(&text) {
+            Ok(f) => f,
+            Err(problems) => {
+                errors.extend(
+                    problems
+                        .into_iter()
+                        .map(|p| FixupError::from_problem(path.clone(), p)),
+                );
+                continue;
+            }
+        };
+        if layer == Layer::Community {
+            errors.extend(
+                community_problems(&file)
+                    .into_iter()
+                    .map(|p| FixupError::from_problem(path.clone(), p)),
+            );
+        }
+        validate(&path, &read_dir, &file, config, errors);
+
+        let versions: Vec<&crate::lock::graph::Node> = graph
+            .nodes
+            .values()
+            .filter(|n| n.name == name && n.workspace.is_none())
+            .collect();
+        if versions.is_empty() {
+            // A snapshot holds only lockfile packages; staleness says if not.
+            if layer == Layer::Local {
+                warnings.push(FixupWarning::UnusedFixup {
+                    path: path.clone(),
+                    package: name.clone(),
+                });
+            }
+        } else {
+            for dep in all_fields(&file).flat_map(|f| &f.omit_deps) {
+                let has_edge = versions
+                    .iter()
+                    .any(|n| n.edges.iter().any(|e| e.link_name == *dep));
+                let (path, package, dependency) = (path.clone(), name.clone(), dep.clone());
+                let warning = match layer {
+                    Layer::Local => FixupWarning::OmittedDependencyAbsent {
+                        path,
+                        package,
+                        dependency,
+                    },
+                    Layer::Community => FixupWarning::CommunityOmittedDependencyAbsent {
+                        path,
+                        package,
+                        dependency,
+                    },
+                };
+                if !has_edge && !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+        }
+        out.push((name, Loaded { dir, path, file }));
+    }
+    out
+}
+
+/// What needs both layers: `allow_local_overrides`, a `replace_community` with
+/// nothing to replace, and the `replace_with` conflicts of the merged result.
+fn check_layers(
+    name: &str,
+    package: &Package,
+    config: &Config,
+    graph: &Graph,
+    errors: &mut Vec<FixupError>,
+    warnings: &mut Vec<FixupWarning>,
+) {
+    if let Some(local) = &package.local {
+        match &package.community {
+            Some(community) if !config.fixups.allow_local_overrides => {
+                errors.push(FixupError::LocalOverrideForbidden {
+                    path: local.path.clone(),
+                    community: community.path.clone(),
+                    package: name.to_string(),
+                });
+            }
+            None if local.file.replace_community => {
+                warnings.push(FixupWarning::ReplaceCommunityWithoutCommunity {
+                    path: local.path.clone(),
+                    package: name.to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+    check_replace_with(name, package, graph, errors);
+}
+
+/// The fields that cannot be in force beside `replace_with`, which removes
+/// the generated package target they describe.
+fn replace_with_conflicts(eff: &Fields) -> Vec<String> {
+    let mut fields = Vec::new();
+    if eff.replace_with.is_none() {
+        return fields;
+    }
+    if eff.overlay.is_some() {
+        fields.push("`overlay`".to_string());
+    }
+    if !eff.visibility.is_empty() {
+        fields.push("`visibility`".to_string());
+    }
+    if !eff.labels.is_empty() {
+        fields.push("`labels`".to_string());
+    }
+    fields
+}
+
+/// `replace_with` cannot meet those fields for a version the lockfile has,
+/// whichever layers they come from. A conflict inside one file names it; one
+/// that only the layers together make names both.
+fn check_replace_with(name: &str, package: &Package, graph: &Graph, errors: &mut Vec<FixupError>) {
+    let versions: BTreeSet<&str> = graph
+        .nodes
+        .values()
+        .filter(|n| n.name == name && n.workspace.is_none())
+        .map(|n| n.version.as_str())
+        .collect();
+    for version in versions {
+        let mut within_a_file = false;
+        for (_, loaded) in package.active() {
+            let fields = replace_with_conflicts(&loaded.file.effective(version, None));
+            if !fields.is_empty() {
+                within_a_file = true;
+                errors.push(FixupError::ReplaceWithConflict {
+                    path: loaded.path.clone(),
+                    package: name.to_string(),
+                    version: version.to_string(),
+                    fields,
+                });
+            }
+        }
+        let fields = replace_with_conflicts(&package.effective(version, None));
+        if within_a_file || fields.is_empty() {
+            continue;
+        }
+        if let (Some(community), Some(local)) = (&package.community, &package.local) {
+            errors.push(FixupError::ReplaceWithOverCommunity {
+                path: local.path.clone(),
+                community: community.path.clone(),
+                package: name.to_string(),
+                version: version.to_string(),
+                fields,
+            });
+        }
+    }
+}
+
 /// A relative path naming an existing directory that, symlinks resolved,
 /// stays inside the fixup's own directory.
-fn check_overlay(dir: &Path, overlay: &str) -> Result<(), String> {
+pub(crate) fn check_overlay(dir: &Path, overlay: &str) -> Result<(), String> {
     let rel = Path::new(overlay);
     if rel.is_absolute() {
         return Err("must be a relative path".into());
@@ -480,7 +851,7 @@ cpu = "arm64"
     }
 
     fn load(root: &Path) -> Result<(FixupSet, Vec<FixupWarning>), Vec<FixupError>> {
-        FixupSet::load(root, &config(), &graph())
+        FixupSet::load(root, None, &config(), &graph())
     }
 
     #[test]
@@ -521,7 +892,7 @@ cpu = "arm64"
     fn errors_from_two_files_arrive_together_with_their_paths() {
         let tmp = tempfile::tempdir().unwrap();
         write(tmp.path(), "fixups/a/fixups.toml", "bogus = 1\n");
-        write(tmp.path(), "fixups/b/fixups.toml", "extra_deps = []\n");
+        write(tmp.path(), "fixups/b/fixups.toml", "scripts = {}\n");
         let errs = load(tmp.path()).unwrap_err();
         assert_eq!(errs.len(), 2, "{errs:?}");
         let paths: Vec<_> =
@@ -665,6 +1036,103 @@ cpu = "arm64"
     }
 
     #[test]
+    fn a_label_that_is_not_a_buck_label_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_with = \"nope\"\nextra_deps = [\"//ok:t\", \"bad\", \"//no-target\"]\n",
+        );
+        let errs = load(tmp.path()).unwrap_err();
+        let bad: Vec<_> = errs
+            .iter()
+            .map(|e| match e {
+                FixupError::BadLabel { key, entry, .. } => (key.as_str(), entry.as_str()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            bad,
+            [
+                ("replace_with", "nope"),
+                ("extra_deps", "bad"),
+                ("extra_deps", "//no-target")
+            ]
+        );
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_with = \"cell//p:t\"\nextra_deps = [\"//ok:t\"]\n",
+        );
+        assert!(load(tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn replace_with_and_a_package_target_field_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "fixups/a/overlay/x.js", "1");
+        for body in [
+            "overlay = \"overlay\"",
+            "visibility = [\"PUBLIC\"]",
+            "labels = [\"l\"]",
+        ] {
+            // Both at the top level.
+            write(
+                tmp.path(),
+                "fixups/a/fixups.toml",
+                &format!("replace_with = \"//t:b\"\n{body}\n"),
+            );
+            let errs = load(tmp.path()).unwrap_err();
+            assert!(
+                matches!(&errs[..], [FixupError::ReplaceWithConflict { version, .. }] if version == "1.0.0"),
+                "{body}: {errs:?}"
+            );
+            // One at the top, the other in a section matching the version.
+            write(
+                tmp.path(),
+                "fixups/a/fixups.toml",
+                &format!("{body}\n['cfg(version = \"^1\")']\nreplace_with = \"//t:b\"\n"),
+            );
+            let errs = load(tmp.path()).unwrap_err();
+            assert!(
+                matches!(&errs[..], [FixupError::ReplaceWithConflict { .. }]),
+                "{body}: {errs:?}"
+            );
+            // Sections that never match the same version are fine.
+            write(
+                tmp.path(),
+                "fixups/a/fixups.toml",
+                &format!(
+                    "['cfg(version = \"^1\")']\nreplace_with = \"//t:b\"\n\
+                     ['cfg(version = \"^2\")']\n{body}\n"
+                ),
+            );
+            assert!(load(tmp.path()).is_ok(), "{body}");
+        }
+    }
+
+    #[test]
+    fn replaced_is_none_for_a_workspace_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/w/fixups.toml",
+            "replace_with = \"//t:w\"\n",
+        );
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_with = \"//t:a\"\n",
+        );
+        let (set, _) =
+            FixupSet::load(tmp.path(), None, &config(), &graph_with_workspace_w()).unwrap();
+        assert_eq!(set.replaced("w@1.0.0"), None);
+        assert_eq!(set.replaced("a@1.0.0"), Some("//t:a"));
+        assert_eq!(set.replaced("b@1.0.0"), None);
+        assert_eq!(FixupSet::default().replaced("a@1.0.0"), None);
+    }
+
+    #[test]
     fn a_fixup_for_an_absent_package_warns() {
         let tmp = tempfile::tempdir().unwrap();
         write(tmp.path(), "fixups/ghost/fixups.toml", "labels = [\"x\"]\n");
@@ -783,7 +1251,7 @@ cpu = "arm64"
             "exclude_platforms = [\"darwin-arm64\"]\nomit_deps = [\"b\"]\nbin = { x = \"x.js\" }\n",
         );
         let g = graph_with_workspace_w();
-        let (set, warnings) = FixupSet::load(tmp.path(), &config(), &g).unwrap();
+        let (set, warnings) = FixupSet::load(tmp.path(), None, &config(), &g).unwrap();
         let cfg = config();
         let (dn, d) = cfg.platforms.get_key_value("darwin-arm64").unwrap();
         assert!(!set.excludes("w@1.0.0", dn, d));
@@ -803,7 +1271,7 @@ cpu = "arm64"
         let (_, mut n) = node("a", "9.0.0", &["b"]);
         n.workspace = Some("packages/a".into());
         g.nodes.insert("a@9.0.0".into(), n);
-        let (set, warnings) = FixupSet::load(tmp.path(), &config(), &g).unwrap();
+        let (set, warnings) = FixupSet::load(tmp.path(), None, &config(), &g).unwrap();
         let cfg = config();
         let (ln, l) = cfg.platforms.get_key_value("linux-x64-gnu").unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -902,5 +1370,459 @@ cpu = "arm64"
             );
         }
         assert_eq!(warnings.len(), 3, "{warnings:?}");
+    }
+
+    // --- runtime_env and extra_deps per tree --------------------------------
+
+    fn runtime(files: &[(&str, &str)], packages: &[&str], platform: &str) -> TreeRuntime {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            write(tmp.path(), &format!("fixups/{name}/fixups.toml"), text);
+        }
+        let (set, _) = load(tmp.path()).unwrap();
+        let cfg = config();
+        let packages: BTreeSet<String> = packages.iter().map(|p| p.to_string()).collect();
+        set.tree_runtime(&packages, platform, &cfg.platforms[platform])
+    }
+
+    #[test]
+    fn a_trees_env_and_extra_deps_merge_across_its_packages() {
+        let r = runtime(
+            &[
+                (
+                    "a",
+                    "runtime_env = { A = \"1\" }\nextra_deps = [\"//t:z\", \"//t:m\"]\n",
+                ),
+                (
+                    "b",
+                    "runtime_env = { B = \"2\" }\nextra_deps = [\"//t:m\"]\n",
+                ),
+            ],
+            &["a@1.0.0", "b@1.0.0"],
+            "linux-x64-gnu",
+        );
+        assert!(r.conflicts.is_empty());
+        assert_eq!(
+            r.env,
+            BTreeMap::from([("A".into(), "1".into()), ("B".into(), "2".into())])
+        );
+        assert_eq!(
+            r.extra_deps.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["//t:m", "//t:z"]
+        );
+    }
+
+    #[test]
+    fn only_packages_placed_in_the_tree_contribute() {
+        let r = runtime(
+            &[("a", "runtime_env = { A = \"1\" }\n")],
+            &["b@1.0.0"],
+            "linux-x64-gnu",
+        );
+        assert!(r.env.is_empty() && r.extra_deps.is_empty() && r.conflicts.is_empty());
+    }
+
+    #[test]
+    fn conflicting_values_are_an_error_naming_both_packages() {
+        let r = runtime(
+            &[
+                ("a", "runtime_env = { X = \"one\" }\n"),
+                ("b", "runtime_env = { X = \"two\" }\n"),
+            ],
+            &["a@1.0.0", "b@1.0.0"],
+            "linux-x64-gnu",
+        );
+        assert_eq!(r.conflicts.len(), 1, "{:?}", r.conflicts);
+        let c = &r.conflicts[0];
+        assert_eq!(c.name, "X");
+        assert_eq!(
+            (c.first_package.as_str(), c.first_value.as_str()),
+            ("a@1.0.0", "one")
+        );
+        assert_eq!(
+            (c.second_package.as_str(), c.second_value.as_str()),
+            ("b@1.0.0", "two")
+        );
+    }
+
+    #[test]
+    fn equal_values_are_not_a_conflict() {
+        let r = runtime(
+            &[
+                ("a", "runtime_env = { X = \"same\" }\n"),
+                ("b", "runtime_env = { X = \"same\" }\n"),
+            ],
+            &["a@1.0.0", "b@1.0.0"],
+            "linux-x64-gnu",
+        );
+        assert!(r.conflicts.is_empty());
+        assert_eq!(r.env.get("X").map(String::as_str), Some("same"));
+    }
+
+    #[test]
+    fn a_conflict_on_one_platform_names_that_platform_only() {
+        let a = "runtime_env = { X = \"one\" }\n";
+        let b = "['cfg(target_os = \"linux\")']\nruntime_env = { X = \"linux\" }\n";
+        let linux = runtime(
+            &[("a", a), ("b", b)],
+            &["a@1.0.0", "b@1.0.0"],
+            "linux-x64-gnu",
+        );
+        let mac = runtime(
+            &[("a", a), ("b", b)],
+            &["a@1.0.0", "b@1.0.0"],
+            "darwin-arm64",
+        );
+        assert_eq!(linux.conflicts.len(), 1, "{:?}", linux.conflicts);
+        assert_eq!(linux.conflicts[0].second_value, "linux");
+        assert!(mac.conflicts.is_empty(), "{:?}", mac.conflicts);
+    }
+
+    #[test]
+    fn a_platform_varying_env_applies_to_that_platform_only() {
+        let a = "[\"cfg(target_os = \\\"linux\\\")\"]\nruntime_env = { L = \"1\" }\nextra_deps = [\"//t:l\"]\n";
+        let linux = runtime(&[("a", a)], &["a@1.0.0"], "linux-x64-gnu");
+        let mac = runtime(&[("a", a)], &["a@1.0.0"], "darwin-arm64");
+        assert_eq!(linux.env.len(), 1);
+        assert_eq!(linux.extra_deps.len(), 1);
+        assert!(mac.env.is_empty() && mac.extra_deps.is_empty());
+    }
+
+    // ---- the community layer ----
+
+    type Loaded2 = Result<(FixupSet, Vec<FixupWarning>), Vec<FixupError>>;
+
+    fn load_layers(root: &Path) -> Loaded2 {
+        let community = root.join("community-fixups");
+        FixupSet::load(
+            root,
+            Some(CommunityDir::at(&community)),
+            &config(),
+            &graph(),
+        )
+    }
+
+    fn strict_config() -> Config {
+        Config::from_str(
+            &format!("{CONFIG}[fixups]\nallow_local_overrides = false\n"),
+            Path::new("pudu.toml"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_community_only_package_behaves_as_a_local_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "community-fixups/a/fixups.toml",
+            "omit_deps = [\"b\"]\nlabels = [\"c\"]\n",
+        );
+        write(tmp.path(), "community-fixups/snapshot.toml", "# manifest\n");
+        write(tmp.path(), "community-fixups/README.md", "x");
+        let (set, warnings) = load_layers(tmp.path()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!set.is_empty());
+        let f = set.effective("a@1.0.0", None);
+        assert_eq!(f.omit_deps, ["b"]);
+        assert_eq!(f.labels, ["c"]);
+        let cfg = config();
+        let (n, p) = cfg.platforms.get_key_value("linux-x64-gnu").unwrap();
+        assert!(
+            set.omitted_links(&graph(), n, p)
+                .contains(&("a@1.0.0".to_string(), "b".to_string()))
+        );
+        assert_eq!(
+            set.layers("a"),
+            (
+                Some(tmp.path().join("community-fixups/a/fixups.toml").as_path()),
+                None,
+                false
+            )
+        );
+        assert_eq!(
+            set.fixup_dir("a"),
+            Some(tmp.path().join("community-fixups/a").as_path())
+        );
+    }
+
+    #[test]
+    fn lists_union_and_tables_replace_across_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "community-fixups/a/fixups.toml",
+            "omit_deps = [\"a\"]\nlabels = [\"c\"]\nbin = { x = \"x.js\" }\nruntime_env = { A = \"1\" }\n",
+        );
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "omit_deps = [\"b\"]\nbin = { y = \"y.js\" }\n",
+        );
+        let (set, _) = load_layers(tmp.path()).unwrap();
+        let f = set.effective("a@1.0.0", None);
+        assert_eq!(f.omit_deps, ["a", "b"]);
+        assert_eq!(f.labels, ["c"]);
+        assert_eq!(
+            f.bin.unwrap(),
+            BTreeMap::from([("y".to_string(), "y.js".to_string())])
+        );
+        assert_eq!(
+            f.runtime_env.unwrap(),
+            BTreeMap::from([("A".to_string(), "1".to_string())])
+        );
+        let (c, l, replaced) = set.layers("a");
+        assert!(c.is_some() && l.is_some() && !replaced);
+    }
+
+    #[test]
+    fn the_overlay_comes_from_the_layer_that_set_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "community-fixups/a/files/x.js", "1");
+        write(
+            tmp.path(),
+            "community-fixups/a/fixups.toml",
+            "overlay = \"files\"\n",
+        );
+        let (set, _) = load_layers(tmp.path()).unwrap();
+        let f = set.effective("a@1.0.0", None);
+        assert_eq!(f.overlay.as_deref(), Some("files"));
+        assert_eq!(f.overlay_layer, Some(Layer::Community));
+
+        write(tmp.path(), "fixups/a/mine/y.js", "1");
+        write(tmp.path(), "fixups/a/fixups.toml", "overlay = \"mine\"\n");
+        let (set, _) = load_layers(tmp.path()).unwrap();
+        let f = set.effective("a@1.0.0", None);
+        assert_eq!(f.overlay.as_deref(), Some("mine"));
+        assert_eq!(f.overlay_layer, Some(Layer::Local));
+
+        // A local fixup that sets no overlay leaves the community one.
+        write(tmp.path(), "fixups/a/fixups.toml", "labels = [\"l\"]\n");
+        let (set, _) = load_layers(tmp.path()).unwrap();
+        let f = set.effective("a@1.0.0", None);
+        assert_eq!(f.overlay.as_deref(), Some("files"));
+        assert_eq!(f.overlay_layer, Some(Layer::Community));
+    }
+
+    #[test]
+    fn replace_community_drops_the_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "community-fixups/a/fixups.toml",
+            "labels = [\"c\"]\nomit_deps = [\"b\"]\n",
+        );
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_community = true\nlabels = [\"l\"]\n",
+        );
+        let (set, warnings) = load_layers(tmp.path()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let f = set.effective("a@1.0.0", None);
+        assert_eq!(f.labels, ["l"]);
+        assert!(f.omit_deps.is_empty());
+        let (c, l, replaced) = set.layers("a");
+        assert!(c.is_some() && l.is_some() && replaced);
+    }
+
+    #[test]
+    fn replace_community_without_a_community_fixup_warns() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_community = true\nlabels = [\"l\"]\n",
+        );
+        let (set, warnings) = load_layers(tmp.path()).unwrap();
+        assert!(
+            matches!(&warnings[..], [FixupWarning::ReplaceCommunityWithoutCommunity { package, .. }] if package == "a"),
+            "{warnings:?}"
+        );
+        assert_eq!(set.effective("a@1.0.0", None).labels, ["l"]);
+        assert!(!set.layers("a").2);
+    }
+
+    #[test]
+    fn local_overrides_can_be_forbidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "community-fixups/a/fixups.toml",
+            "labels = [\"c\"]\n",
+        );
+        write(tmp.path(), "fixups/a/fixups.toml", "labels = [\"l\"]\n");
+        write(tmp.path(), "fixups/b/fixups.toml", "labels = [\"l\"]\n");
+        let community = tmp.path().join("community-fixups");
+        let errs = FixupSet::load(
+            tmp.path(),
+            Some(CommunityDir::at(&community)),
+            &strict_config(),
+            &graph(),
+        )
+        .unwrap_err();
+        match &errs[..] {
+            [
+                e @ FixupError::LocalOverrideForbidden {
+                    path, community, ..
+                },
+            ] => {
+                assert_eq!(path, &tmp.path().join("fixups/a/fixups.toml"));
+                assert_eq!(
+                    community,
+                    &tmp.path().join("community-fixups/a/fixups.toml")
+                );
+                let text = e.to_string();
+                assert!(text.contains("fixups/a/fixups.toml"), "{text}");
+                assert!(text.contains("community-fixups/a/fixups.toml"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // replace_community counts as a local override too.
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_community = true\n",
+        );
+        let errs = FixupSet::load(
+            tmp.path(),
+            Some(CommunityDir::at(&community)),
+            &strict_config(),
+            &graph(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&errs[..], [FixupError::LocalOverrideForbidden { package, .. }] if package == "a"),
+            "{errs:?}"
+        );
+        // Without a local fixup for `a`, the community one stands.
+        std::fs::remove_dir_all(tmp.path().join("fixups/a")).unwrap();
+        assert!(
+            FixupSet::load(
+                tmp.path(),
+                Some(CommunityDir::at(&community)),
+                &strict_config(),
+                &graph()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_local_replace_with_over_a_community_overlay_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "community-fixups/a/files/x.js", "1");
+        write(
+            tmp.path(),
+            "community-fixups/a/fixups.toml",
+            "overlay = \"files\"\nlabels = [\"c\"]\n",
+        );
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_with = \"//t:a\"\n",
+        );
+        let errs = load_layers(tmp.path()).unwrap_err();
+        match &errs[..] {
+            [e @ FixupError::ReplaceWithOverCommunity { fields, .. }] => {
+                assert_eq!(fields, &["`overlay`", "`labels`"]);
+                let text = e.to_string();
+                assert!(text.contains("fixups/a/fixups.toml"), "{text}");
+                assert!(text.contains("community-fixups/a/fixups.toml"), "{text}");
+                let help = miette::Diagnostic::help(e).unwrap().to_string();
+                assert!(help.contains("replace_community = true"), "{help}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // With the layer replaced, it is fine.
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "replace_with = \"//t:a\"\nreplace_community = true\n",
+        );
+        let (set, _) = load_layers(tmp.path()).unwrap();
+        assert_eq!(set.replaced("a@1.0.0"), Some("//t:a"));
+    }
+
+    #[test]
+    fn a_forbidden_key_in_the_community_directory_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "community-fixups/a/fixups.toml",
+            "extra_deps = [\"//t:x\"]\n",
+        );
+        // The same key is fine in a local file.
+        write(
+            tmp.path(),
+            "fixups/b/fixups.toml",
+            "extra_deps = [\"//t:x\"]\n",
+        );
+        let errs = load_layers(tmp.path()).unwrap_err();
+        assert!(
+            matches!(&errs[..], [FixupError::CommunityForbidden { path, key }]
+                if key == "extra_deps" && path == &tmp.path().join("community-fixups/a/fixups.toml")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn a_community_env_conflicts_like_a_local_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "community-fixups/a/fixups.toml",
+            "runtime_env = { A = \"1\" }\n",
+        );
+        write(
+            tmp.path(),
+            "fixups/b/fixups.toml",
+            "runtime_env = { A = \"2\" }\n",
+        );
+        let (set, _) = load_layers(tmp.path()).unwrap();
+        let cfg = config();
+        let (n, p) = cfg.platforms.get_key_value("linux-x64-gnu").unwrap();
+        let packages: BTreeSet<String> = ["a@1.0.0", "b@1.0.0"].map(String::from).into();
+        let rt = set.tree_runtime(&packages, n, p);
+        assert_eq!(rt.conflicts.len(), 1, "{rt:?}");
+        assert_eq!(rt.conflicts[0].first_package, "a@1.0.0");
+        assert_eq!(rt.conflicts[0].second_package, "b@1.0.0");
+    }
+
+    #[test]
+    fn no_community_directory_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "fixups/a/fixups.toml",
+            "omit_deps = [\"b\"]\nlabels = [\"x\"]\n",
+        );
+        write(
+            tmp.path(),
+            "fixups/@s/b/fixups.toml",
+            "visibility = [\"PUBLIC\"]\n",
+        );
+        let (plain, w1) = load(tmp.path()).unwrap();
+        // A directory that does not exist, and one that is empty.
+        let (missing, w2) = load_layers(tmp.path()).unwrap();
+        std::fs::create_dir(tmp.path().join("community-fixups")).unwrap();
+        let (empty, w3) = load_layers(tmp.path()).unwrap();
+        assert_eq!(w1, w2);
+        assert_eq!(w1, w3);
+        for other in [&missing, &empty] {
+            for key in ["a@1.0.0", "b@1.0.0", "@s/b@2.0.0"] {
+                assert_eq!(plain.effective(key, None), other.effective(key, None));
+            }
+            assert_eq!(plain.fixup_dir("a"), other.fixup_dir("a"),);
+        }
+        assert_eq!(plain.effective("a@1.0.0", None).overlay_layer, None);
+        assert_eq!(
+            plain.layers("a"),
+            (
+                None,
+                Some(tmp.path().join("fixups/a/fixups.toml").as_path()),
+                false
+            )
+        );
     }
 }
