@@ -147,3 +147,4 @@ accumulates every unclaimed row is a wish, not a plan.
 | TD-S8b-06 | 2026-12-28 | unscheduled | `pudu fixups update` writes the pin through a temporary file and a rename, so a `pudu.toml` that is a symbolic link is replaced by a regular file. |
 | TD-S8b-07 | 2026-12-28 | unscheduled | The pin line `pudu fixups update` inserts ignores the indentation of the `[fixups]` table, a `pudu.toml` that lacked a final newline gains one, and a UTF-8 byte-order mark in `pudu.toml` is untested. |
 | TD-S8b-08 | 2026-12-28 | unscheduled | `RegistryError::Cache` and the I/O errors from staging a snapshot can name a path inside the cache or a `.pudu-community-*` directory. |
+| TD-S8b-09 | 2026-12-28 | unscheduled | `src/fixup/registry.rs` uses unix-only APIs (raw path bytes, file modes) without `cfg(unix)`, so the crate does not build for Windows. Windows is not a release target. |
