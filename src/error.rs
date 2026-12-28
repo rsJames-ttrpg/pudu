@@ -74,14 +74,39 @@ pub enum CliError {
     )]
     Unimplemented { verb: String, stage: String },
 
-    #[error("the git fixup registry `{value}` is not implemented yet (planned for S8b)")]
+    #[error("the fixup registry `{value}` has no `registry_rev` in pudu.toml")]
     #[diagnostic(
-        code(pudu::fixups::git_registry),
+        code(pudu::fixups::registry_unpinned),
+        help("run `pudu fixups update` to pin it to a commit")
+    )]
+    RegistryUnpinned { value: String },
+
+    #[error("`pudu fixups update` needs a GitHub registry, but `[fixups] registry` is {}", describe_registry(.value))]
+    #[diagnostic(
+        code(pudu::fixups::update_needs_github),
+        help("{}", update_help(.value))
+    )]
+    UpdateNeedsGithubRegistry { value: Option<String> },
+
+    #[error("the snapshot was installed at commit {sha}, but pudu.toml could not be updated")]
+    #[diagnostic(
+        code(pudu::fixups::pin_write_failed),
+        help("add `registry_rev = \"{sha}\"` to the `[fixups]` table of pudu.toml yourself")
+    )]
+    PinWriteFailed {
+        sha: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("pudu.toml cannot take the pin: {reason}")]
+    #[diagnostic(
+        code(pudu::fixups::pin_unwritable),
         help(
-            "set `[fixups] registry` to a `file://` path or to \"none\"; `pudu config check` still accepts the git form"
+            "add `registry_rev = \"{sha}\"` to the `[fixups]` table of pudu.toml yourself; nothing was changed"
         )
     )]
-    GitRegistryUnimplemented { value: String },
+    PinUnwritable { sha: String, reason: String },
 
     #[error("{path} already exists; pass --force to overwrite")]
     #[diagnostic(code(pudu::init::config_exists))]
@@ -125,6 +150,22 @@ pub enum CliError {
     },
 }
 
+fn describe_registry(value: &Option<String>) -> String {
+    match value {
+        Some(v) => format!("`{v}`"),
+        None => "`none`".to_string(),
+    }
+}
+
+fn update_help(value: &Option<String>) -> &'static str {
+    match value {
+        Some(_) => {
+            "a local registry is read directly by `pudu vendor`; point `registry` at `github.com/<owner>/<repo>` to pin commits"
+        }
+        None => "set `registry = \"github.com/<owner>/<repo>\"` under `[fixups]` in pudu.toml",
+    }
+}
+
 impl CliError {
     /// Whether the subcommand already printed the detail, so `main` must not
     /// render this error a second time. `config check` prints one diagnostic
@@ -139,13 +180,15 @@ impl CliError {
 
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            CliError::Unimplemented { .. } | CliError::GitRegistryUnimplemented { .. } => {
-                ExitCode::Unimplemented
-            }
+            CliError::Unimplemented { .. } => ExitCode::Unimplemented,
             CliError::ConfigExists { .. } | CliError::BadDirectory { .. } => ExitCode::Usage,
+            CliError::PinWriteFailed { .. } => ExitCode::Internal,
             CliError::ConfigUnreadable { .. }
+            | CliError::UpdateNeedsGithubRegistry { .. }
             | CliError::ConfigInvalid { .. }
             | CliError::FixupsInvalid { .. }
+            | CliError::RegistryUnpinned { .. }
+            | CliError::PinUnwritable { .. }
             | CliError::PackageNotInLockfile { .. } => ExitCode::InputInvalid,
         }
     }
@@ -320,6 +363,15 @@ pub enum ConfigError {
     )]
     RegistryRevWithFileRegistry,
 
+    #[error("`[fixups].registry_rev` is {value:?}, which is not a full commit hash")]
+    #[diagnostic(
+        code(pudu::config::bad_registry_rev),
+        help(
+            "a tag or branch can move; run `pudu fixups update --rev {value}` to pin the commit it names, or write the 40 lowercase hex characters"
+        )
+    )]
+    BadRegistryRev { value: String },
+
     #[error("`[workspace.targets]` names `{importer}`, which is not an importer in the lockfile")]
     #[diagnostic(
         code(pudu::config::unknown_workspace_importer),
@@ -350,7 +402,7 @@ pub enum ConfigWarning {
     #[diagnostic(
         severity(Warning),
         code(pudu::config::unpinned_fixup_registry),
-        help("set `[fixups].registry_rev` so fixups resolve reproducibly")
+        help("run `pudu fixups update` to pin the registry to its current commit")
     )]
     UnpinnedFixupRegistry,
 
@@ -757,6 +809,63 @@ fn in_section(section: &Option<String>) -> String {
 }
 
 impl FixupError {
+    /// Rewrite every path the error names that lies under `from` so it lies
+    /// under `to` instead; other paths are left as they are.
+    pub fn remap_paths(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        let remap = |p: &mut PathBuf| {
+            if let Ok(rest) = p.strip_prefix(from) {
+                // `join("")` would add a trailing separator.
+                *p = if rest.as_os_str().is_empty() {
+                    to.to_path_buf()
+                } else {
+                    to.join(rest)
+                };
+            }
+        };
+        match self {
+            Self::Unreadable { path, .. }
+            | Self::UnreadableDir { path, .. }
+            | Self::NotADirectory { path }
+            | Self::Syntax { path, .. }
+            | Self::UnknownKey { path, .. }
+            | Self::BadBinName { path, .. }
+            | Self::BadBinPath { path, .. }
+            | Self::EmptyVisibility { path }
+            | Self::ControlCharacter { path, .. }
+            | Self::NotSupportedYet { path, .. }
+            | Self::TopLevelOnly { path, .. }
+            | Self::CommunityForbidden { path, .. }
+            | Self::CommunityEnvMacro { path, .. }
+            | Self::RegistryHasNoFixups { path }
+            | Self::SymlinkInRegistry { path }
+            | Self::SnapshotIo { path, .. }
+            | Self::SnapshotDestNotEmpty { path }
+            | Self::ReplaceDeps { path }
+            | Self::BadEnvName { path, .. }
+            | Self::BadEnvValue { path, .. }
+            | Self::EnvPath { path }
+            | Self::EnvReserved { path, .. }
+            | Self::BadLabel { path, .. }
+            | Self::ReplaceWithConflict { path, .. }
+            | Self::BadPredicate { path, .. }
+            | Self::PlatformVaryingField { path, .. }
+            | Self::UnknownPlatform { path, .. }
+            | Self::BadOverlay { path, .. }
+            | Self::BadVisibility { path, .. }
+            | Self::WrongType { path, .. } => remap(path),
+            Self::ReplaceWithOverCommunity {
+                path, community, ..
+            }
+            | Self::LocalOverrideForbidden {
+                path, community, ..
+            } => {
+                remap(path);
+                remap(community);
+            }
+            Self::RuntimeEnvConflict { .. } => {}
+        }
+    }
+
     /// Attach the file path to a path-less problem.
     pub fn from_problem(path: PathBuf, problem: crate::fixup::schema::FixupProblem) -> Self {
         use crate::fixup::schema::FixupProblem as P;
@@ -1309,6 +1418,147 @@ impl VendorError {
     }
 }
 
+// --- GitHub fixup registry (S8b) ---------------------------------------------
+
+/// Why a registry archive was refused. Never names a path in the cache.
+#[derive(Debug, Error)]
+pub enum ArchiveProblem {
+    #[error("the archive cannot be read: {0}")]
+    Unreadable(String),
+    #[error("`{path}` is not a regular file or a directory")]
+    NotRegularOrDirectory { path: String },
+    #[error("`{path}` is not a plain relative path inside the archive")]
+    UnsafePath { path: String },
+    #[error("`{path}` appears twice or collides with another entry")]
+    Collision { path: String },
+    #[error("it holds more than {limit} entries under `fixups/`")]
+    TooManyEntries { limit: usize },
+    #[error("it unpacks to more than {limit} bytes under `fixups/`")]
+    TooLarge { limit: u64 },
+    #[error("it is larger than {limit} bytes compressed")]
+    TooLargeCompressed { limit: u64 },
+}
+
+/// Failures of fetching a fixup registry from GitHub.
+#[derive(Debug, Error, Diagnostic)]
+pub enum RegistryError {
+    #[error(
+        "{registry}: `{rev}` was not found: the repository or revision does not exist, \
+         and private repositories are not supported"
+    )]
+    #[diagnostic(
+        code(pudu::registry::not_found),
+        help("check `registry` and `registry_rev` in pudu.toml")
+    )]
+    NotFound { registry: String, rev: String },
+
+    #[error("{registry}: `{rev}` is not a usable revision")]
+    #[diagnostic(
+        code(pudu::registry::bad_rev),
+        help(
+            "pass a branch, tag or commit; it cannot be empty or contain `.`, `..` or empty path segments"
+        )
+    )]
+    BadRev { registry: String, rev: String },
+
+    #[error(
+        "{registry}: GitHub refused the request; its unauthenticated rate limit may have been reached"
+    )]
+    #[diagnostic(
+        code(pudu::registry::rate_limited),
+        help("wait a while and run the command again")
+    )]
+    RateLimited { registry: String },
+
+    #[error("{registry}: GitHub returned HTTP {status}")]
+    #[diagnostic(
+        code(pudu::registry::http_status),
+        help("pudu already retried transient failures")
+    )]
+    HttpStatus { registry: String, status: u16 },
+
+    #[error("{registry}: cannot reach GitHub")]
+    #[diagnostic(code(pudu::registry::transport))]
+    Transport {
+        registry: String,
+        #[source]
+        source: ureq::Error,
+    },
+
+    #[error("{registry}: GitHub's answer for `{rev}` was not a commit hash")]
+    #[diagnostic(code(pudu::registry::bad_resolve_body))]
+    BadResolveBody { registry: String, rev: String },
+
+    #[error("{}", network_disabled_text(registry, sha, cache_path))]
+    #[diagnostic(
+        code(pudu::registry::network_disabled),
+        help("run the command once without --no-network to fetch the registry")
+    )]
+    NetworkDisabled {
+        registry: String,
+        sha: Option<String>,
+        cache_path: Option<PathBuf>,
+    },
+
+    #[error("{registry}@{sha}: the registry archive was refused: {problem}")]
+    #[diagnostic(
+        code(pudu::registry::bad_archive),
+        help("pudu unpacks only plain files and directories under `fixups/`")
+    )]
+    BadArchive {
+        registry: String,
+        sha: String,
+        problem: ArchiveProblem,
+    },
+
+    #[error("cannot write to the cache at {path}")]
+    #[diagnostic(
+        code(pudu::registry::cache),
+        help("set PUDU_CACHE_DIR to a writable directory")
+    )]
+    Cache {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+fn network_disabled_text(
+    registry: &str,
+    sha: &Option<String>,
+    cache_path: &Option<PathBuf>,
+) -> String {
+    match (sha, cache_path) {
+        (Some(sha), Some(path)) => format!(
+            "{registry} at commit {sha} is not in the cache ({}) and --no-network is set",
+            path.display()
+        ),
+        (Some(sha), None) => {
+            format!("{registry} at commit {sha} is not in the cache and --no-network is set")
+        }
+        _ => format!(
+            "{registry}: --no-network is set, so the revision cannot be resolved to a commit; \
+             pin `registry_rev` to a commit hash"
+        ),
+    }
+}
+
+impl RegistryError {
+    pub fn exit_code(&self) -> ExitCode {
+        match self {
+            RegistryError::NetworkDisabled { .. }
+            | RegistryError::BadArchive { .. }
+            | RegistryError::BadRev { .. } => ExitCode::InputInvalid,
+            RegistryError::NotFound { .. }
+            | RegistryError::RateLimited { .. }
+            | RegistryError::HttpStatus { .. }
+            | RegistryError::Transport { .. }
+            | RegistryError::BadResolveBody { .. }
+            | RegistryError::Cache { .. } => ExitCode::Internal,
+        }
+    }
+}
+
 // --- Buckify (S4) -----------------------------------------------------------
 
 /// Failures of `pudu buckify`.
@@ -1782,6 +2032,7 @@ typed_errors! {
     VendorError => VendorError::exit_code,
     FixupError => |_| ExitCode::InputInvalid,
     WorkspaceError => |_| ExitCode::InputInvalid,
+    RegistryError => RegistryError::exit_code,
 }
 
 /// The exit code an `anyhow` error from the CLI boundary maps to.
@@ -2146,6 +2397,16 @@ mod tests {
                 WorkspaceError::ManifestInvalid {
                     path: "packages/lib/package.json".into(),
                     reason: "no `name`".into(),
+                }
+                .into(),
+                ExitCode::InputInvalid,
+            ),
+            (
+                "RegistryError",
+                RegistryError::NetworkDisabled {
+                    registry: "github.com/o/r".into(),
+                    sha: None,
+                    cache_path: None,
                 }
                 .into(),
                 ExitCode::InputInvalid,

@@ -555,11 +555,19 @@ impl Config {
             (FixupRegistry::Github { .. }, None) => {
                 warnings.push(ConfigWarning::UnpinnedFixupRegistry);
             }
+            (FixupRegistry::Github { .. }, Some(rev)) if !is_commit_hash(rev) => {
+                errors.push(ConfigError::BadRegistryRev { value: rev.clone() });
+            }
             _ => {}
         }
 
         (errors, warnings)
     }
+}
+
+/// Whether `s` is a full commit hash: exactly 40 lowercase hex characters.
+pub fn is_commit_hash(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Prove the directory is writable *without* creating it — `config check` is
@@ -1434,9 +1442,57 @@ registry_rev = "deadbeef"
         )));
         // A git registry takes a revision.
         let c = cfg(
-            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n[fixups]\nregistry=\"github.com/o/r\"\nregistry_rev=\"abc\"\n",
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n[fixups]\nregistry=\"github.com/o/r\"\nregistry_rev=\"0123456789abcdef0123456789abcdef01234567\"\n",
         );
         assert!(c.validate(d.path()).0.is_empty());
+    }
+
+    fn github_rev_errors(rev: &str) -> Vec<ConfigError> {
+        let d = tempdir_with_lockfile();
+        let c = cfg(&format!(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n[fixups]\nregistry=\"github.com/o/r\"\nregistry_rev=\"{rev}\"\n"
+        ));
+        c.validate(d.path()).0
+    }
+
+    #[test]
+    fn a_github_registry_rev_must_be_a_full_lowercase_commit_hash() {
+        for bad in [
+            "v1.2",
+            &"ABCDEF0123".repeat(4),
+            &"a".repeat(39),
+            &"a".repeat(41),
+        ] {
+            let errors = github_rev_errors(bad);
+            assert!(
+                matches!(&errors[..], [ConfigError::BadRegistryRev { value }] if value == bad),
+                "{bad}: {errors:?}"
+            );
+        }
+        assert!(github_rev_errors(&"ab01".repeat(10)).is_empty());
+        assert!(is_commit_hash(&"0f".repeat(20)));
+        assert!(!is_commit_hash(""));
+    }
+
+    #[test]
+    fn registry_rev_is_ignored_with_no_registry() {
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n[fixups]\nregistry=\"none\"\nregistry_rev=\"deadbeef\"\n",
+        );
+        assert!(c.validate(d.path()).0.is_empty());
+    }
+
+    #[test]
+    fn the_unpinned_warning_and_bad_rev_help_name_fixups_update() {
+        let w = ConfigWarning::UnpinnedFixupRegistry;
+        let text = format!("{:?}", miette::Diagnostic::help(&w).map(|h| h.to_string()));
+        assert!(text.contains("pudu fixups update"), "{text}");
+        let e = ConfigError::BadRegistryRev {
+            value: "v1.2".to_string(),
+        };
+        let text = format!("{:?}", miette::Diagnostic::help(&e).map(|h| h.to_string()));
+        assert!(text.contains("pudu fixups update --rev v1.2"), "{text}");
     }
 
     // --- package_prefix ----------------------------------------------------
