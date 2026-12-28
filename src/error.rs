@@ -74,14 +74,12 @@ pub enum CliError {
     )]
     Unimplemented { verb: String, stage: String },
 
-    #[error("the git fixup registry `{value}` is not implemented yet (planned for S8b)")]
+    #[error("the fixup registry `{value}` has no `registry_rev` in pudu.toml")]
     #[diagnostic(
-        code(pudu::fixups::git_registry),
-        help(
-            "set `[fixups] registry` to a `file://` path or to \"none\"; `pudu config check` still accepts the git form"
-        )
+        code(pudu::fixups::registry_unpinned),
+        help("run `pudu fixups update` to pin it to a commit")
     )]
-    GitRegistryUnimplemented { value: String },
+    RegistryUnpinned { value: String },
 
     #[error("{path} already exists; pass --force to overwrite")]
     #[diagnostic(code(pudu::init::config_exists))]
@@ -139,13 +137,12 @@ impl CliError {
 
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            CliError::Unimplemented { .. } | CliError::GitRegistryUnimplemented { .. } => {
-                ExitCode::Unimplemented
-            }
+            CliError::Unimplemented { .. } => ExitCode::Unimplemented,
             CliError::ConfigExists { .. } | CliError::BadDirectory { .. } => ExitCode::Usage,
             CliError::ConfigUnreadable { .. }
             | CliError::ConfigInvalid { .. }
             | CliError::FixupsInvalid { .. }
+            | CliError::RegistryUnpinned { .. }
             | CliError::PackageNotInLockfile { .. } => ExitCode::InputInvalid,
         }
     }

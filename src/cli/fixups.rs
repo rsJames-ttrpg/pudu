@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use semver::Version;
 
-use crate::cli::context::{load_fixups, load_validated, reject_git_registry};
+use crate::cli::context::{load_fixups, load_validated};
 use crate::error::CliError;
 use crate::lock::Graph;
 
@@ -40,7 +40,6 @@ fn layer_block(heading: &str, path: &Path, base: &Path) -> Result<String> {
 
 pub fn show(package: &str) -> Result<()> {
     let (config, lockfile) = load_validated()?;
-    reject_git_registry(&config)?;
     let graph = Graph::build(&lockfile)?;
     let fixups = load_fixups(&config, &graph)?;
 

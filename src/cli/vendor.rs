@@ -14,15 +14,16 @@ use anyhow::{Context, Result};
 use crate::cache::Cache;
 use crate::cli::context::{
     load_fixups_checked, load_fixups_counting, load_fixups_with, load_validated, lockfile_names,
-    registry_value, reject_git_registry,
+    registry_value, require_pin,
 };
 use crate::config::{Config, FixupRegistry};
 use crate::error::{CliError, VendorError, VendorWarning, render};
 use crate::fetch::{Fetcher, Request};
 use crate::fixup::load::CommunityDir;
+use crate::fixup::registry::{self, Endpoints, GithubRegistry};
 use crate::fixup::snapshot;
 use crate::lock::Graph;
-use crate::lock::types::Resolution;
+use crate::lock::types::{Lockfile, Resolution};
 use crate::packages::{self, Entry, Expected, Loaded, PackageTable};
 use crate::platform::prune::prune_with;
 use crate::registry::tarball_url;
@@ -40,14 +41,40 @@ pub(crate) struct Plan {
     has_bin: BTreeMap<String, bool>,
 }
 
+/// What the download pass needs besides the config and the lockfile.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VendorOpts {
+    pub jobs: usize,
+    pub no_network: bool,
+    pub verbose: bool,
+}
+
 pub fn run(check: bool, jobs: usize, no_network: bool, verbose: bool) -> Result<()> {
     // No empty-platforms guard here: `load_validated()` runs
     // `Config::validate`, which already rejects an empty `[platforms]` table
     // with `ConfigError::NoPlatforms` (exit 3). A second, unreachable check
     // was only a second thing to keep in step.
     let (config, lockfile) = load_validated()?;
+    let opts = VendorOpts {
+        jobs,
+        no_network,
+        verbose,
+    };
+    if check {
+        body(&config, &lockfile, true, opts)
+    } else {
+        run_with(&config, &lockfile, opts)
+    }
+}
 
-    let graph = Graph::build(&lockfile)?;
+/// The non-`--check` body of `pudu vendor`, for a caller that already holds
+/// the loaded configuration.
+pub(crate) fn run_with(config: &Config, lockfile: &Lockfile, opts: VendorOpts) -> Result<()> {
+    body(config, lockfile, false, opts)
+}
+
+fn body(config: &Config, lockfile: &Lockfile, check: bool, opts: VendorOpts) -> Result<()> {
+    let graph = Graph::build(lockfile)?;
     let base = std::env::current_dir()?;
     let third_party_dir = base.join(&config.third_party_dir);
 
@@ -56,10 +83,9 @@ pub fn run(check: bool, jobs: usize, no_network: bool, verbose: bool) -> Result<
     // community layer, and installs the snapshot only after the downloads.
     let mut snapshot = Snapshot::Remove;
     let fixups = if check {
-        load_fixups_checked(&config, &graph)?
+        load_fixups_checked(config, &graph)?
     } else {
-        reject_git_registry(&config)?;
-        snapshot = stage_snapshot(&config, &graph, &third_party_dir)?;
+        snapshot = stage_snapshot(config, &graph, &third_party_dir, opts.no_network)?;
         // The staged copy is read; diagnostics name where it will be.
         let shown = third_party_dir.join(snapshot::DIR);
         let community = match &snapshot {
@@ -69,7 +95,7 @@ pub fn run(check: bool, jobs: usize, no_network: bool, verbose: bool) -> Result<
             }),
             Snapshot::Remove => None,
         };
-        load_fixups_with(&config, &graph, community)?
+        load_fixups_with(config, &graph, community)?
     };
     let (matrix, warnings) = prune_with(&graph, &config.platforms, &|key, name, platform| {
         fixups.excludes(key, name, platform)
@@ -78,7 +104,7 @@ pub fn run(check: bool, jobs: usize, no_network: bool, verbose: bool) -> Result<
         eprint!("{}", render(w));
     }
 
-    let plan = build_plan(&graph, &matrix, &config, &fixups)?;
+    let plan = build_plan(&graph, &matrix, config, &fixups)?;
 
     let table_path = third_party_dir.join("packages.toml");
     let loaded = packages::load(&table_path)?;
@@ -86,15 +112,7 @@ pub fn run(check: bool, jobs: usize, no_network: bool, verbose: bool) -> Result<
     if check {
         return run_check(&plan, &loaded);
     }
-    run_vendor(
-        plan,
-        loaded,
-        &table_path,
-        snapshot,
-        jobs,
-        no_network,
-        verbose,
-    )
+    run_vendor(plan, loaded, &table_path, snapshot, opts)
 }
 
 /// What `vendor` does to `<third_party_dir>/community-fixups` once the
@@ -109,11 +127,37 @@ enum Snapshot {
 /// Copy the registry's applicable fixups into a fresh directory beside the
 /// final one (so installing is a rename), or `Remove` when there is no
 /// registry. Fixup errors are all printed, and nothing is left behind.
-fn stage_snapshot(config: &Config, graph: &Graph, third_party_dir: &Path) -> Result<Snapshot> {
-    let FixupRegistry::File(registry) = &config.fixups.registry else {
-        return Ok(Snapshot::Remove);
-    };
+fn stage_snapshot(
+    config: &Config,
+    graph: &Graph,
+    third_party_dir: &Path,
+    no_network: bool,
+) -> Result<Snapshot> {
     let value = registry_value(config).unwrap_or_default();
+    // `registry` is where the files are read; `shown` is how a diagnostic
+    // names them, which for GitHub is never a path inside the cache.
+    let (registry, shown, rev) = match &config.fixups.registry {
+        FixupRegistry::None => return Ok(Snapshot::Remove),
+        FixupRegistry::File(path) => (path.clone(), path.clone(), None),
+        FixupRegistry::Github { owner, repo } => {
+            require_pin(config)?;
+            let sha = config.fixups.registry_rev.clone().unwrap_or_default();
+            let reg = GithubRegistry {
+                owner: owner.clone(),
+                repo: repo.clone(),
+            };
+            let dir = registry::fetch(
+                &crate::fetch::agent(),
+                &Endpoints::from_env(),
+                &Cache::open()?,
+                &reg,
+                &sha,
+                no_network,
+            )?;
+            let shown = reg.shown(&sha);
+            (dir, shown, Some(sha))
+        }
+    };
     std::fs::create_dir_all(third_party_dir)
         .with_context(|| format!("creating {}", third_party_dir.display()))?;
     let staging = tempfile::Builder::new()
@@ -126,10 +170,10 @@ fn stage_snapshot(config: &Config, graph: &Graph, third_party_dir: &Path) -> Res
             )
         })?;
     match snapshot::stage(
-        registry,
-        registry,
+        &registry,
+        &shown,
         &value,
-        None,
+        rev.as_deref(),
         &lockfile_names(graph),
         staging.path(),
     ) {
@@ -396,10 +440,13 @@ fn run_vendor(
     loaded: Loaded,
     table_path: &Path,
     snapshot: Snapshot,
-    jobs: usize,
-    no_network: bool,
-    verbose: bool,
+    opts: VendorOpts,
 ) -> Result<()> {
+    let VendorOpts {
+        jobs,
+        no_network,
+        verbose,
+    } = opts;
     let existing = match &loaded {
         Loaded::Present(s) => s.entries.clone(),
         Loaded::Absent | Loaded::WrongVersion(_) => BTreeMap::new(),
