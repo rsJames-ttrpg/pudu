@@ -57,12 +57,7 @@ pub struct Fetcher {
 
 impl Fetcher {
     pub fn new(jobs: usize, no_network: bool, verbose: bool, cache: Cache) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(120)))
-            .user_agent(concat!("pudu/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
+        let agent = agent();
         Self {
             agent,
             jobs: jobs.clamp(1, 64),
@@ -153,46 +148,72 @@ impl Fetcher {
     }
 
     fn download(&self, req: &Request) -> Result<Vec<u8>, VendorError> {
-        let mut attempt = 0usize;
-        loop {
-            let err = match self.agent.get(&req.url).call() {
-                Ok(mut resp) => match resp
-                    .body_mut()
-                    .with_config()
-                    .limit(MAX_TARBALL)
-                    .read_to_vec()
-                {
-                    Ok(bytes) => return Ok(bytes),
-                    Err(source) => VendorError::Transport {
-                        key: req.key.clone(),
-                        url: req.url.clone(),
-                        source,
-                    },
-                },
-                Err(ureq::Error::StatusCode(status)) => {
-                    let e = VendorError::HttpStatus {
-                        key: req.key.clone(),
-                        url: req.url.clone(),
-                        status,
-                    };
-                    if !retryable(status) {
-                        return Err(e);
-                    }
-                    e
-                }
-                Err(source) => VendorError::Transport {
-                    key: req.key.clone(),
-                    url: req.url.clone(),
-                    source,
-                },
-            };
+        get_with_retry(&self.agent, &req.url, None, MAX_TARBALL).map_err(|failure| match failure {
+            HttpFailure::Status(status) => VendorError::HttpStatus {
+                key: req.key.clone(),
+                url: req.url.clone(),
+                status,
+            },
+            HttpFailure::Transport(source) => VendorError::Transport {
+                key: req.key.clone(),
+                url: req.url.clone(),
+                source,
+            },
+        })
+    }
+}
 
-            if attempt >= BACKOFF_MS.len() {
-                return Err(err);
-            }
-            std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
-            attempt += 1;
+/// How a request that was not worth another attempt, or ran out of them, ended.
+#[derive(Debug)]
+pub enum HttpFailure {
+    Status(u16),
+    Transport(ureq::Error),
+}
+
+/// The agent every pudu request uses: connect and global timeouts and the
+/// `pudu/<version>` user agent.
+pub fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .user_agent(concat!("pudu/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into()
+}
+
+/// GET `url`, reading at most `limit` bytes of body, retrying transient
+/// statuses and transport failures on the backoff schedule.
+pub fn get_with_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    accept: Option<&str>,
+    limit: u64,
+) -> Result<Vec<u8>, HttpFailure> {
+    let mut attempt = 0usize;
+    loop {
+        let mut request = agent.get(url);
+        if let Some(accept) = accept {
+            request = request.header("Accept", accept);
         }
+        let err = match request.call() {
+            Ok(mut resp) => match resp.body_mut().with_config().limit(limit).read_to_vec() {
+                Ok(bytes) => return Ok(bytes),
+                Err(source) => HttpFailure::Transport(source),
+            },
+            Err(ureq::Error::StatusCode(status)) => {
+                if !retryable(status) {
+                    return Err(HttpFailure::Status(status));
+                }
+                HttpFailure::Status(status)
+            }
+            Err(source) => HttpFailure::Transport(source),
+        };
+
+        if attempt >= BACKOFF_MS.len() {
+            return Err(err);
+        }
+        std::thread::sleep(Duration::from_millis(BACKOFF_MS[attempt]));
+        attempt += 1;
     }
 }
 
