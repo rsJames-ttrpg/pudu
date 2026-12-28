@@ -354,3 +354,276 @@ fn fixups_show_reads_the_snapshot_with_no_request() {
     assert!(out.contains("community"), "{out}");
     assert_eq!(hits.calls(), 1);
 }
+
+// --- `pudu fixups update` ------------------------------------------------
+
+/// `GET /repos/acme/pudu-fixups/commits/<rev>` answers `sha`.
+fn resolve_mock<'a>(server: &'a MockServer, rev: &str, sha: &str) -> httpmock::Mock<'a> {
+    let path = format!("/repos/acme/pudu-fixups/commits/{rev}");
+    server.mock(|when, then| {
+        when.method(GET).path(path);
+        then.status(200).body(sha);
+    })
+}
+
+/// The registry at `OTHER`: `ms` changed, `debug` gone, `left-pad` and two
+/// packages outside the lockfile added.
+fn newer_registry(dir: &Path) {
+    registry_file(
+        dir,
+        "ms/fixups.toml",
+        "labels = [\"community\", \"new\"]\noverlay = \"files\"\n",
+    );
+    registry_file(dir, "ms/files/new.js", "module.exports = 2;\n");
+    registry_file(dir, "left-pad/fixups.toml", "labels = [\"y\"]\n");
+    registry_file(dir, "unrelated/fixups.toml", "labels = [\"x\"]\n");
+    registry_file(dir, "another/fixups.toml", "labels = [\"z\"]\n");
+}
+
+/// Both commits served, `HEAD` at `OTHER` and `v1` at `SHA`.
+fn two_commits(s: &Setup) -> tempfile::TempDir {
+    // An overlay, so the snapshot carries a file besides `fixups.toml`.
+    registry_file(
+        s.registry.path(),
+        "ms/fixups.toml",
+        "labels = [\"community\"]\noverlay = \"files\"\n",
+    );
+    serve(&s.server, SHA, registry_tarball(s.registry.path(), SHA));
+    let newer = tempfile::tempdir().unwrap();
+    newer_registry(newer.path());
+    serve(&s.server, OTHER, registry_tarball(newer.path(), OTHER));
+    resolve_mock(&s.server, "HEAD", OTHER);
+    resolve_mock(&s.server, "v1", SHA);
+    newer
+}
+
+fn pin_line(sha: &str) -> String {
+    format!("registry_rev = \"{sha}\"\n")
+}
+
+#[test]
+fn update_from_unpinned_pins_and_prints_the_diff() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, None);
+    let before = std::fs::read_to_string(gh.path().join("pudu.toml")).unwrap();
+
+    let (code, out, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out,
+        "github.com/acme/pudu-fixups: (unpinned) -> abcdef1\n  \
+         added    left-pad\n  \
+         added    ms\n\
+         registry fixups: 0 -> 4\n"
+    );
+    let after = std::fs::read_to_string(gh.path().join("pudu.toml")).unwrap();
+    assert_eq!(after, format!("{before}{}", pin_line(OTHER)));
+
+    // What `update` installed is what `buckify` accepts.
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["buckify"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, _, err) = run(
+        gh.path(),
+        &s.server,
+        s.cache.path(),
+        &["buckify", "--check"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn update_to_a_newer_commit_shows_added_changed_and_removed() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, Some(SHA));
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["vendor"]);
+    assert_eq!(code, Some(0), "{err}");
+
+    let (code, out, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out,
+        "github.com/acme/pudu-fixups: 1234567 -> abcdef1\n  \
+         added    left-pad\n  \
+         changed  ms\n             \
+         files/marker.js (removed)\n             \
+         files/new.js (added)\n             \
+         fixups.toml\n  \
+         removed  debug\n\
+         registry fixups: 3 -> 4\n"
+    );
+    let toml = std::fs::read_to_string(gh.path().join("pudu.toml")).unwrap();
+    assert!(toml.ends_with(&pin_line(OTHER)), "{toml}");
+    assert!(!toml.contains(SHA), "{toml}");
+}
+
+#[test]
+fn update_with_rev_pins_the_commit_the_tag_names() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, None);
+    let (code, out, err) = run(
+        gh.path(),
+        &s.server,
+        s.cache.path(),
+        &["fixups", "update", "--rev", "v1"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("github.com/acme/pudu-fixups: (unpinned) -> 1234567\n"));
+    let toml = std::fs::read_to_string(gh.path().join("pudu.toml")).unwrap();
+    assert!(toml.ends_with(&pin_line(SHA)), "{toml}");
+}
+
+#[test]
+fn update_at_the_current_commit_changes_nothing() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, None);
+    let (code, _, err) = run(
+        gh.path(),
+        &s.server,
+        s.cache.path(),
+        &["fixups", "update", "--rev", "v1"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    let before = tree(gh.path());
+
+    let (code, out, err) = run(
+        gh.path(),
+        &s.server,
+        s.cache.path(),
+        &["fixups", "update", "--rev", "v1"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(out, format!("{VALUE} is already at {SHA}\n"));
+    assert_eq!(tree(gh.path()), before);
+}
+
+#[test]
+fn update_retakes_a_stale_snapshot_at_the_current_pin() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, Some(SHA));
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["vendor"]);
+    assert_eq!(code, Some(0), "{err}");
+    std::fs::remove_dir_all(snapshot_dir(gh.path()).join("ms")).unwrap();
+
+    let (code, out, err) = run(
+        gh.path(),
+        &s.server,
+        s.cache.path(),
+        &["fixups", "update", "--rev", SHA],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.starts_with("github.com/acme/pudu-fixups: 1234567 -> 1234567\n"),
+        "{out}"
+    );
+    assert!(snapshot_dir(gh.path()).join("ms/fixups.toml").is_file());
+}
+
+#[test]
+fn update_to_an_invalid_registry_commit_changes_nothing() {
+    let s = setup();
+    serve(&s.server, SHA, registry_tarball(s.registry.path(), SHA));
+    let bad = tempfile::tempdir().unwrap();
+    good_registry(bad.path());
+    registry_file(bad.path(), "ms/fixups.toml", "visibility = [\"PUBLIC\"]\n");
+    serve(&s.server, OTHER, registry_tarball(bad.path(), OTHER));
+    resolve_mock(&s.server, "HEAD", OTHER);
+
+    let gh = project(&s.server, Some(SHA));
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["vendor"]);
+    assert_eq!(code, Some(0), "{err}");
+    let before = tree(gh.path());
+
+    let (code, out, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(3), "{err}");
+    assert_eq!(out, "");
+    assert_eq!(tree(gh.path()), before);
+}
+
+#[test]
+fn a_tag_in_pudu_toml_does_not_stop_update() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, Some("v1"));
+    // The other commands refuse it...
+    let (code, _, _) = run(gh.path(), &s.server, s.cache.path(), &["config", "check"]);
+    assert_eq!(code, Some(3));
+    // ... and `update` replaces it.
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(0), "{err}");
+    let toml = std::fs::read_to_string(gh.path().join("pudu.toml")).unwrap();
+    assert!(toml.ends_with(&pin_line(OTHER)), "{toml}");
+    assert!(!toml.contains("\"v1\""), "{toml}");
+}
+
+#[test]
+fn update_needs_a_github_registry() {
+    let s = setup();
+    let gh = project(&s.server, None);
+    set_fixups(gh.path(), None, None);
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("GitHub"), "{err}");
+
+    set_fixups(
+        gh.path(),
+        Some(&format!("file://{}", s.registry.path().display())),
+        None,
+    );
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(3), "{err}");
+    assert!(err.contains("pudu vendor"), "{err}");
+}
+
+#[test]
+fn update_with_no_network_needs_the_commit_cached_and_a_hash() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    // Warm the cache with the newer commit.
+    let warm = project(&s.server, None);
+    let (code, _, err) = run(
+        warm.path(),
+        &s.server,
+        s.cache.path(),
+        &["fixups", "update"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+
+    let cold = project(&s.server, None);
+    let (code, out, err) = run(
+        cold.path(),
+        &s.server,
+        s.cache.path(),
+        &["--no-network", "fixups", "update", "--rev", OTHER],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("(unpinned) -> abcdef1"), "{out}");
+
+    let again = project(&s.server, None);
+    let (code, _, err) = run(
+        again.path(),
+        &s.server,
+        s.cache.path(),
+        &["--no-network", "fixups", "update", "--rev", "main"],
+    );
+    assert_eq!(code, Some(3), "{err}");
+    assert!(
+        !std::fs::read_to_string(again.path().join("pudu.toml"))
+            .unwrap()
+            .contains("registry_rev")
+    );
+}
+
+#[test]
+fn fixups_alone_is_a_usage_error_that_prints_the_subcommands() {
+    let s = setup();
+    let gh = project(&s.server, None);
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("show") && err.contains("update"), "{err}");
+    assert!(!err.contains("not implemented"), "{err}");
+}
