@@ -296,9 +296,28 @@ fn check_package(name: &str, dir: &Path, errors: &mut Vec<FixupError>) -> Option
 /// copy each one's `fixups.toml` and overlay directories into `dest/<name>/`
 /// and write `dest/snapshot.toml`. Every problem found is returned and
 /// nothing is written when there is one. `dest` must be empty or absent.
+/// `rev` is recorded in the manifest. Paths in a returned error that lie
+/// under `registry` are written under `shown` instead.
 pub fn stage(
     registry: &Path,
+    shown: &Path,
     registry_value: &str,
+    rev: Option<&str>,
+    lockfile_names: &BTreeSet<String>,
+    dest: &Path,
+) -> Result<Manifest, Vec<FixupError>> {
+    stage_inner(registry, registry_value, rev, lockfile_names, dest).map_err(|mut errors| {
+        for e in &mut errors {
+            e.remap_paths(registry, shown);
+        }
+        errors
+    })
+}
+
+fn stage_inner(
+    registry: &Path,
+    registry_value: &str,
+    rev: Option<&str>,
     lockfile_names: &BTreeSet<String>,
     dest: &Path,
 ) -> Result<Manifest, Vec<FixupError>> {
@@ -369,7 +388,7 @@ pub fn stage(
 
     let manifest = Manifest {
         registry: registry_value.to_string(),
-        rev: None,
+        rev: rev.map(str::to_string),
         index,
         packages: hashes,
     };
@@ -468,6 +487,7 @@ fn unexpected_files(dir: &Path) -> Vec<String> {
 pub fn staleness(
     third_party_dir: &Path,
     registry_value: Option<&str>,
+    rev: Option<&str>,
     lockfile_names: &BTreeSet<String>,
 ) -> io::Result<Vec<String>> {
     let dir = third_party_dir.join(DIR);
@@ -507,6 +527,17 @@ pub fn staleness(
             m.registry
         )),
         _ => {}
+    }
+    if let (Some(registry), Some(m)) = (registry_value, &manifest)
+        && m.registry == registry
+        && m.rev.as_deref() != rev
+    {
+        let show = |r: Option<&str>| r.map_or("no commit".to_string(), |r| format!("`{r}`"));
+        reasons.push(format!(
+            "the snapshot was taken at {}, but pudu.toml pins {}",
+            show(m.rev.as_deref()),
+            show(rev)
+        ));
     }
 
     let have: BTreeSet<&str> = found
@@ -667,7 +698,15 @@ mod tests {
     fn stage_copies_only_lockfile_packages_and_their_overlays() {
         let r = registry();
         let dest = tempfile::tempdir().unwrap();
-        let m = stage(r.path(), "file:///r", &names(&["a", "@s/c"]), dest.path()).unwrap();
+        let m = stage(
+            r.path(),
+            r.path(),
+            "file:///r",
+            None,
+            &names(&["a", "@s/c"]),
+            dest.path(),
+        )
+        .unwrap();
         assert_eq!(m.index, ["@s/c", "a", "b"]);
         assert_eq!(m.registry, "file:///r");
         assert_eq!(m.packages.keys().collect::<Vec<_>>(), ["@s/c", "a"]);
@@ -686,7 +725,15 @@ mod tests {
     fn stage_with_no_applicable_package_still_writes_the_manifest() {
         let r = registry();
         let dest = tempfile::tempdir().unwrap();
-        let m = stage(r.path(), "file:///r", &names(&["zzz"]), dest.path()).unwrap();
+        let m = stage(
+            r.path(),
+            r.path(),
+            "file:///r",
+            None,
+            &names(&["zzz"]),
+            dest.path(),
+        )
+        .unwrap();
         assert!(m.packages.is_empty());
         assert_eq!(m.index, ["@s/c", "a", "b"]);
         assert!(dest.path().join(MANIFEST).is_file());
@@ -703,7 +750,15 @@ mod tests {
         );
         write(r.path(), "fixups/b/fixups.toml", "bogus = 1\n");
         let dest = tempfile::tempdir().unwrap();
-        let errs = stage(r.path(), "x", &names(&["a", "b"]), dest.path()).unwrap_err();
+        let errs = stage(
+            r.path(),
+            r.path(),
+            "x",
+            None,
+            &names(&["a", "b"]),
+            dest.path(),
+        )
+        .unwrap_err();
         assert_eq!(errs.len(), 2, "{errs:?}");
         assert!(
             matches!(&errs[0], FixupError::CommunityForbidden { key, .. } if key == "replace_with")
@@ -716,7 +771,7 @@ mod tests {
         let r = registry();
         write(r.path(), "fixups/a/fixups.toml", "overlay = \"nope\"\n");
         let dest = tempfile::tempdir().unwrap();
-        let errs = stage(r.path(), "x", &names(&["a"]), dest.path()).unwrap_err();
+        let errs = stage(r.path(), r.path(), "x", None, &names(&["a"]), dest.path()).unwrap_err();
         assert!(
             matches!(&errs[..], [FixupError::BadOverlay { .. }]),
             "{errs:?}"
@@ -735,7 +790,8 @@ mod tests {
             );
             std::fs::create_dir_all(r.path().join("fixups/a/x")).unwrap();
             let dest = tempfile::tempdir().unwrap();
-            let errs = stage(r.path(), "x", &names(&["a"]), dest.path()).unwrap_err();
+            let errs =
+                stage(r.path(), r.path(), "x", None, &names(&["a"]), dest.path()).unwrap_err();
             match &errs[..] {
                 [FixupError::BadOverlay { path, .. }] => {
                     assert_eq!(path, &r.path().join("fixups/a/fixups.toml"), "{overlay}");
@@ -750,7 +806,7 @@ mod tests {
         let r = registry();
         write(r.path(), "fixups/b/fixups.toml", "bogus = 1\n");
         let dest = tempfile::tempdir().unwrap();
-        let m = stage(r.path(), "x", &names(&["a"]), dest.path()).unwrap();
+        let m = stage(r.path(), r.path(), "x", None, &names(&["a"]), dest.path()).unwrap();
         assert_eq!(m.index, ["@s/c", "a", "b"]);
     }
 
@@ -759,7 +815,7 @@ mod tests {
         let r = registry();
         let dest = tempfile::tempdir().unwrap();
         write(dest.path(), "old", "1");
-        let errs = stage(r.path(), "x", &names(&["a"]), dest.path()).unwrap_err();
+        let errs = stage(r.path(), r.path(), "x", None, &names(&["a"]), dest.path()).unwrap_err();
         assert!(matches!(
             &errs[..],
             [FixupError::SnapshotDestNotEmpty { .. }]
@@ -772,21 +828,21 @@ mod tests {
         let r = registry();
         std::os::unix::fs::symlink("/etc/hostname", r.path().join("fixups/a/files/link")).unwrap();
         let dest = tempfile::tempdir().unwrap();
-        let errs = stage(r.path(), "x", &names(&["a"]), dest.path()).unwrap_err();
+        let errs = stage(r.path(), r.path(), "x", None, &names(&["a"]), dest.path()).unwrap_err();
         assert!(
             matches!(&errs[..], [FixupError::SymlinkInRegistry { path }] if path.ends_with("files/link")),
             "{errs:?}"
         );
         // A symlink in a package the lockfile does not use is not looked at.
         let dest = tempfile::tempdir().unwrap();
-        stage(r.path(), "x", &names(&["b"]), dest.path()).unwrap();
+        stage(r.path(), r.path(), "x", None, &names(&["b"]), dest.path()).unwrap();
     }
 
     #[test]
     fn a_registry_without_a_fixups_directory_is_an_error() {
         let r = tempfile::tempdir().unwrap();
         let dest = tempfile::tempdir().unwrap();
-        let errs = stage(r.path(), "x", &names(&["a"]), dest.path()).unwrap_err();
+        let errs = stage(r.path(), r.path(), "x", None, &names(&["a"]), dest.path()).unwrap_err();
         assert!(matches!(
             &errs[..],
             [FixupError::RegistryHasNoFixups { .. }]
@@ -803,7 +859,7 @@ mod tests {
         let t = r.path().join("fixups/a/fixups.toml");
         std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o600)).unwrap();
         let dest = tempfile::tempdir().unwrap();
-        stage(r.path(), "x", &names(&["a"]), dest.path()).unwrap();
+        stage(r.path(), r.path(), "x", None, &names(&["a"]), dest.path()).unwrap();
         let mode = |p: &str| {
             std::fs::metadata(dest.path().join(p))
                 .unwrap()
@@ -822,12 +878,20 @@ mod tests {
         let r = registry();
         let tp = tempfile::tempdir().unwrap();
         let lock = names(&["a", "@s/c"]);
-        stage(r.path(), "file:///r", &lock, &tp.path().join(DIR)).unwrap();
+        stage(
+            r.path(),
+            r.path(),
+            "file:///r",
+            None,
+            &lock,
+            &tp.path().join(DIR),
+        )
+        .unwrap();
         (tp, lock)
     }
 
     fn stale(tp: &Path, registry: Option<&str>, lock: &BTreeSet<String>) -> Vec<String> {
-        staleness(tp, registry, lock).unwrap()
+        staleness(tp, registry, None, lock).unwrap()
     }
 
     #[test]
@@ -948,5 +1012,91 @@ mod tests {
         let reasons = stale(tp.path(), Some("file:///r"), &lock);
         assert_eq!(reasons.len(), 2, "{reasons:?}");
         assert_eq!(reasons, stale(tp.path(), Some("file:///r"), &lock));
+    }
+
+    // --- the commit pin ---
+
+    #[test]
+    fn stage_records_the_rev_only_when_given() {
+        let r = registry();
+        let d1 = tempfile::tempdir().unwrap();
+        let m = stage(
+            r.path(),
+            r.path(),
+            "x",
+            Some("abc"),
+            &names(&["a"]),
+            d1.path(),
+        )
+        .unwrap();
+        assert_eq!(m.rev.as_deref(), Some("abc"));
+        let text = std::fs::read_to_string(d1.path().join(MANIFEST)).unwrap();
+        assert_eq!(Manifest::parse(&text).unwrap().rev.as_deref(), Some("abc"));
+        let d2 = tempfile::tempdir().unwrap();
+        let m = stage(r.path(), r.path(), "x", None, &names(&["a"]), d2.path()).unwrap();
+        assert_eq!(m.rev, None);
+        let text = std::fs::read_to_string(d2.path().join(MANIFEST)).unwrap();
+        assert!(!text.contains("rev"), "{text}");
+    }
+
+    #[test]
+    fn stage_errors_name_the_shown_root_not_the_real_one() {
+        let shown = Path::new("github.com/a/b@1234567");
+        let real = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let errs = stage(real.path(), shown, "x", None, &names(&["a"]), dest.path()).unwrap_err();
+        let text = errs.iter().map(|e| e.to_string()).collect::<String>();
+        assert!(text.contains("github.com/a/b@1234567"), "{text}");
+        assert!(!text.contains(real.path().to_str().unwrap()), "{text}");
+
+        let r = tempfile::tempdir().unwrap();
+        write(r.path(), "fixups/a/fixups.toml", "bogus = 1\n");
+        let errs = stage(r.path(), shown, "x", None, &names(&["a"]), dest.path()).unwrap_err();
+        let text = errs.iter().map(|e| e.to_string()).collect::<String>();
+        assert!(text.contains("github.com/a/b@1234567/fixups/"), "{text}");
+        assert!(!text.contains(r.path().to_str().unwrap()), "{text}");
+    }
+
+    fn rev_snapshot(rev: Option<&str>) -> (tempfile::TempDir, BTreeSet<String>) {
+        let r = registry();
+        let tp = tempfile::tempdir().unwrap();
+        let lock = names(&["a", "@s/c"]);
+        stage(
+            r.path(),
+            r.path(),
+            "github.com/o/r",
+            rev,
+            &lock,
+            &tp.path().join(DIR),
+        )
+        .unwrap();
+        (tp, lock)
+    }
+
+    #[test]
+    fn staleness_compares_the_pinned_commit() {
+        let reg = Some("github.com/o/r");
+        let (tp, lock) = rev_snapshot(Some("bbb"));
+        assert!(
+            staleness(tp.path(), reg, Some("bbb"), &lock)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            staleness(tp.path(), reg, Some("aaa"), &lock).unwrap(),
+            ["the snapshot was taken at `bbb`, but pudu.toml pins `aaa`"]
+        );
+        assert_eq!(
+            staleness(tp.path(), reg, None, &lock).unwrap(),
+            ["the snapshot was taken at `bbb`, but pudu.toml pins no commit"]
+        );
+        let (tp, lock) = rev_snapshot(None);
+        assert_eq!(
+            staleness(tp.path(), reg, Some("aaa"), &lock).unwrap(),
+            ["the snapshot was taken at no commit, but pudu.toml pins `aaa`"]
+        );
+        // A different registry is reported once, not also as a rev change.
+        let reasons = staleness(tp.path(), Some("github.com/x/y"), Some("aaa"), &lock).unwrap();
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
     }
 }

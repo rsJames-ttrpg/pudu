@@ -125,7 +125,14 @@ fn stage_snapshot(config: &Config, graph: &Graph, third_party_dir: &Path) -> Res
                 third_party_dir.display()
             )
         })?;
-    match snapshot::stage(registry, &value, &lockfile_names(graph), staging.path()) {
+    match snapshot::stage(
+        registry,
+        registry,
+        &value,
+        None,
+        &lockfile_names(graph),
+        staging.path(),
+    ) {
         Ok(_) => Ok(Snapshot::Install(staging)),
         Err(errors) => {
             for e in &errors {

@@ -128,6 +128,10 @@ pub fn load_fixups_checked(config: &Config, graph: &Graph) -> Result<FixupSet> {
     let reasons = crate::fixup::snapshot::staleness(
         &third_party_dir,
         registry_value(config).as_deref(),
+        match config.fixups.registry {
+            FixupRegistry::Github { .. } => config.fixups.registry_rev.as_deref(),
+            _ => None,
+        },
         &lockfile_names(graph),
     )
     .with_context(|| {
