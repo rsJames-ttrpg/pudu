@@ -5,6 +5,7 @@ pub mod config_check;
 pub mod context;
 pub mod debug;
 pub mod fixups;
+pub mod fixups_update;
 pub mod init;
 pub mod stub;
 pub mod toolchain;
@@ -81,10 +82,11 @@ pub enum Commands {
         #[arg(long)]
         check: bool,
     },
-    /// Show a package's fixup; the registry commands are not implemented yet.
+    /// Show a package's fixup, or move the community registry's pin.
+    #[command(arg_required_else_help = true)]
     Fixups {
         #[command(subcommand)]
-        command: Option<FixupsCommands>,
+        command: FixupsCommands,
     },
     /// Cross-check the lockfile against advisories. [UNIMPLEMENTED — Phase 2]
     Audit,
@@ -113,6 +115,15 @@ pub enum FixupsCommands {
     Show {
         /// Package name, e.g. `debug` or `@scope/name`.
         package: String,
+    },
+    /// Resolve a registry revision to a commit, re-vendor at it, and pin it.
+    Update {
+        /// Branch, tag or commit to move to; the default branch if omitted.
+        #[arg(long, value_name = "REV")]
+        rev: Option<String>,
+        /// Maximum parallel downloads.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        jobs: usize,
     },
 }
 
@@ -153,10 +164,12 @@ impl Cli {
             },
             Commands::Vendor { check, jobs } => vendor::run(check, jobs, no_network, verbose),
             Commands::Buckify { check } => buckify::run(check, verbose),
-            Commands::Fixups {
-                command: Some(FixupsCommands::Show { package }),
-            } => fixups::show(&package),
-            Commands::Fixups { command: None } => Err(stub::unimplemented("fixups", "S7/S8")),
+            Commands::Fixups { command } => match command {
+                FixupsCommands::Show { package } => fixups::show(&package),
+                FixupsCommands::Update { rev, jobs } => {
+                    fixups_update::run(rev, jobs, no_network, verbose)
+                }
+            },
             Commands::Audit => Err(stub::unimplemented("audit", "Phase 2")),
             Commands::Unused => Err(stub::unimplemented("unused", "Phase 2")),
             Commands::Debug { command } => match command {

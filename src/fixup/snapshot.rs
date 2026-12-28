@@ -111,7 +111,7 @@ fn is_executable(_meta: &Metadata) -> bool {
 
 /// Every regular file under `dir` as `(relative path with `/`, path)`,
 /// sorted by relative path. Anything else is not followed or listed.
-fn regular_files(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+pub(crate) fn regular_files(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;

@@ -357,13 +357,6 @@ fn show_with_an_empty_fixup_prints_just_the_header() {
 }
 
 #[test]
-fn other_fixups_subcommands_stay_unimplemented() {
-    let tmp = fixture();
-    let out = common::pudu(tmp.path()).arg("fixups").output().unwrap();
-    assert_eq!(out.status.code(), Some(4));
-}
-
-#[test]
 fn show_works_for_a_scoped_package() {
     let tmp = fixture();
     fixup(

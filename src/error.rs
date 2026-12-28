@@ -81,6 +81,24 @@ pub enum CliError {
     )]
     RegistryUnpinned { value: String },
 
+    #[error("`pudu fixups update` needs a GitHub registry, but `[fixups] registry` is {}", describe_registry(.value))]
+    #[diagnostic(
+        code(pudu::fixups::update_needs_github),
+        help("{}", update_help(.value))
+    )]
+    UpdateNeedsGithubRegistry { value: Option<String> },
+
+    #[error("the snapshot was installed at commit {sha}, but pudu.toml could not be updated")]
+    #[diagnostic(
+        code(pudu::fixups::pin_write_failed),
+        help("add `registry_rev = \"{sha}\"` to the `[fixups]` table of pudu.toml yourself")
+    )]
+    PinWriteFailed {
+        sha: String,
+        #[source]
+        source: std::io::Error,
+    },
+
     #[error("{path} already exists; pass --force to overwrite")]
     #[diagnostic(code(pudu::init::config_exists))]
     ConfigExists { path: PathBuf },
@@ -123,6 +141,22 @@ pub enum CliError {
     },
 }
 
+fn describe_registry(value: &Option<String>) -> String {
+    match value {
+        Some(v) => format!("`{v}`"),
+        None => "`none`".to_string(),
+    }
+}
+
+fn update_help(value: &Option<String>) -> &'static str {
+    match value {
+        Some(_) => {
+            "a local registry is read directly by `pudu vendor`; point `registry` at `github.com/<owner>/<repo>` to pin commits"
+        }
+        None => "set `registry = \"github.com/<owner>/<repo>\"` under `[fixups]` in pudu.toml",
+    }
+}
+
 impl CliError {
     /// Whether the subcommand already printed the detail, so `main` must not
     /// render this error a second time. `config check` prints one diagnostic
@@ -139,7 +173,9 @@ impl CliError {
         match self {
             CliError::Unimplemented { .. } => ExitCode::Unimplemented,
             CliError::ConfigExists { .. } | CliError::BadDirectory { .. } => ExitCode::Usage,
+            CliError::PinWriteFailed { .. } => ExitCode::Internal,
             CliError::ConfigUnreadable { .. }
+            | CliError::UpdateNeedsGithubRegistry { .. }
             | CliError::ConfigInvalid { .. }
             | CliError::FixupsInvalid { .. }
             | CliError::RegistryUnpinned { .. }
