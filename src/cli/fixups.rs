@@ -2,11 +2,12 @@
 //! package, as TOML. Read-only: no network, no writes.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use semver::Version;
 
-use crate::cli::context::{load_fixups, load_validated};
+use crate::cli::context::{load_fixups, load_validated, reject_git_registry};
 use crate::error::CliError;
 use crate::lock::Graph;
 
@@ -19,8 +20,27 @@ fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
     key(a).cmp(&key(b))
 }
 
+/// `# <heading>: <path relative to pudu.toml's directory>`, the file's text
+/// with trailing whitespace trimmed, and one blank line.
+fn layer_block(heading: &str, path: &Path, base: &Path) -> Result<String> {
+    let rel: Vec<_> = path
+        .strip_prefix(base)
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(format!(
+        "# {heading}: {}\n{}\n\n",
+        rel.join("/"),
+        text.trim_end()
+    ))
+}
+
 pub fn show(package: &str) -> Result<()> {
     let (config, lockfile) = load_validated()?;
+    reject_git_registry(&config)?;
     let graph = Graph::build(&lockfile)?;
     let fixups = load_fixups(&config, &graph)?;
 
@@ -46,6 +66,22 @@ pub fn show(package: &str) -> Result<()> {
         return Ok(());
     }
 
+    // With a community layer, each layer's file as it is on disk comes first.
+    let mut out = String::new();
+    let (community, local, replaced) = fixups.layers(package);
+    if let Some(community) = community {
+        let base = std::env::current_dir()?;
+        let heading = if replaced {
+            "community (replaced by the local fixup)"
+        } else {
+            "community"
+        };
+        out.push_str(&layer_block(heading, community, &base)?);
+        if let Some(local) = local {
+            out.push_str(&layer_block("local", local, &base)?);
+        }
+    }
+
     let mut blocks = Vec::new();
     for (version, key) in versions {
         // `validate` requires at least one platform; names iterate sorted.
@@ -65,7 +101,7 @@ pub fn show(package: &str) -> Result<()> {
             }
         }
     }
-    println!("{}", blocks.join("\n").trim_end_matches('\n'));
+    println!("{out}{}", blocks.join("\n").trim_end_matches('\n'));
     Ok(())
 }
 

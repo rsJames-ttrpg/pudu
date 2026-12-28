@@ -74,6 +74,15 @@ pub enum CliError {
     )]
     Unimplemented { verb: String, stage: String },
 
+    #[error("the git fixup registry `{value}` is not implemented yet (planned for S8b)")]
+    #[diagnostic(
+        code(pudu::fixups::git_registry),
+        help(
+            "set `[fixups] registry` to a `file://` path or to \"none\"; `pudu config check` still accepts the git form"
+        )
+    )]
+    GitRegistryUnimplemented { value: String },
+
     #[error("{path} already exists; pass --force to overwrite")]
     #[diagnostic(code(pudu::init::config_exists))]
     ConfigExists { path: PathBuf },
@@ -130,7 +139,9 @@ impl CliError {
 
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            CliError::Unimplemented { .. } => ExitCode::Unimplemented,
+            CliError::Unimplemented { .. } | CliError::GitRegistryUnimplemented { .. } => {
+                ExitCode::Unimplemented
+            }
             CliError::ConfigExists { .. } | CliError::BadDirectory { .. } => ExitCode::Usage,
             CliError::ConfigUnreadable { .. }
             | CliError::ConfigInvalid { .. }
@@ -300,6 +311,15 @@ pub enum ConfigError {
     )]
     BadWorkspacePackageTarget { name: String },
 
+    #[error("`[fixups].registry_rev` is set, but the registry is a `file://` directory")]
+    #[diagnostic(
+        code(pudu::config::registry_rev_with_file_registry),
+        help(
+            "a directory has no revisions: remove `registry_rev`, which applies to a git registry"
+        )
+    )]
+    RegistryRevWithFileRegistry,
+
     #[error("`[workspace.targets]` names `{importer}`, which is not an importer in the lockfile")]
     #[diagnostic(
         code(pudu::config::unknown_workspace_importer),
@@ -333,6 +353,16 @@ pub enum ConfigWarning {
         help("set `[fixups].registry_rev` so fixups resolve reproducibly")
     )]
     UnpinnedFixupRegistry,
+
+    #[error("`[fixups].registry` is a local directory, read again by each `pudu vendor`")]
+    #[diagnostic(
+        severity(Warning),
+        code(pudu::config::unpinned_local_fixup_registry),
+        help(
+            "a change in the directory is picked up by the next `pudu vendor`; `buckify` uses the committed snapshot under `community-fixups/`"
+        )
+    )]
+    UnpinnedLocalFixupRegistry,
 }
 
 // --- Workspace errors ------------------------------------------------------
@@ -428,6 +458,49 @@ pub enum FixupError {
     #[diagnostic(code(pudu::fixup::not_supported_yet))]
     NotSupportedYet { path: PathBuf, key: String },
 
+    #[error("fixup file {}: `{key}` is only allowed at the top level, not in a `cfg(...)` section", path.display())]
+    #[diagnostic(code(pudu::fixup::top_level_only))]
+    TopLevelOnly { path: PathBuf, key: String },
+
+    #[error("community fixup file {}: `{key}` is not allowed in a community fixup", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::community_forbidden),
+        help("a community fixup cannot name a target or a platform in your repository")
+    )]
+    CommunityForbidden { path: PathBuf, key: String },
+
+    #[error("community fixup file {}: `runtime_env` value of `{name}` contains `$(`, which a community fixup cannot hold", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::community_forbidden),
+        help(
+            "`runtime_env` is allowed in a community fixup, but a `$(location ...)` value names a target in your repository; use a plain value"
+        )
+    )]
+    CommunityEnvMacro { path: PathBuf, name: String },
+
+    #[error("fixup registry {} has no `fixups` directory", path.display())]
+    #[diagnostic(
+        code(pudu::fixup::registry_empty),
+        help("a registry holds `fixups/<package>/fixups.toml`")
+    )]
+    RegistryHasNoFixups { path: PathBuf },
+
+    #[error("{} is a symbolic link, which a community fixup directory cannot hold", path.display())]
+    #[diagnostic(code(pudu::fixup::registry_symlink))]
+    SymlinkInRegistry { path: PathBuf },
+
+    #[error("cannot copy {} into the community fixup snapshot", path.display())]
+    #[diagnostic(code(pudu::fixup::snapshot_io))]
+    SnapshotIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("the community fixup snapshot directory {} is not empty", path.display())]
+    #[diagnostic(code(pudu::fixup::snapshot_dest_not_empty))]
+    SnapshotDestNotEmpty { path: PathBuf },
+
     #[error(
         "fixup file {}: `replace_deps` is not supported; set `replace_with` in the fixup of the package to replace",
         path.display()
@@ -502,6 +575,42 @@ pub enum FixupError {
         version: String,
         /// The conflicting fields, each already in backticks.
         fields: Vec<String>,
+    },
+
+    #[error(
+        "fixup file {} sets `replace_with` for `{package}@{version}`, but the community fixup {} \
+         also sets {}",
+        path.display(),
+        community.display(),
+        fields.join(" and ")
+    )]
+    #[diagnostic(
+        code(pudu::fixup::replace_with_over_community),
+        help("set replace_community = true in the local fixup")
+    )]
+    ReplaceWithOverCommunity {
+        path: PathBuf,
+        community: PathBuf,
+        package: String,
+        version: String,
+        /// The fields the community layer adds, each already in backticks.
+        fields: Vec<String>,
+    },
+
+    #[error(
+        "fixup file {} is not allowed: `allow_local_overrides` is false and {} already fixes \
+         `{package}`",
+        path.display(),
+        community.display()
+    )]
+    #[diagnostic(
+        code(pudu::fixup::local_override_forbidden),
+        help("remove the local fixup, or set `allow_local_overrides = true` in pudu.toml")
+    )]
+    LocalOverrideForbidden {
+        path: PathBuf,
+        community: PathBuf,
+        package: String,
     },
 
     #[error(
@@ -617,6 +726,27 @@ pub enum FixupWarning {
         package: String,
         dependency: String,
     },
+
+    #[error(
+        "community fixup file {}: `omit_deps` names `{dependency}`, which no version of `{package}` depends on",
+        path.display()
+    )]
+    #[diagnostic(
+        severity(Warning),
+        code(pudu::fixup::community_omitted_dependency_absent)
+    )]
+    CommunityOmittedDependencyAbsent {
+        path: PathBuf,
+        package: String,
+        dependency: String,
+    },
+
+    #[error(
+        "fixup file {}: `replace_community` is set, but there is no community fixup for `{package}`",
+        path.display()
+    )]
+    #[diagnostic(severity(Warning), code(pudu::fixup::replace_community_unused))]
+    ReplaceCommunityWithoutCommunity { path: PathBuf, package: String },
 }
 
 fn in_section(section: &Option<String>) -> String {
@@ -670,6 +800,9 @@ impl FixupError {
             P::EnvPath => Self::EnvPath { path },
             P::EnvReserved { name } => Self::EnvReserved { path, name },
             P::ReplaceDeps => Self::ReplaceDeps { path },
+            P::TopLevelOnly { key } => Self::TopLevelOnly { path, key },
+            P::CommunityForbidden { key } => Self::CommunityForbidden { path, key },
+            P::CommunityEnvMacro { name } => Self::CommunityEnvMacro { path, name },
             P::WrongType { key, expected } => Self::WrongType {
                 path,
                 key,
@@ -1017,6 +1150,14 @@ pub enum VendorError {
     )]
     Stale { differences: Vec<String> },
 
+    #[error("the community fixup snapshot is out of date ({} reason(s))", reasons.len())]
+    #[diagnostic(
+        severity(Error),
+        code(pudu::vendor::snapshot_stale),
+        help("run `pudu vendor` to refresh `community-fixups`, and commit the result")
+    )]
+    SnapshotStale { reasons: Vec<String> },
+
     #[error(
         "{} package(s) use a dependency source pudu cannot verify: {}",
         packages.len(),
@@ -1144,7 +1285,7 @@ fn http_help(status: u16) -> String {
 impl VendorError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            VendorError::Stale { .. } => ExitCode::Stale,
+            VendorError::Stale { .. } | VendorError::SnapshotStale { .. } => ExitCode::Stale,
             // A registry that is down or refusing, and either half of the
             // cache being unusable, are properties of the environment rather
             // than of the user's input, so these stay unclassified rather
@@ -1665,6 +1806,18 @@ mod tests {
             fields: fields.iter().map(|f| format!("`{f}`")).collect(),
         }
         .to_string()
+    }
+
+    #[test]
+    fn the_community_env_message_blames_the_value_not_the_key() {
+        let e = FixupError::CommunityEnvMacro {
+            path: PathBuf::from("community-fixups/a/fixups.toml"),
+            name: "TOOL".into(),
+        };
+        let text = e.to_string();
+        assert!(text.contains("`runtime_env` value of `TOOL`"), "{text}");
+        assert!(text.contains("$("), "{text}");
+        assert!(!text.contains("is not allowed"), "{text}");
     }
 
     #[test]
