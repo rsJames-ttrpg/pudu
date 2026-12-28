@@ -107,10 +107,13 @@ pub fn lockfile_names(graph: &Graph) -> BTreeSet<String> {
         .collect()
 }
 
-/// The git registry arrives in S8b; refuse it where it would be read.
-pub fn reject_git_registry(config: &Config) -> Result<()> {
-    if matches!(config.fixups.registry, FixupRegistry::Github { .. }) {
-        return Err(CliError::GitRegistryUnimplemented {
+/// A GitHub registry must be pinned to a commit before anything reads it.
+/// A no-op for `none`, `file://`, and a pinned GitHub registry.
+pub fn require_pin(config: &Config) -> Result<()> {
+    if matches!(config.fixups.registry, FixupRegistry::Github { .. })
+        && config.fixups.registry_rev.is_none()
+    {
+        return Err(CliError::RegistryUnpinned {
             value: registry_value(config).unwrap_or_default(),
         }
         .into());
@@ -123,7 +126,7 @@ pub fn reject_git_registry(config: &Config) -> Result<()> {
 /// against `pudu.toml` and the lockfile first, without reading the registry,
 /// and every reason it is out of date is reported together (exit 5).
 pub fn load_fixups_checked(config: &Config, graph: &Graph) -> Result<FixupSet> {
-    reject_git_registry(config)?;
+    require_pin(config)?;
     let third_party_dir = std::env::current_dir()?.join(&config.third_party_dir);
     let reasons = crate::fixup::snapshot::staleness(
         &third_party_dir,

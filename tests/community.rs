@@ -513,23 +513,6 @@ fn fixups_show_is_unchanged_without_a_community_layer() {
     assert_eq!(stdout_of(&after), expected);
 }
 
-#[test]
-fn a_git_registry_is_not_implemented_yet() {
-    let tmp = fixture();
-    set_registry(&tmp, "github.com/example/fixups");
-    for args in [
-        &["vendor", "--no-network"][..],
-        &["buckify"],
-        &["fixups", "show", "ms"],
-    ] {
-        let out = pudu(&tmp, args);
-        let err = stderr_of(&out);
-        assert_eq!(out.status.code(), Some(4), "{args:?}: {err}");
-        assert!(err.contains("S8b"), "{err}");
-    }
-    ok(&pudu(&tmp, &["config", "check"]));
-}
-
 /// The committed snapshot of `08-community-fixup` is what `vendor` makes of
 /// the fixture's own `registry/`: nothing was edited by hand. Only the
 /// manifest's `registry` line differs, since the committed one is a
