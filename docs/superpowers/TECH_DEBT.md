@@ -141,6 +141,9 @@ accumulates every unclaimed row is a wish, not a plan.
 | TD-S8a-09 | 2026-12-28 | unscheduled | `pudu fixups show` and `pudu debug` read the snapshot as it is, without the staleness check, so a stale or hand-edited snapshot is shown without a note. |
 | TD-S8b-01 | 2026-12-28 | unscheduled | A fixup registry must be a public repository on github.com: there is no token for a private one and no other git host. |
 | TD-S8b-02 | 2026-12-28 | unscheduled | A cache entry is trusted on a hit, with no re-verification, and the tarball has no checksum (GitHub does not promise byte-stable archives): what is trusted is TLS to GitHub and the commit hash in the URL, and what is reviewed is the snapshot diff in the repository. |
-| TD-S8b-03 | 2026-12-28 | unscheduled | The fixup cache (`<cache>/fixups/<sha>/`) is never pruned. |
+| TD-S8b-03 | 2026-12-28 | unscheduled | The fixup cache (`<cache>/fixups/<sha>/`) is never pruned, and a fetch that is killed part-way leaves a `<cache>/fixups/.tmp-*` directory behind. |
 | TD-S8b-04 | 2026-12-28 | unscheduled | `pudu fixups update` shows file-level differences only (which files of a package were added, changed or removed); line-level differences are left to `git diff` afterwards. |
 | TD-S8b-05 | 2026-12-28 | unscheduled | Entries outside `fixups/` in the registry archive are decompressed and discarded without a size cap, so a hostile archive can cost CPU time (the 64 MiB limit on the compressed download still applies); the limits on unpacked bytes and entries cover only what is written under `fixups/`. |
+| TD-S8b-06 | 2026-12-28 | unscheduled | `pudu fixups update` writes the pin through a temporary file and a rename, so a `pudu.toml` that is a symbolic link is replaced by a regular file. |
+| TD-S8b-07 | 2026-12-28 | unscheduled | The pin line `pudu fixups update` inserts ignores the indentation of the `[fixups]` table, a `pudu.toml` that lacked a final newline gains one, and a UTF-8 byte-order mark in `pudu.toml` is untested. |
+| TD-S8b-08 | 2026-12-28 | unscheduled | `RegistryError::Cache` and the I/O errors from staging a snapshot can name a path inside the cache or a `.pudu-community-*` directory. |

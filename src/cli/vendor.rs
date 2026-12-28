@@ -140,8 +140,9 @@ fn stage_snapshot(
         FixupRegistry::None => return Ok(Snapshot::Remove),
         FixupRegistry::File(path) => (path.clone(), path.clone(), None),
         FixupRegistry::Github { owner, repo } => {
-            require_pin(config)?;
-            let sha = config.fixups.registry_rev.clone().unwrap_or_default();
+            let sha = require_pin(config)?
+                .expect("a pinned GitHub registry has a commit")
+                .to_string();
             let reg = GithubRegistry {
                 owner: owner.clone(),
                 repo: repo.clone(),

@@ -101,6 +101,12 @@ pub fn resolve(
     if is_commit_hash(rev) {
         return Ok(rev.to_string());
     }
+    if rev.split('/').any(|seg| matches!(seg, "" | "." | "..")) {
+        return Err(RegistryError::BadRev {
+            registry: reg.value(),
+            rev: rev.to_string(),
+        });
+    }
     if no_network {
         return Err(RegistryError::NetworkDisabled {
             registry: reg.value(),
@@ -115,8 +121,13 @@ pub fn resolve(
         reg.repo,
         encode_rev(rev)
     );
-    let body = get_with_retry(agent, &url, Some("application/vnd.github.sha"), 4096)
-        .map_err(|f| http_error(&reg.value(), rev, f))?;
+    let body = get_with_retry(agent, &url, Some("application/vnd.github.sha"), 4096).map_err(
+        |f| match f {
+            // GitHub answers an unknown revision with 422, not 404.
+            HttpFailure::Status(422) => http_error(&reg.value(), rev, HttpFailure::Status(404)),
+            f => http_error(&reg.value(), rev, f),
+        },
+    )?;
     let sha = String::from_utf8_lossy(&body).trim().to_string();
     if !is_commit_hash(&sha) {
         return Err(RegistryError::BadResolveBody {
@@ -136,6 +147,20 @@ pub fn fetch(
     reg: &GithubRegistry,
     sha: &str,
     no_network: bool,
+) -> Result<PathBuf, RegistryError> {
+    fetch_with_limit(agent, ep, cache, reg, sha, no_network, MAX_ARCHIVE)
+}
+
+/// `fetch` with the compressed-size limit as a parameter, so a test can use
+/// a small one.
+fn fetch_with_limit(
+    agent: &ureq::Agent,
+    ep: &Endpoints,
+    cache: &Cache,
+    reg: &GithubRegistry,
+    sha: &str,
+    no_network: bool,
+    max_archive: u64,
 ) -> Result<PathBuf, RegistryError> {
     let registry = reg.value();
     if !is_commit_hash(sha) {
@@ -159,13 +184,13 @@ pub fn fetch(
     }
 
     let url = format!("{}/{}/{}/tar.gz/{sha}", ep.codeload, reg.owner, reg.repo);
-    let gz = match get_with_retry(agent, &url, None, MAX_ARCHIVE) {
+    let gz = match get_with_retry(agent, &url, None, max_archive) {
         Ok(gz) => gz,
         Err(HttpFailure::Transport(ureq::Error::BodyExceedsLimit(_))) => {
             return Err(RegistryError::BadArchive {
                 registry,
                 sha: sha.to_string(),
-                problem: ArchiveProblem::TooLargeCompressed { limit: MAX_ARCHIVE },
+                problem: ArchiveProblem::TooLargeCompressed { limit: max_archive },
             });
         }
         Err(f) => return Err(http_error(&registry, sha, f)),
@@ -311,6 +336,12 @@ fn unpack_with_limits(
 /// first, its entry is the result and ours is discarded.
 fn install(tmp: tempfile::TempDir, final_dir: &Path) -> std::io::Result<()> {
     let path = tmp.keep();
+    // The temp directory is created 0700; the entry is shared, so make it
+    // look like any other directory.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
     match std::fs::rename(&path, final_dir) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -646,6 +677,111 @@ mod tests {
         );
         let e = resolve(&a, &ep(&server), &reg(), "limited", false).unwrap_err();
         assert!(matches!(e, RegistryError::RateLimited { .. }), "{e:?}");
+    }
+
+    #[test]
+    fn resolve_maps_422_to_not_found() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(GET).path("/repos/o/r/commits/nope");
+            then.status(422);
+        });
+        let e = resolve(&crate::fetch::agent(), &ep(&server), &reg(), "nope", false).unwrap_err();
+        assert!(matches!(e, RegistryError::NotFound { .. }), "{e:?}");
+        assert!(e.to_string().contains("was not found"), "{e}");
+        m.assert_calls(1);
+    }
+
+    #[test]
+    fn resolve_refuses_odd_revisions_before_any_request() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.any_request();
+            then.status(200).body(SHA);
+        });
+        for rev in ["", ".", "..", "a/../b", "a//b", "/a", "a/", "a/./b"] {
+            for no_network in [false, true] {
+                let e = resolve(
+                    &crate::fetch::agent(),
+                    &ep(&server),
+                    &reg(),
+                    rev,
+                    no_network,
+                )
+                .unwrap_err();
+                assert!(matches!(e, RegistryError::BadRev { .. }), "{rev:?}: {e:?}");
+                assert!(matches!(
+                    e.exit_code(),
+                    crate::error::ExitCode::InputInvalid
+                ));
+            }
+        }
+        m.assert_calls(0);
+        // Ordinary names, including a slash, still go through.
+        for rev in ["main", "feature/x", "v1.2.3"] {
+            let server = MockServer::start();
+            server.mock(|when, then| {
+                when.method(GET);
+                then.status(200).body(SHA);
+            });
+            let sha = resolve(&crate::fetch::agent(), &ep(&server), &reg(), rev, false).unwrap();
+            assert_eq!(sha, SHA);
+        }
+    }
+
+    #[test]
+    fn an_archive_over_the_compressed_limit_is_refused_after_one_request() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(GET).path(format!("/o/r/tar.gz/{SHA}"));
+            then.status(200).body(good());
+        });
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = Cache::with_root(cache_dir.path().to_path_buf());
+        let err = fetch_with_limit(
+            &crate::fetch::agent(),
+            &ep(&server),
+            &cache,
+            &reg(),
+            SHA,
+            false,
+            16,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RegistryError::BadArchive {
+                    problem: ArchiveProblem::TooLargeCompressed { limit: 16 },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        m.assert_calls(1);
+        assert!(!cache.fixups_dir().exists() || names(&cache.fixups_dir()).is_empty());
+    }
+
+    #[test]
+    fn a_cache_entry_is_world_readable_not_0700() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path(format!("/o/r/tar.gz/{SHA}"));
+            then.status(200).body(good());
+        });
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = Cache::with_root(cache_dir.path().to_path_buf());
+        let p = fetch(
+            &crate::fetch::agent(),
+            &ep(&server),
+            &cache,
+            &reg(),
+            SHA,
+            false,
+        )
+        .unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
     }
 
     #[test]

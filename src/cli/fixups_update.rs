@@ -1,9 +1,10 @@
 //! `pudu fixups update [--rev <rev>]` — move the registry pin.
 //!
-//! Resolve the revision to a commit, run the whole of `pudu vendor` with the
-//! new commit held in memory, print what changed in the snapshot, and only
-//! then write the commit into `pudu.toml`. A failure before the last step
-//! leaves `pudu.toml` as it was.
+//! Resolve the revision to a commit, work out the new `pudu.toml` text, run
+//! the whole of `pudu vendor` with the new commit held in memory, write the
+//! pin the moment that succeeds, and only then print what changed in the
+//! snapshot. A failure before the pin is written leaves `pudu.toml` and the
+//! snapshot as they were; once it is written, the two agree.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -15,7 +16,7 @@ use sha2::{Digest, Sha256};
 use crate::cli::context::{load_lenient, lockfile_names, registry_value};
 use crate::cli::vendor::{self, VendorOpts};
 use crate::config::{FixupRegistry, is_commit_hash};
-use crate::error::{CliError, ConfigError, render};
+use crate::error::{CliError, ConfigError, ConfigWarning, render};
 use crate::fixup::registry::{self, Endpoints, GithubRegistry};
 use crate::fixup::snapshot::{self, Manifest};
 use crate::lock::Graph;
@@ -28,7 +29,11 @@ pub fn run(rev: Option<String>, jobs: usize, no_network: bool, verbose: bool) ->
     let (config, lockfile) = load_lenient()?;
     let base = std::env::current_dir()?;
     let (errors, warnings) = config.validate(&base);
-    for w in &warnings {
+    // This command is what pins the registry, so the nudge to run it is noise.
+    for w in warnings
+        .iter()
+        .filter(|w| !matches!(w, ConfigWarning::UnpinnedFixupRegistry))
+    {
         eprint!("{}", render(w));
     }
     let errors: Vec<ConfigError> = errors
@@ -87,11 +92,21 @@ pub fn run(rev: Option<String>, jobs: usize, no_network: bool, verbose: bool) ->
         }
     }
 
-    // 4. The whole of `pudu vendor` at the new commit. It fetches the commit
+    // 4. The new `pudu.toml`, before anything changes: a file that cannot
+    // take the pin is found out now, not after the snapshot is replaced.
+    let toml_path = Path::new("pudu.toml");
+    let new_toml = std::fs::read_to_string(toml_path)
+        .map_err(|e| format!("{e}"))
+        .and_then(|text| set_registry_rev(&text, &sha))
+        .map_err(|reason| CliError::PinUnwritable {
+            sha: sha.clone(),
+            reason,
+        })?;
+
+    // 5. The whole of `pudu vendor` at the new commit. It fetches the commit
     // (a cache hit after the first time) and installs the snapshot only if
     // everything else succeeds.
-    let old = read_view(&third_party_dir)
-        .with_context(|| format!("reading {}", third_party_dir.join(snapshot::DIR).display()))?;
+    let old = read_view(&third_party_dir).with_context(|| reading(&third_party_dir))?;
     let mut next = config.clone();
     next.fixups.registry_rev = Some(sha.clone());
     vendor::run_with(
@@ -104,27 +119,108 @@ pub fn run(rev: Option<String>, jobs: usize, no_network: bool, verbose: bool) ->
         },
     )?;
 
-    // 5. What changed.
-    let new = read_view(&third_party_dir)
-        .with_context(|| format!("reading {}", third_party_dir.join(snapshot::DIR).display()))?;
-    print!("{}", render_diff(&value, &old, &new));
+    // 6. The pin, straight away: the snapshot is at the new commit, so
+    // `pudu.toml` must say so whatever happens to the rest.
+    write_pin(toml_path, &new_toml).map_err(|source| CliError::PinWriteFailed { sha, source })?;
 
-    // 6. The pin.
-    write_pin(Path::new("pudu.toml"), &sha)
-        .map_err(|source| CliError::PinWriteFailed { sha, source })?;
-    Ok(())
+    // 7. What changed. The pin is already correct, so a failure here is only
+    // a missing report.
+    let new = read_view(&third_party_dir).with_context(|| reading(&third_party_dir))?;
+    let report = render_diff(&value, &old, &new);
+    match io::Write::write_all(&mut io::stdout().lock(), report.as_bytes()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e).context("writing the report"),
+        _ => Ok(()),
+    }
+}
+
+fn reading(third_party_dir: &Path) -> String {
+    format!("reading {}", third_party_dir.join(snapshot::DIR).display())
 }
 
 /// Set `fixups.registry_rev` in `pudu.toml`'s text, changing nothing else.
-/// The key is added after `registry` when absent.
+/// The key is added after `registry` when absent. `[fixups]` may be a table
+/// or an inline table.
 pub(crate) fn set_registry_rev(text: &str, sha: &str) -> Result<String, String> {
+    if !text.contains("\r\n") {
+        return set_registry_rev_lf(text, sha);
+    }
+    // `toml_edit` writes every line ending as `\n`. Edit the normalised
+    // text, then carry only the lines that changed back into the original,
+    // so every other byte, including a bare `\n`, is as it was.
+    let norm = text.replace("\r\n", "\n");
+    let edited = set_registry_rev_lf(&norm, sha)?;
+    let a: Vec<&str> = norm.split_inclusive('\n').collect();
+    let b: Vec<&str> = edited.split_inclusive('\n').collect();
+    let orig: Vec<&str> = text.split_inclusive('\n').collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let eol_of = |l: Option<&&str>| {
+        l.and_then(|l| l.strip_suffix('\n'))
+            .map(|l| if l.ends_with('\r') { "\r\n" } else { "\n" })
+    };
+    // A replaced line keeps its own ending; an inserted one takes the
+    // ending of the line above it.
+    let replaced = a.len() > prefix + suffix;
+    let above = || eol_of(prefix.checked_sub(1).and_then(|i| orig.get(i)));
+    let eol = if replaced {
+        eol_of(orig.get(prefix)).or_else(above)
+    } else {
+        above().or_else(|| eol_of(orig.get(prefix)))
+    }
+    .unwrap_or("\r\n");
+    let mut out: String = orig[..prefix].concat();
+    for line in &b[prefix..b.len() - suffix] {
+        match line.strip_suffix('\n') {
+            Some(body) => {
+                out.push_str(body);
+                out.push_str(eol);
+            }
+            None => out.push_str(line),
+        }
+    }
+    out.push_str(&orig[orig.len() - suffix..].concat());
+    Ok(out)
+}
+
+fn set_registry_rev_lf(text: &str, sha: &str) -> Result<String, String> {
     use toml_edit::{DocumentMut, Item, Value};
 
     let mut doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
-    let fixups = doc
+    let slot = doc
         .get_mut("fixups")
-        .and_then(Item::as_table_mut)
         .ok_or("there is no `[fixups]` table")?;
+
+    if let Some(inline) = slot.as_inline_table_mut() {
+        // `fixups = { registry = "…" }`: replace the value in place, or
+        // append the key.
+        if let Some(old) = inline.get_mut("registry_rev") {
+            let decor = old.decor().clone();
+            *old = Value::from(sha);
+            *old.decor_mut() = decor;
+        } else if inline.contains_key("registry") {
+            // The space before `}` belongs after the new last value.
+            let closing = inline.iter_mut().last().and_then(|(_, v)| {
+                let suffix = v.decor().suffix().cloned();
+                v.decor_mut().set_suffix("");
+                suffix
+            });
+            let mut value = Value::from(sha);
+            if let Some(suffix) = closing {
+                value.decor_mut().set_suffix(suffix);
+            }
+            inline.insert("registry_rev", value);
+        } else {
+            return Err("`[fixups]` has no `registry`".to_string());
+        }
+        return Ok(doc.to_string());
+    }
+
+    let fixups = slot.as_table_mut().ok_or("`fixups` is not a table")?;
 
     if let Some(old) = fixups.get_mut("registry_rev") {
         // Keep the comment after the value and the spacing around it.
@@ -154,11 +250,8 @@ pub(crate) fn set_registry_rev(text: &str, sha: &str) -> Result<String, String> 
     Ok(doc.to_string())
 }
 
-/// Rewrite `path` with the pin, through a temporary file beside it.
-fn write_pin(path: &Path, sha: &str) -> io::Result<()> {
-    let text = std::fs::read_to_string(path)?;
-    let new =
-        set_registry_rev(&text, sha).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+/// Replace `path` with `text`, through a temporary file beside it.
+fn write_pin(path: &Path, text: &str) -> io::Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -166,7 +259,7 @@ fn write_pin(path: &Path, sha: &str) -> io::Result<()> {
     let mut tmp = tempfile::Builder::new()
         .prefix(".pudu-toml-")
         .tempfile_in(dir)?;
-    io::Write::write_all(&mut tmp, new.as_bytes())?;
+    io::Write::write_all(&mut tmp, text.as_bytes())?;
     tmp.as_file()
         .set_permissions(std::fs::metadata(path)?.permissions())?;
     tmp.persist(path).map_err(|e| e.error)?;
@@ -226,9 +319,7 @@ pub(crate) fn render_diff(registry: &str, old: &SnapshotView, new: &SnapshotView
     };
     let mut out = format!("{registry}: {} -> {}\n", short(&old.rev), short(&new.rev));
 
-    // The spec's example lists added, then changed, then removed packages,
-    // each group by name; its prose says "one list, by name", which that
-    // example does not follow. The example is what the tests pin.
+    // Added, then changed, then removed packages, each group by name.
     let mut added = Vec::new();
     let mut changed = Vec::new();
     let mut removed = Vec::new();
@@ -325,6 +416,78 @@ mod tests {
         assert_eq!(
             set_registry_rev("[fixups]\nregistry = \"github.com/a/b\"", SHA).unwrap(),
             format!("[fixups]\nregistry = \"github.com/a/b\"\nregistry_rev = \"{SHA}\"\n")
+        );
+    }
+
+    #[test]
+    fn set_registry_rev_keeps_crlf_line_endings() {
+        let with = "a = 1\r\n\r\n[fixups]\r\nregistry = \"github.com/a/b\"\r\n# keep\r\nregistry_rev = \"v1\" # pin\r\nallow_local_overrides = true\r\n";
+        assert_eq!(
+            set_registry_rev(with, SHA).unwrap(),
+            format!(
+                "a = 1\r\n\r\n[fixups]\r\nregistry = \"github.com/a/b\"\r\n# keep\r\nregistry_rev = \"{SHA}\" # pin\r\nallow_local_overrides = true\r\n"
+            )
+        );
+        let without = "a = 1\r\n\r\n[fixups]\r\nregistry = \"github.com/a/b\"\r\n# keep\r\nallow_local_overrides = true\r\n\r\n[buck]\r\nx = 1\r\n";
+        assert_eq!(
+            set_registry_rev(without, SHA).unwrap(),
+            format!(
+                "a = 1\r\n\r\n[fixups]\r\nregistry = \"github.com/a/b\"\r\nregistry_rev = \"{SHA}\"\r\n# keep\r\nallow_local_overrides = true\r\n\r\n[buck]\r\nx = 1\r\n"
+            )
+        );
+        // Last line without a line ending.
+        assert_eq!(
+            set_registry_rev("[fixups]\r\nregistry = \"github.com/a/b\"", SHA).unwrap(),
+            format!("[fixups]\r\nregistry = \"github.com/a/b\"\r\nregistry_rev = \"{SHA}\"\r\n")
+        );
+    }
+
+    #[test]
+    fn set_registry_rev_handles_an_inline_fixups_table() {
+        assert_eq!(
+            set_registry_rev("fixups = { registry = \"github.com/a/b\" }\nx = 1\n", SHA).unwrap(),
+            format!(
+                "fixups = {{ registry = \"github.com/a/b\", registry_rev = \"{SHA}\" }}\nx = 1\n"
+            )
+        );
+        assert_eq!(
+            set_registry_rev(
+                "fixups = { registry = \"github.com/a/b\", registry_rev = \"v1\", allow_local_overrides = true }\n",
+                SHA
+            )
+            .unwrap(),
+            format!("fixups = {{ registry = \"github.com/a/b\", registry_rev = \"{SHA}\", allow_local_overrides = true }}\n")
+        );
+    }
+
+    #[test]
+    fn set_registry_rev_leaves_a_mixed_file_alone_but_for_the_pin() {
+        let text = "a = 1\n[fixups]\r\nregistry = \"github.com/a/b\"\r\nz = 1\nq = 2\r\n";
+        assert_eq!(
+            set_registry_rev(text, SHA).unwrap(),
+            format!(
+                "a = 1\n[fixups]\r\nregistry = \"github.com/a/b\"\r\nregistry_rev = \"{SHA}\"\r\nz = 1\nq = 2\r\n"
+            )
+        );
+    }
+
+    #[test]
+    fn write_pin_replaces_the_file_and_reports_an_unwritable_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pudu.toml");
+        std::fs::write(&path, "old").unwrap();
+        write_pin(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert!(write_pin(&dir.path().join("missing/pudu.toml"), "x").is_err());
+    }
+
+    #[test]
+    fn set_registry_rev_handles_a_dotted_key() {
+        assert_eq!(
+            set_registry_rev("fixups.registry = \"github.com/a/b\"\nx = 1\n", SHA).unwrap(),
+            format!(
+                "fixups.registry = \"github.com/a/b\"\nfixups.registry_rev = \"{SHA}\"\nx = 1\n"
+            )
         );
     }
 

@@ -148,11 +148,14 @@ each overridable by an unadvertised environment variable for the tests
 **HTTP behaviour.** The agent settings, retry schedule and retryable
 statuses are the npm fetcher's (share the code rather than copy it). Errors
 are typed. An HTTP status or transport failure exits 1, as the npm ones
-do: 404 says the repository or revision was not found and that private
-repositories are not supported; 403 or 429 says GitHub's unauthenticated
+do: 404 (and 422, which is how GitHub answers an unknown revision when
+resolving) says the repository or revision was not found and that private
+repositories are not supported; a body over its size limit is refused at
+once, without a retry; 403 or 429 says GitHub's unauthenticated
 rate limit may have been reached. A cold cache under `--no-network` exits 3,
 as the npm `NetworkDisabled` does. An archive that is refused (hostile entry
-or over a limit) exits 3, as an invalid registry fixup does.
+or over a limit) exits 3, as an invalid registry fixup does. A `--rev` that is empty or has a `.`,
+`..` or empty path segment exits 3 before any request.
 
 ### `pudu vendor`
 
@@ -186,21 +189,30 @@ Offline, as every S8a reason is.
    download, write `packages.toml`, install the snapshot. Any failure
    (a registry fixup that does not validate, a conflict with a local fixup,
    a download) exits as `vendor` would and leaves `pudu.toml` untouched.
-   `vendor::run` is split so its body takes a `Config`.
-5. Print the diff (below) to stdout. Before step 4 `update` reads the
-   committed snapshot into memory (its manifest, and each package's files
-   with a hash each); after step 4 it reads the installed one the same way
-   and compares the two.
-6. Write `registry_rev = "<sha>"` in `pudu.toml`'s `[fixups]` table with
-   `toml_edit`, preserving the rest of the file byte for byte; the key is
-   added after `registry` if absent. Written to a temporary file beside
-   `pudu.toml` and renamed.
+   `vendor::run` is split so its body takes a `Config`. Before this step
+   `update` computes the new text of `pudu.toml` (step 5), so a file that
+   cannot take the pin fails with exit 3 before anything changes, and reads
+   the committed snapshot into memory (its manifest, and each package's
+   files with a hash each).
+5. The new `pudu.toml` text sets `registry_rev = "<sha>"` in the `[fixups]`
+   table (or inline table) with `toml_edit`, preserving the rest of the
+   file byte for byte, line endings included; the key is added after
+   `registry` if absent.
+6. As soon as step 4 succeeds, write that text to a temporary file beside
+   `pudu.toml` and rename it over `pudu.toml`.
+7. Print the diff (below) to stdout: `update` reads the installed snapshot
+   the same way as the committed one and compares the two. A broken pipe on
+   stdout is ignored and any other write error is returned as an error; in
+   neither case is the pin affected.
 
 `--jobs` is accepted as on `vendor`, and the global `--no-network` and
 `-v` apply as they do there. There is no `--dry-run`.
 
 If step 6 fails after step 4 succeeded, the error says the snapshot is at
-the new commit and names the line to put in `pudu.toml`.
+the new commit and names the line to put in `pudu.toml`. If step 7 fails
+(reading the new snapshot, or writing the report), the pin is already
+written and `pudu.toml` and the snapshot agree; the error says only that
+the report could not be produced.
 
 **The diff.** Old and new are compared by the files under each package's
 snapshot directory.
@@ -220,8 +232,8 @@ registry fixups: 12 -> 14
   `rev`, or `(unpinned)` when there is no manifest or it has no `rev` (a
   first pin, or a switch from `file://`). Both sides may be the same hash,
   when a stale snapshot is re-taken at the current pin.
-- Package lines are sorted by name within no grouping (one list, by name);
-  file lines are sorted by path. A changed file has no suffix.
+- Package lines are grouped: added, then changed, then removed, each group
+  sorted by name; file lines are sorted by path. A changed file has no suffix.
 - With no package differences the middle is the single line
   `  no changes to the packages in this lockfile`.
 - The last line counts the manifest `index` before and after (`0` when

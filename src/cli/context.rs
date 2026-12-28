@@ -108,17 +108,20 @@ pub fn lockfile_names(graph: &Graph) -> BTreeSet<String> {
 }
 
 /// A GitHub registry must be pinned to a commit before anything reads it.
-/// A no-op for `none`, `file://`, and a pinned GitHub registry.
-pub fn require_pin(config: &Config) -> Result<()> {
-    if matches!(config.fixups.registry, FixupRegistry::Github { .. })
-        && config.fixups.registry_rev.is_none()
-    {
-        return Err(CliError::RegistryUnpinned {
+/// Returns the pinned commit for a GitHub registry, and `None` (a no-op) for
+/// `none` and `file://`.
+pub fn require_pin(config: &Config) -> Result<Option<&str>> {
+    match (
+        &config.fixups.registry,
+        config.fixups.registry_rev.as_deref(),
+    ) {
+        (FixupRegistry::Github { .. }, None) => Err(CliError::RegistryUnpinned {
             value: registry_value(config).unwrap_or_default(),
         }
-        .into());
+        .into()),
+        (FixupRegistry::Github { .. }, Some(sha)) => Ok(Some(sha)),
+        _ => Ok(None),
     }
-    Ok(())
 }
 
 /// `load_fixups` for the commands that read only the committed snapshot

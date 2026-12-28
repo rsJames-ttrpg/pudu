@@ -198,6 +198,10 @@ pub fn get_with_retry(
         let err = match request.call() {
             Ok(mut resp) => match resp.body_mut().with_config().limit(limit).read_to_vec() {
                 Ok(bytes) => return Ok(bytes),
+                // The same body would exceed the limit again.
+                Err(source @ ureq::Error::BodyExceedsLimit(_)) => {
+                    return Err(HttpFailure::Transport(source));
+                }
                 Err(source) => HttpFailure::Transport(source),
             },
             Err(ureq::Error::StatusCode(status)) => {
@@ -373,6 +377,24 @@ mod tests {
             4,
             "one attempt plus three retries, so a flaky registry is survivable"
         );
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_not_retried() {
+        let server = MockServer::start();
+        let m = server.mock(|when, then| {
+            when.method(GET).path("/big");
+            then.status(200).body("0123456789");
+        });
+        let err = get_with_retry(&agent(), &server.url("/big"), None, 5).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HttpFailure::Transport(ureq::Error::BodyExceedsLimit(_))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(m.calls(), 1, "the same body would be too large again");
     }
 
     #[test]

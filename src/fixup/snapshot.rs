@@ -849,6 +849,26 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn the_empty_registry_message_has_no_trailing_slash() {
+        let r = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let shown = PathBuf::from("github.com/o/r@7fd1a60");
+        let errs = stage(r.path(), &shown, "x", None, &names(&["a"]), dest.path()).unwrap_err();
+        assert_eq!(
+            errs[0].to_string(),
+            "fixup registry github.com/o/r@7fd1a60 has no `fixups` directory"
+        );
+        let errs = stage(r.path(), r.path(), "x", None, &names(&["a"]), dest.path()).unwrap_err();
+        assert_eq!(
+            errs[0].to_string(),
+            format!(
+                "fixup registry {} has no `fixups` directory",
+                r.path().display()
+            )
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_executable_bit_is_kept_and_other_modes_are_not() {

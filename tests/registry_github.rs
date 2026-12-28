@@ -41,7 +41,7 @@ fn registry_file(dir: &Path, rel: &str, text: &str) {
 /// A registry directory with fixups for two packages the fixture uses and
 /// one it does not.
 fn good_registry(dir: &Path) {
-    registry_file(dir, "ms/fixups.toml", "labels = [\"community\"]\n");
+    registry_file(dir, "ms/fixups.toml", "labels = [\"community-label\"]\n");
     registry_file(dir, "ms/files/marker.js", "module.exports = 1;\n");
     registry_file(dir, "debug/fixups.toml", "omit_deps = [\"ms\"]\n");
     registry_file(dir, "unrelated/fixups.toml", "labels = [\"x\"]\n");
@@ -143,6 +143,21 @@ fn run(
         String::from_utf8(out.stdout).unwrap(),
         String::from_utf8(out.stderr).unwrap(),
     )
+}
+
+/// Run each of `commands` against a server that answers every request, and
+/// assert none arrived. `want` is the exit code each is expected to give.
+fn assert_no_requests(dir: &Path, cache: &Path, commands: &[(&[&str], i32)]) {
+    let silent = MockServer::start();
+    let any = silent.mock(|when, then| {
+        when.any_request();
+        then.status(500);
+    });
+    for (args, want) in commands {
+        let (code, _, err) = run(dir, &silent, cache, args);
+        assert_eq!(code, Some(*want), "{args:?}: {err}");
+    }
+    any.assert_calls(0);
 }
 
 fn tree(dir: &Path) -> BTreeMap<String, String> {
@@ -298,9 +313,27 @@ fn repinning_makes_the_offline_commands_stale_without_a_request() {
     ] {
         let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), args);
         assert_eq!(code, Some(5), "{args:?}: {err}");
-        assert!(err.contains(SHA) && err.contains(OTHER), "{args:?}: {err}");
+        assert!(
+            err.contains(&format!(
+                "the snapshot was taken at `{SHA}`, but pudu.toml pins `{OTHER}`"
+            )),
+            "{args:?}: {err}"
+        );
     }
     assert_eq!(hits.calls(), 1);
+
+    // No command that reads the snapshot makes a request of any kind.
+    assert_no_requests(
+        gh.path(),
+        s.cache.path(),
+        &[
+            (&["buckify"], 5),
+            (&["buckify", "--check"], 5),
+            (&["vendor", "--check"], 5),
+            (&["fixups", "show", "ms"], 0),
+            (&["config", "check"], 0),
+        ],
+    );
 }
 
 #[test]
@@ -351,8 +384,38 @@ fn fixups_show_reads_the_snapshot_with_no_request() {
         &["fixups", "show", "ms"],
     );
     assert_eq!(code, Some(0), "{err}");
-    assert!(out.contains("community"), "{out}");
+    // `community-label` comes only from the registry's `ms/fixups.toml`.
+    assert!(out.contains("community-label"), "{out}");
     assert_eq!(hits.calls(), 1);
+    assert_no_requests(
+        gh.path(),
+        s.cache.path(),
+        &[(&["fixups", "show", "ms"], 0), (&["vendor", "--check"], 0)],
+    );
+}
+
+#[test]
+fn fixups_show_and_vendor_check_work_offline_from_an_unpinned_snapshot_or_manifest() {
+    let s = setup();
+    serve(&s.server, SHA, registry_tarball(s.registry.path(), SHA));
+    let gh = project(&s.server, Some(SHA));
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["vendor"]);
+    assert_eq!(code, Some(0), "{err}");
+
+    // `vendor --check` passes offline while the manifest `rev` matches the pin.
+    assert_no_requests(gh.path(), s.cache.path(), &[(&["vendor", "--check"], 0)]);
+
+    // `fixups show` reads the snapshot even when `pudu.toml` has no pin.
+    set_fixups(gh.path(), Some(VALUE), None);
+    assert_no_requests(gh.path(), s.cache.path(), &[(&["fixups", "show", "ms"], 0)]);
+    let (code, out, err) = run(
+        gh.path(),
+        &s.server,
+        s.cache.path(),
+        &["fixups", "show", "ms"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("community-label"), "{out}");
 }
 
 // --- `pudu fixups update` ------------------------------------------------
@@ -410,6 +473,7 @@ fn update_from_unpinned_pins_and_prints_the_diff() {
 
     let (code, out, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
     assert_eq!(code, Some(0), "{err}");
+    assert!(!err.contains("not pinned"), "{err}");
     assert_eq!(
         out,
         "github.com/acme/pudu-fixups: (unpinned) -> abcdef1\n  \
@@ -567,7 +631,11 @@ fn update_needs_a_github_registry() {
     set_fixups(gh.path(), None, None);
     let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
     assert_eq!(code, Some(3), "{err}");
-    assert!(err.contains("GitHub"), "{err}");
+    assert!(
+        err.contains("needs a GitHub registry") && err.contains("is `none`"),
+        "{err}"
+    );
+    assert!(err.contains("github.com/<owner>/<repo>"), "{err}");
 
     set_fixups(
         gh.path(),
@@ -576,7 +644,11 @@ fn update_needs_a_github_registry() {
     );
     let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
     assert_eq!(code, Some(3), "{err}");
-    assert!(err.contains("pudu vendor"), "{err}");
+    let flat = err.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        flat.contains("a local registry is read directly by `pudu vendor`"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -626,4 +698,184 @@ fn fixups_alone_is_a_usage_error_that_prints_the_subcommands() {
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("show") && err.contains("update"), "{err}");
     assert!(!err.contains("not implemented"), "{err}");
+}
+
+/// Rewrite `pudu.toml` with `root_keys` after the fixture's root keys and
+/// `tables` between its platforms and its `[registry]` table.
+fn write_toml(root: &Path, root_keys: &str, tables: &str) {
+    let path = root.join("pudu.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let head = text.split("[fixups]").next().unwrap();
+    let (keys, rest) = head.split_once("\n[platforms").unwrap();
+    let rest = rest.split("[registry]").next().unwrap();
+    let out = format!(
+        "{keys}{root_keys}\n[platforms{rest}{tables}\n[registry]\ndefault = \"https://registry.npmjs.org\"\n"
+    );
+    std::fs::write(path, out).unwrap();
+}
+
+#[test]
+fn update_changes_only_the_pin_line_of_a_commented_pudu_toml() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, None);
+    let registry_line = format!("registry = \"{VALUE}\"\n");
+    write_toml(
+        gh.path(),
+        "",
+        &format!(
+            "# about fixups\n[fixups]   # trailing\n# inside the table\n{registry_line}# registry_rev = \"abc\"\n\n# between\n"
+        ),
+    );
+    // `[registry]`, which the fixture has, is the table after `[fixups]`.
+    let before = std::fs::read_to_string(gh.path().join("pudu.toml")).unwrap();
+    assert!(before.contains("[registry]"), "{before}");
+
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(0), "{err}");
+    let after = std::fs::read_to_string(gh.path().join("pudu.toml")).unwrap();
+    assert_eq!(
+        after,
+        before.replacen(
+            &registry_line,
+            &format!("{registry_line}{}", pin_line(OTHER)),
+            1
+        )
+    );
+}
+
+#[test]
+fn update_supports_an_inline_fixups_table() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, None);
+    write_toml(
+        gh.path(),
+        &format!("fixups = {{ registry = \"{VALUE}\" }}\n"),
+        "",
+    );
+    let (code, out, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("(unpinned) -> abcdef1"), "{out}");
+    let toml = std::fs::read_to_string(gh.path().join("pudu.toml")).unwrap();
+    assert!(
+        toml.contains(&format!(
+            "fixups = {{ registry = \"{VALUE}\", registry_rev = \"{OTHER}\" }}\n"
+        )),
+        "{toml}"
+    );
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["buckify"]);
+    assert_eq!(code, Some(0), "{err}");
+    let (code, _, err) = run(
+        gh.path(),
+        &s.server,
+        s.cache.path(),
+        &["buckify", "--check"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn update_keeps_crlf_line_endings_in_pudu_toml() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, None);
+    let path = gh.path().join("pudu.toml");
+    let crlf = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace('\n', "\r\n");
+    std::fs::write(&path, &crlf).unwrap();
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(0), "{err}");
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(after, format!("{crlf}registry_rev = \"{OTHER}\"\r\n"));
+}
+
+#[test]
+fn a_failure_in_the_vendor_body_leaves_everything_as_it_was() {
+    let s = setup();
+    serve(&s.server, SHA, registry_tarball(s.registry.path(), SHA));
+    // `HEAD` is `OTHER`, whose archive the server does not have (404).
+    resolve_mock(&s.server, "HEAD", OTHER);
+    let gh = project(&s.server, Some(SHA));
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["vendor"]);
+    assert_eq!(code, Some(0), "{err}");
+    let before = tree(gh.path());
+    assert!(before.contains_key("pudu.toml"));
+    assert!(before.contains_key("third-party/js/packages.toml"));
+    assert!(before.contains_key("third-party/js/community-fixups/snapshot.toml"));
+
+    let (code, out, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("was not found"), "{err}");
+    assert_eq!(out, "");
+    assert_eq!(tree(gh.path()), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pin_that_cannot_be_written_names_the_commit_and_the_line_to_add() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, None);
+    // Nothing else in the project root is written, so a read-only root
+    // fails only the pin.
+    let root = gh.path();
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let restore = |m| std::fs::set_permissions(root, std::fs::Permissions::from_mode(m)).unwrap();
+    if std::fs::File::create(root.join(".probe")).is_ok() {
+        // Running as root: permissions do not apply.
+        restore(0o755);
+        return;
+    }
+    let before = std::fs::read_to_string(root.join("pudu.toml")).unwrap();
+    let (code, _, err) = run(root, &s.server, s.cache.path(), &["fixups", "update"]);
+    restore(0o755);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains(OTHER), "{err}");
+    assert!(
+        err.contains(&format!("registry_rev = \"{OTHER}\"")),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("pudu.toml")).unwrap(),
+        before
+    );
+    // The snapshot is at the new commit, which the message says.
+    let manifest = std::fs::read_to_string(snapshot_dir(root).join("snapshot.toml")).unwrap();
+    assert!(manifest.contains(OTHER), "{manifest}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_report_write_still_leaves_the_pin_written() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, Some(SHA));
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["vendor"]);
+    assert_eq!(code, Some(0), "{err}");
+    let Ok(full) = std::fs::OpenOptions::new().write(true).open("/dev/full") else {
+        return;
+    };
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pudu"))
+        .current_dir(gh.path())
+        .env("PUDU_GITHUB_API_URL", s.server.base_url())
+        .env("PUDU_GITHUB_CODELOAD_URL", s.server.base_url())
+        .env("PUDU_CACHE_DIR", s.cache.path())
+        .args(["fixups", "update"])
+        .stdout(full)
+        .output()
+        .unwrap();
+    // An error, not a panic (101).
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let toml = std::fs::read_to_string(gh.path().join("pudu.toml")).unwrap();
+    let manifest = std::fs::read_to_string(snapshot_dir(gh.path()).join("snapshot.toml")).unwrap();
+    assert!(toml.contains(&pin_line(OTHER)), "{toml}");
+    assert!(manifest.contains(OTHER), "{manifest}");
 }

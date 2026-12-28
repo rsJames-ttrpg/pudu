@@ -15,7 +15,7 @@
 - No `gix`, no shelling out to `git` or anything else. The only new dependency is `toml_edit`.
 - Only `pudu vendor` (not `--check`) and `pudu fixups update` may open a socket or read `<cache>/fixups/`. `buckify`, `buckify --check`, `vendor --check`, `fixups show`, `config check` stay offline.
 - No test contacts a real host. Network tests use `httpmock` with `PUDU_GITHUB_API_URL`, `PUDU_GITHUB_CODELOAD_URL` and `PUDU_CACHE_DIR` set.
-- No diagnostic names a path inside the cache except the `--no-network` cold-cache error, which the spec says names it.
+- No diagnostic names a path inside the cache except the `--no-network` cold-cache error, which the spec says names it, and `RegistryError::Cache`, which names the cache path it could not write to.
 - Generated output for fixtures 01–08 must stay byte-identical (`file://` and `none` behaviour is unchanged, including the manifest having no `rev`).
 - Docs name no private project and no path outside the repository.
 - Pre-commit runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`. Commit with `git commit -F <file>`; messages end with the two attribution lines used by the previous commits on this branch (`git log -1 --format=%B`).

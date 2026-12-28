@@ -99,6 +99,15 @@ pub enum CliError {
         source: std::io::Error,
     },
 
+    #[error("pudu.toml cannot take the pin: {reason}")]
+    #[diagnostic(
+        code(pudu::fixups::pin_unwritable),
+        help(
+            "add `registry_rev = \"{sha}\"` to the `[fixups]` table of pudu.toml yourself; nothing was changed"
+        )
+    )]
+    PinUnwritable { sha: String, reason: String },
+
     #[error("{path} already exists; pass --force to overwrite")]
     #[diagnostic(code(pudu::init::config_exists))]
     ConfigExists { path: PathBuf },
@@ -179,6 +188,7 @@ impl CliError {
             | CliError::ConfigInvalid { .. }
             | CliError::FixupsInvalid { .. }
             | CliError::RegistryUnpinned { .. }
+            | CliError::PinUnwritable { .. }
             | CliError::PackageNotInLockfile { .. } => ExitCode::InputInvalid,
         }
     }
@@ -804,7 +814,12 @@ impl FixupError {
     pub fn remap_paths(&mut self, from: &std::path::Path, to: &std::path::Path) {
         let remap = |p: &mut PathBuf| {
             if let Ok(rest) = p.strip_prefix(from) {
-                *p = to.join(rest);
+                // `join("")` would add a trailing separator.
+                *p = if rest.as_os_str().is_empty() {
+                    to.to_path_buf()
+                } else {
+                    to.join(rest)
+                };
             }
         };
         match self {
@@ -1437,6 +1452,15 @@ pub enum RegistryError {
     )]
     NotFound { registry: String, rev: String },
 
+    #[error("{registry}: `{rev}` is not a usable revision")]
+    #[diagnostic(
+        code(pudu::registry::bad_rev),
+        help(
+            "pass a branch, tag or commit; it cannot be empty or contain `.`, `..` or empty path segments"
+        )
+    )]
+    BadRev { registry: String, rev: String },
+
     #[error(
         "{registry}: GitHub refused the request; its unauthenticated rate limit may have been reached"
     )]
@@ -1522,9 +1546,9 @@ fn network_disabled_text(
 impl RegistryError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            RegistryError::NetworkDisabled { .. } | RegistryError::BadArchive { .. } => {
-                ExitCode::InputInvalid
-            }
+            RegistryError::NetworkDisabled { .. }
+            | RegistryError::BadArchive { .. }
+            | RegistryError::BadRev { .. } => ExitCode::InputInvalid,
             RegistryError::NotFound { .. }
             | RegistryError::RateLimited { .. }
             | RegistryError::HttpStatus { .. }
