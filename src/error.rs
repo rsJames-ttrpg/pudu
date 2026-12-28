@@ -320,6 +320,15 @@ pub enum ConfigError {
     )]
     RegistryRevWithFileRegistry,
 
+    #[error("`[fixups].registry_rev` is {value:?}, which is not a full commit hash")]
+    #[diagnostic(
+        code(pudu::config::bad_registry_rev),
+        help(
+            "a tag or branch can move; run `pudu fixups update --rev {value}` to pin the commit it names, or write the 40 lowercase hex characters"
+        )
+    )]
+    BadRegistryRev { value: String },
+
     #[error("`[workspace.targets]` names `{importer}`, which is not an importer in the lockfile")]
     #[diagnostic(
         code(pudu::config::unknown_workspace_importer),
@@ -350,7 +359,7 @@ pub enum ConfigWarning {
     #[diagnostic(
         severity(Warning),
         code(pudu::config::unpinned_fixup_registry),
-        help("set `[fixups].registry_rev` so fixups resolve reproducibly")
+        help("run `pudu fixups update` to pin the registry to its current commit")
     )]
     UnpinnedFixupRegistry,
 
@@ -757,6 +766,58 @@ fn in_section(section: &Option<String>) -> String {
 }
 
 impl FixupError {
+    /// Rewrite every path the error names that lies under `from` so it lies
+    /// under `to` instead; other paths are left as they are.
+    pub fn remap_paths(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        let remap = |p: &mut PathBuf| {
+            if let Ok(rest) = p.strip_prefix(from) {
+                *p = to.join(rest);
+            }
+        };
+        match self {
+            Self::Unreadable { path, .. }
+            | Self::UnreadableDir { path, .. }
+            | Self::NotADirectory { path }
+            | Self::Syntax { path, .. }
+            | Self::UnknownKey { path, .. }
+            | Self::BadBinName { path, .. }
+            | Self::BadBinPath { path, .. }
+            | Self::EmptyVisibility { path }
+            | Self::ControlCharacter { path, .. }
+            | Self::NotSupportedYet { path, .. }
+            | Self::TopLevelOnly { path, .. }
+            | Self::CommunityForbidden { path, .. }
+            | Self::CommunityEnvMacro { path, .. }
+            | Self::RegistryHasNoFixups { path }
+            | Self::SymlinkInRegistry { path }
+            | Self::SnapshotIo { path, .. }
+            | Self::SnapshotDestNotEmpty { path }
+            | Self::ReplaceDeps { path }
+            | Self::BadEnvName { path, .. }
+            | Self::BadEnvValue { path, .. }
+            | Self::EnvPath { path }
+            | Self::EnvReserved { path, .. }
+            | Self::BadLabel { path, .. }
+            | Self::ReplaceWithConflict { path, .. }
+            | Self::BadPredicate { path, .. }
+            | Self::PlatformVaryingField { path, .. }
+            | Self::UnknownPlatform { path, .. }
+            | Self::BadOverlay { path, .. }
+            | Self::BadVisibility { path, .. }
+            | Self::WrongType { path, .. } => remap(path),
+            Self::ReplaceWithOverCommunity {
+                path, community, ..
+            }
+            | Self::LocalOverrideForbidden {
+                path, community, ..
+            } => {
+                remap(path);
+                remap(community);
+            }
+            Self::RuntimeEnvConflict { .. } => {}
+        }
+    }
+
     /// Attach the file path to a path-less problem.
     pub fn from_problem(path: PathBuf, problem: crate::fixup::schema::FixupProblem) -> Self {
         use crate::fixup::schema::FixupProblem as P;
