@@ -44,6 +44,11 @@ impl Cache {
         &self.root
     }
 
+    /// Where unpacked fixup registries live: `<root>/fixups/<commit>/`.
+    pub fn fixups_dir(&self) -> PathBuf {
+        self.root.join("fixups")
+    }
+
     pub fn path_for(&self, key: &str, integrity: &str) -> Result<PathBuf, VendorError> {
         let digest = hex(&decode_integrity(key, integrity)?);
         Ok(self

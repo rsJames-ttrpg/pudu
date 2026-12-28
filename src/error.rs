@@ -1370,6 +1370,138 @@ impl VendorError {
     }
 }
 
+// --- GitHub fixup registry (S8b) ---------------------------------------------
+
+/// Why a registry archive was refused. Never names a path in the cache.
+#[derive(Debug, Error)]
+pub enum ArchiveProblem {
+    #[error("the archive cannot be read: {0}")]
+    Unreadable(String),
+    #[error("`{path}` is not a regular file or a directory")]
+    NotRegularOrDirectory { path: String },
+    #[error("`{path}` is not a plain relative path inside the archive")]
+    UnsafePath { path: String },
+    #[error("`{path}` appears twice or collides with another entry")]
+    Collision { path: String },
+    #[error("it holds more than {limit} entries under `fixups/`")]
+    TooManyEntries { limit: usize },
+    #[error("it unpacks to more than {limit} bytes under `fixups/`")]
+    TooLarge { limit: u64 },
+    #[error("it is larger than {limit} bytes compressed")]
+    TooLargeCompressed { limit: u64 },
+}
+
+/// Failures of fetching a fixup registry from GitHub.
+#[derive(Debug, Error, Diagnostic)]
+pub enum RegistryError {
+    #[error(
+        "{registry}: `{rev}` was not found: the repository or revision does not exist, \
+         and private repositories are not supported"
+    )]
+    #[diagnostic(
+        code(pudu::registry::not_found),
+        help("check `registry` and `registry_rev` in pudu.toml")
+    )]
+    NotFound { registry: String, rev: String },
+
+    #[error(
+        "{registry}: GitHub refused the request; its unauthenticated rate limit may have been reached"
+    )]
+    #[diagnostic(
+        code(pudu::registry::rate_limited),
+        help("wait a while and run the command again")
+    )]
+    RateLimited { registry: String },
+
+    #[error("{registry}: GitHub returned HTTP {status}")]
+    #[diagnostic(
+        code(pudu::registry::http_status),
+        help("pudu already retried transient failures")
+    )]
+    HttpStatus { registry: String, status: u16 },
+
+    #[error("{registry}: cannot reach GitHub")]
+    #[diagnostic(code(pudu::registry::transport))]
+    Transport {
+        registry: String,
+        #[source]
+        source: ureq::Error,
+    },
+
+    #[error("{registry}: GitHub's answer for `{rev}` was not a commit hash")]
+    #[diagnostic(code(pudu::registry::bad_resolve_body))]
+    BadResolveBody { registry: String, rev: String },
+
+    #[error("{}", network_disabled_text(registry, sha, cache_path))]
+    #[diagnostic(
+        code(pudu::registry::network_disabled),
+        help("run the command once without --no-network to fetch the registry")
+    )]
+    NetworkDisabled {
+        registry: String,
+        sha: Option<String>,
+        cache_path: Option<PathBuf>,
+    },
+
+    #[error("{registry}@{sha}: the registry archive was refused: {problem}")]
+    #[diagnostic(
+        code(pudu::registry::bad_archive),
+        help("pudu unpacks only plain files and directories under `fixups/`")
+    )]
+    BadArchive {
+        registry: String,
+        sha: String,
+        problem: ArchiveProblem,
+    },
+
+    #[error("cannot write to the cache at {path}")]
+    #[diagnostic(
+        code(pudu::registry::cache),
+        help("set PUDU_CACHE_DIR to a writable directory")
+    )]
+    Cache {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+fn network_disabled_text(
+    registry: &str,
+    sha: &Option<String>,
+    cache_path: &Option<PathBuf>,
+) -> String {
+    match (sha, cache_path) {
+        (Some(sha), Some(path)) => format!(
+            "{registry} at commit {sha} is not in the cache ({}) and --no-network is set",
+            path.display()
+        ),
+        (Some(sha), None) => {
+            format!("{registry} at commit {sha} is not in the cache and --no-network is set")
+        }
+        _ => format!(
+            "{registry}: --no-network is set, so the revision cannot be resolved to a commit; \
+             pin `registry_rev` to a commit hash"
+        ),
+    }
+}
+
+impl RegistryError {
+    pub fn exit_code(&self) -> ExitCode {
+        match self {
+            RegistryError::NetworkDisabled { .. } | RegistryError::BadArchive { .. } => {
+                ExitCode::InputInvalid
+            }
+            RegistryError::NotFound { .. }
+            | RegistryError::RateLimited { .. }
+            | RegistryError::HttpStatus { .. }
+            | RegistryError::Transport { .. }
+            | RegistryError::BadResolveBody { .. }
+            | RegistryError::Cache { .. } => ExitCode::Internal,
+        }
+    }
+}
+
 // --- Buckify (S4) -----------------------------------------------------------
 
 /// Failures of `pudu buckify`.
@@ -1843,6 +1975,7 @@ typed_errors! {
     VendorError => VendorError::exit_code,
     FixupError => |_| ExitCode::InputInvalid,
     WorkspaceError => |_| ExitCode::InputInvalid,
+    RegistryError => RegistryError::exit_code,
 }
 
 /// The exit code an `anyhow` error from the CLI boundary maps to.
@@ -2207,6 +2340,16 @@ mod tests {
                 WorkspaceError::ManifestInvalid {
                     path: "packages/lib/package.json".into(),
                     reason: "no `name`".into(),
+                }
+                .into(),
+                ExitCode::InputInvalid,
+            ),
+            (
+                "RegistryError",
+                RegistryError::NetworkDisabled {
+                    registry: "github.com/o/r".into(),
+                    sha: None,
+                    cache_path: None,
                 }
                 .into(),
                 ExitCode::InputInvalid,
