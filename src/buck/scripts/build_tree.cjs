@@ -40,5 +40,9 @@ for (const [dest, src] of Object.entries(manifest.copies)) {
 for (const [dest, target] of Object.entries(manifest.links)) {
   const d = path.join(outDir, dest);
   fs.mkdirSync(path.dirname(d), { recursive: true });
+  // A package may ship a file where a link goes, in its own
+  // `node_modules/.bin`; the link replaces it, as in pnpm. Removing the name
+  // here leaves the inode it shares with the extraction output untouched.
+  fs.rmSync(d, { force: true });
   fs.symlinkSync(Array.isArray(target) ? target.join("") : target, d);
 }

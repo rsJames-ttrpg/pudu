@@ -73,11 +73,12 @@ name wins). It does not pin:
 
 Those are covered by unit tests in `src/buck/store.rs` only.
 
-Three differences from pnpm are known, not merely unpinned:
+`pkg-bins.txt` pins where a package's dependencies' bins are linked: inside
+the package, at `<dir>/node_modules/<name>/node_modules/.bin/`, and none
+beside it.
 
-- pnpm 10.21.0 puts a package's dependencies' bins inside the package, at
-  `<dir>/node_modules/<name>/node_modules/.bin/`; pudu puts them beside it,
-  at `<dir>/node_modules/.bin/`. The names are the same.
+Two differences from pnpm are known, not merely unpinned:
+
 - pnpm collates package names under the process's locale; pudu uses the
   root (English) order, which a few locales reorder.
 - pnpm compares the `version` in each package's manifest; pudu compares the

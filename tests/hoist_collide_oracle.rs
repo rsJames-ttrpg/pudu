@@ -35,9 +35,7 @@
 //!
 //! `oracle/pkg-bins.txt` records where that install put each package's own
 //! `.bin/` links: all of them inside the package, at
-//! `<dir>/node_modules/<name>/node_modules/.bin/`. Pudu puts them beside it,
-//! at `<dir>/node_modules/.bin/`, so the test of the location is ignored; the
-//! test of the names is not.
+//! `<dir>/node_modules/<name>/node_modules/.bin/`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -326,7 +324,6 @@ fn links_the_bin_names_pnpm_links_for_each_package() {
 }
 
 #[test]
-#[ignore = "pudu links at <dir>/node_modules/.bin, pnpm 10.21.0 inside the package (TD-S5.6f-01)"]
 fn links_each_packages_bins_where_pnpm_does() {
     assert_eq!(package_bin_links(), package_bin_oracle());
 }

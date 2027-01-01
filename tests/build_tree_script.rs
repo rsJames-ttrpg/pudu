@@ -193,3 +193,71 @@ fn a_link_inside_a_copied_package_is_created() {
     );
     assert_eq!(String::from_utf8_lossy(&resolved.stdout), "1.0.0");
 }
+
+/// A package's dependencies' bins are linked at `<copy>/node_modules/.bin/`.
+/// A package can ship files there itself: a link replaces the file of its
+/// name, as pnpm's does, and the rest stay. The copy's files are hardlinks,
+/// so the package the tree was built from must come through unchanged.
+#[test]
+fn a_bin_link_replaces_a_shipped_file_and_leaves_the_source_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let script = root.join("build_tree.cjs");
+    std::fs::write(&script, BUILD_TREE_CJS).unwrap();
+
+    let pkg = root.join("a_pkg");
+    let shipped = pkg.join("node_modules/.bin");
+    std::fs::create_dir_all(&shipped).unwrap();
+    std::fs::write(shipped.join("tool"), "shipped tool\n").unwrap();
+    std::fs::write(shipped.join("other"), "shipped other\n").unwrap();
+    let tool = root.join("tool_pkg");
+    std::fs::create_dir_all(&tool).unwrap();
+    std::fs::write(tool.join("cli.js"), "the dependency\n").unwrap();
+
+    let copy = ".pnpm/@s+a@1.0.0/node_modules/@s/a";
+    let manifest = root.join("manifest.json");
+    std::fs::write(
+        &manifest,
+        json!({
+            "copies": {
+                copy: pkg.to_str().unwrap(),
+                ".pnpm/tool@1.0.0/node_modules/tool": tool.to_str().unwrap(),
+            },
+            "links": {
+                format!("{copy}/node_modules/.bin/tool"):
+                    "../../../../../../tool@1.0.0/node_modules/tool/cli.js",
+                format!("{copy}/node_modules/.bin/tool2"):
+                    "../../../../../../tool@1.0.0/node_modules/tool/cli.js",
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = root.join("out").join("node_modules");
+
+    let output = std::process::Command::new("node")
+        .arg(&script)
+        .arg(&manifest)
+        .arg(&out)
+        .output()
+        .expect("node must be installed to run the build_tree.cjs tests");
+    assert!(
+        output.status.success(),
+        "build_tree.cjs failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let bin = out.join(copy).join("node_modules/.bin");
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).unwrap();
+    assert_eq!(read(bin.join("tool")), "the dependency\n");
+    assert_eq!(read(bin.join("tool2")), "the dependency\n");
+    assert_eq!(read(bin.join("other")), "shipped other\n");
+
+    assert_eq!(read(shipped.join("tool")), "shipped tool\n");
+    assert_eq!(read(shipped.join("other")), "shipped other\n");
+    assert_eq!(
+        std::fs::read_dir(&shipped).unwrap().count(),
+        2,
+        "the source package directory gained an entry"
+    );
+}
