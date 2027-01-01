@@ -634,10 +634,16 @@ def _node_launcher(ctx, app, env):
 
     `env` is the tree's `runtime_env`. Each variable is set only when the
     process does not already have it (`${NAME+x}` is empty only for an unset
-    variable, so one that is set but empty stays), and its value is shell
-    quoted by `cmd_args`, so it reaches Node byte for byte. A value holding
-    `$(location ...)` is a path relative to the project root, which is how
-    `app` is written too.
+    variable, so one that is set but empty stays), and its value is single
+    quoted, so it reaches Node byte for byte.
+
+    Buck writes every artifact's path relative to the project root, but
+    `buck2 run` starts the script in the caller's directory, which Node must
+    keep as its own. So the script finds the root by going up from its own
+    path, in a subshell, and the app, a Node that is an artifact and each
+    `$(location ...)` in a value are joined to it. `absolute_prefix` marks
+    artifacts only: a Node that is a command name or an absolute path is a
+    plain string and stays as it is.
 
     Returns the script and the artifacts its arguments name; `write` hands
     those back separately once it is allowed arguments, so the caller must
@@ -648,23 +654,36 @@ def _node_launcher(ctx, app, env):
     defaults = [
         cmd_args(
             "[ -n \"${" + name + "+x}\" ] || export " + name + "=",
-            cmd_args(env[name], quote = "shell"),
+            # Two steps: the inner one puts the placeholder before each
+            # located path, the outer one escapes the value's own quotes and
+            # then closes the quotes around the root (`$$` is a literal `$`).
+            cmd_args(
+                cmd_args(env[name], absolute_prefix = "%PUDU_ROOT%/"),
+                replace_regex = [
+                    ("'", "'\\''"),
+                    ("%PUDU_ROOT%", "'\"$$pudu_root\"'"),
+                ],
+                format = "'{}'",
+            ),
             delimiter = "",
         )
         for name in sorted(env.keys())
     ]
+    script = ctx.actions.declare_output("run.sh")
     return ctx.actions.write(
-        "run.sh",
+        script,
         cmd_args(
             "#!/bin/sh",
             "set -e",
+            # `CDPATH=` keeps `cd` from searching elsewhere and printing.
+            cmd_args(ctx.label.project_root, relative_to = (script, 1), format = "pudu_root=$(CDPATH= cd -- \"${0%/*}/{}\" && pwd)"),
             defaults,
             cmd_args(
                 "exec",
-                node,
-                # The app path is quoted along with `main`: one quoted word,
-                # so a space anywhere in either is inert.
-                cmd_args(app, format = "'{}/" + main + "'"),
+                cmd_args(node, absolute_prefix = "\"$pudu_root\"/"),
+                # The app path is quoted along with `main`, so a space
+                # anywhere in the word is inert.
+                cmd_args(app, format = "\"$pudu_root\"/'{}/" + main + "'"),
                 "\"$@\"",
                 delimiter = " ",
             ),

@@ -271,10 +271,16 @@ def _node_launcher(ctx, app, env):
 
     `env` is the tree's `runtime_env`. Each variable is set only when the
     process does not already have it (`${NAME+x}` is empty only for an unset
-    variable, so one that is set but empty stays), and its value is shell
-    quoted by `cmd_args`, so it reaches Node byte for byte. A value holding
-    `$(location ...)` is a path relative to the project root, which is how
-    `app` is written too.
+    variable, so one that is set but empty stays), and its value is single
+    quoted, so it reaches Node byte for byte.
+
+    Buck writes every artifact's path relative to the project root, but
+    `buck2 run` starts the script in the caller's directory, which Node must
+    keep as its own. So the script finds the root by going up from its own
+    path, in a subshell, and the app, a Node that is an artifact and each
+    `$(location ...)` in a value are joined to it. `absolute_prefix` marks
+    artifacts only: a Node that is a command name or an absolute path is a
+    plain string and stays as it is.
 
     Returns the script and the artifacts its arguments name; `write` hands
     those back separately once it is allowed arguments, so the caller must
@@ -285,23 +291,36 @@ def _node_launcher(ctx, app, env):
     defaults = [
         cmd_args(
             "[ -n \"${" + name + "+x}\" ] || export " + name + "=",
-            cmd_args(env[name], quote = "shell"),
+            # Two steps: the inner one puts the placeholder before each
+            # located path, the outer one escapes the value's own quotes and
+            # then closes the quotes around the root (`$$` is a literal `$`).
+            cmd_args(
+                cmd_args(env[name], absolute_prefix = "%PUDU_ROOT%/"),
+                replace_regex = [
+                    ("'", "'\\''"),
+                    ("%PUDU_ROOT%", "'\"$$pudu_root\"'"),
+                ],
+                format = "'{}'",
+            ),
             delimiter = "",
         )
         for name in sorted(env.keys())
     ]
+    script = ctx.actions.declare_output("run.sh")
     return ctx.actions.write(
-        "run.sh",
+        script,
         cmd_args(
             "#!/bin/sh",
             "set -e",
+            # `CDPATH=` keeps `cd` from searching elsewhere and printing.
+            cmd_args(ctx.label.project_root, relative_to = (script, 1), format = "pudu_root=$(CDPATH= cd -- \"${0%/*}/{}\" && pwd)"),
             defaults,
             cmd_args(
                 "exec",
-                node,
-                # The app path is quoted along with `main`: one quoted word,
-                # so a space anywhere in either is inert.
-                cmd_args(app, format = "'{}/" + main + "'"),
+                cmd_args(node, absolute_prefix = "\"$pudu_root\"/"),
+                # The app path is quoted along with `main`, so a space
+                # anywhere in the word is inert.
+                cmd_args(app, format = "\"$pudu_root\"/'{}/" + main + "'"),
                 "\"$@\"",
                 delimiter = " ",
             ),
@@ -775,7 +794,7 @@ mod tests {
             "main must be single-quote escaped before it reaches the script"
         );
         assert!(
-            s.contains(r#"format = "'{}/" + main + "'""#),
+            s.contains(r#"cmd_args(app, format = "\"$pudu_root\"/'{}/" + main + "'")"#),
             "and interpolated inside the quotes"
         );
         assert!(
@@ -907,8 +926,43 @@ mod tests {
         assert!(s.contains("\"links\": attrs.dict(attrs.string(), attrs.string(), default = {}),"));
     }
 
+    /// The launcher is started from any directory, so every path Buck gives it
+    /// relative to the project root is joined to a root found from `$0`. The
+    /// working directory is the caller's: the only `cd` is in a substitution.
+    #[test]
+    fn the_launcher_finds_the_project_root_from_its_own_path() {
+        let s = render("toolchains//:node", None);
+        let launcher = s
+            .split_once("def _node_launcher(ctx, app, env):")
+            .unwrap()
+            .1;
+        let launcher = launcher.split_once("def _node_binary_impl").unwrap().0;
+        assert!(launcher.contains("script = ctx.actions.declare_output(\"run.sh\")"));
+        assert!(
+            launcher.contains("cmd_args(ctx.label.project_root, relative_to = (script, 1),"),
+            "Buck computes the way up from the script's directory"
+        );
+        assert!(
+            launcher.contains(r#"format = "pudu_root=$(CDPATH= cd -- \"${0%/*}/{}\" && pwd)""#),
+            "and the script follows it from $0"
+        );
+        assert_eq!(launcher.matches("cd --").count(), 1);
+        // A Node that is an artifact is prefixed; a command name is a plain
+        // string, which `absolute_prefix` leaves alone.
+        assert!(launcher.contains(r#"cmd_args(node, absolute_prefix = "\"$pudu_root\"/"),"#));
+        assert!(
+            !launcher.contains("                node,\n"),
+            "the bare project-relative node must not come back"
+        );
+        assert!(
+            !launcher.contains(r#"format = "'{}/""#),
+            "nor the bare project-relative app path"
+        );
+        assert!(launcher.contains(r#"cmd_args(env[name], absolute_prefix = "%PUDU_ROOT%/"),"#));
+    }
+
     /// A variable is set only when the process does not have it, even empty,
-    /// and its value is quoted by `cmd_args`, not interpolated.
+    /// and its value is single-quoted, leaving only the root to be expanded.
     #[test]
     fn the_launcher_sets_each_variable_unless_it_is_already_set() {
         let s = render("toolchains//:node", None);
@@ -920,7 +974,9 @@ mod tests {
         assert!(
             launcher.contains("\"[ -n \\\"${\" + name + \"+x}\\\" ] || export \" + name + \"=\"")
         );
-        assert!(launcher.contains("cmd_args(env[name], quote = \"shell\")"));
+        assert!(launcher.contains(r#"("'", "'\\''"),"#));
+        assert!(launcher.contains(r#"("%PUDU_ROOT%", "'\"$$pudu_root\"'"),"#));
+        assert!(launcher.contains(r#"format = "'{}'","#));
         assert!(launcher.contains("for name in sorted(env.keys())"));
     }
 
