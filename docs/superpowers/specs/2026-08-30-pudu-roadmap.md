@@ -294,6 +294,14 @@ Split into two sub-stages, following muntjac's S7a/S7b precedent — layering is
 
 ---
 
+### S9a — Tech-debt cleardown
+
+✅ done. Spec: [`2027-01-01-pudu-s9a-tech-debt-design.md`](./2027-01-01-pudu-s9a-tech-debt-design.md); plan: [`2027-01-01-pudu-s9a-tech-debt.md`](../plans/2027-01-01-pudu-s9a-tech-debt.md).
+
+Twelve ledger rows fixed, the rest either accepted or given a trigger in place of a stage target (see `docs/superpowers/TECH_DEBT.md`). The S9 launch items below are unchanged.
+
+---
+
 ### S9 — Launch polish & v0.1.0
 
 **Scope:** README as canonical entry point. The 60-second demo wired as a CI fixture. Cargo metadata polish. Release workflow. `cargo publish --dry-run` gate. v0.1.0 tag. Launch post drafted.
@@ -398,6 +406,7 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S7b | [2026-12-28-pudu-s7b-fixup-targets-design.md](./2026-12-28-pudu-s7b-fixup-targets-design.md) | [2026-12-28-pudu-s7b-fixup-targets.md](../plans/2026-12-28-pudu-s7b-fixup-targets.md) | ✅ done (S7 complete) |
 | S8a | [2026-12-28-pudu-s8a-community-layering-design.md](./2026-12-28-pudu-s8a-community-layering-design.md) | [2026-12-28-pudu-s8a-community-layering.md](../plans/2026-12-28-pudu-s8a-community-layering.md) | ✅ done |
 | S8b | [2026-12-28-pudu-s8b-git-registry-design.md](./2026-12-28-pudu-s8b-git-registry-design.md) | [2026-12-28-pudu-s8b-git-registry.md](../plans/2026-12-28-pudu-s8b-git-registry.md) | ✅ done (seed repository deferred) |
+| S9a | [2027-01-01-pudu-s9a-tech-debt-design.md](./2027-01-01-pudu-s9a-tech-debt-design.md) | [2027-01-01-pudu-s9a-tech-debt.md](../plans/2027-01-01-pudu-s9a-tech-debt.md) | ✅ done |
 | S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---
