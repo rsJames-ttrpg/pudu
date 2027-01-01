@@ -126,7 +126,7 @@ fn an_unused_allow_entry_warns_and_succeeds() {
     assert_eq!(out.status.code(), Some(0), "{err}");
     assert!(
         err.contains(
-            "warning: `[scripts] allow` entry `left-pad` matches no package with a lifecycle script"
+            "warning: `[scripts] allow` entry `left-pad` matches no installed package with a lifecycle script"
         ),
         "{err}"
     );

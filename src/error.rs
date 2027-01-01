@@ -1448,7 +1448,7 @@ pub enum ArchiveProblem {
     Collision { path: String },
     #[error("it holds more than {limit} entries under `fixups/`")]
     TooManyEntries { limit: usize },
-    #[error("it unpacks to more than {limit} bytes under `fixups/`")]
+    #[error("it unpacks to more than {limit} bytes")]
     TooLarge { limit: u64 },
     #[error("it is larger than {limit} bytes compressed")]
     TooLargeCompressed { limit: u64 },

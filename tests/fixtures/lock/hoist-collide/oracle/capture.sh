@@ -208,6 +208,8 @@ for dir in "$STORE"/*/node_modules; do
   bin_dirs=("$dir/.bin")
   for pkg in "$dir"/* "$dir"/@*/*; do
     [ -d "$pkg" ] && [ ! -L "$pkg" ] || continue
+    # A bare scope directory; its packages are the second glob's.
+    case "${pkg##*/}" in @*) continue ;; esac
     bin_dirs+=("$pkg/node_modules/.bin")
   done
   for bin_dir in "${bin_dirs[@]}"; do
@@ -217,6 +219,7 @@ for dir in "$STORE"/*/node_modules; do
     done
   done
 done | LC_ALL=C sort > "$OUT/pkg-bins.txt"
+[ -s "$OUT/pkg-bins.txt" ] || { echo "FATAL: no package bin links found. Nothing was written." >&2; exit 1; }
 
 echo "pnpm $(pnpm --version), node $(node --version)"
 echo "  hoist.txt: $(wc -l < "$OUT/hoist.txt") entries;" \

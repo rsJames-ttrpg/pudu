@@ -224,7 +224,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
     }
     for name in &report.unused_allow {
         eprintln!(
-            "warning: `[scripts] allow` entry `{name}` matches no package with a lifecycle script"
+            "warning: `[scripts] allow` entry `{name}` matches no installed package with a lifecycle script"
         );
     }
 

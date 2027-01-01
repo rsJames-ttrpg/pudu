@@ -585,7 +585,11 @@ mod tests {
             E::File("r/fixups/b", "1", 0o644),
             E::File("r/fixups/c", "1", 0o644),
         ]);
-        assert!(unpack_with_limits(&a, dest.path(), 2, 1 << 20).is_err());
+        let err = unpack_with_limits(&a, dest.path(), 2, 1 << 20).unwrap_err();
+        assert!(
+            matches!(err, ArchiveProblem::TooManyEntries { limit: 2 }),
+            "{err}"
+        );
         let dest = tempfile::tempdir().unwrap();
         assert!(unpack_with_limits(&a, dest.path(), 3, 1 << 20).is_ok());
     }
@@ -624,6 +628,7 @@ mod tests {
             matches!(err, ArchiveProblem::TooLarge { limit: 1024 }),
             "{err}"
         );
+        assert_eq!(err.to_string(), "it unpacks to more than 1024 bytes");
     }
 
     #[test]

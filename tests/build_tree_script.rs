@@ -261,3 +261,38 @@ fn a_bin_link_replaces_a_shipped_file_and_leaves_the_source_alone() {
         "the source package directory gained an entry"
     );
 }
+
+/// Two links at one destination are a bug in the manifest. Only a file the
+/// package ships gives way to a link; a symlink already there is an error.
+#[test]
+fn a_link_does_not_replace_another_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let script = root.join("build_tree.cjs");
+    std::fs::write(&script, BUILD_TREE_CJS).unwrap();
+    let manifest = root.join("manifest.json");
+    std::fs::write(
+        &manifest,
+        json!({"copies": {}, "links": {".bin/tool": "../second"}}).to_string(),
+    )
+    .unwrap();
+    let out = root.join("out").join("node_modules");
+    std::fs::create_dir_all(out.join(".bin")).unwrap();
+    std::fs::write(out.join("first"), "first\n").unwrap();
+    std::os::unix::fs::symlink("../first", out.join(".bin/tool")).unwrap();
+
+    let output = std::process::Command::new("node")
+        .arg(&script)
+        .arg(&manifest)
+        .arg(&out)
+        .output()
+        .expect("node must be installed to run the build_tree.cjs tests");
+
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the collision was not reported");
+    assert!(err.contains("EEXIST"), "{err}");
+    assert_eq!(
+        std::fs::read_link(out.join(".bin/tool")).unwrap(),
+        std::path::Path::new("../first")
+    );
+}

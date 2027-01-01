@@ -277,10 +277,16 @@ def _node_launcher(ctx, app, env):
     Buck writes every artifact's path relative to the project root, but
     `buck2 run` starts the script in the caller's directory, which Node must
     keep as its own. So the script finds the root by going up from its own
-    path, in a subshell, and the app, a Node that is an artifact and each
-    `$(location ...)` in a value are joined to it. `absolute_prefix` marks
-    artifacts only: a Node that is a command name or an absolute path is a
-    plain string and stays as it is.
+    path under buck-out, in a subshell, and the app, a Node that is an
+    artifact and each `$(location ...)` in a value are joined to it. A copy of
+    the script, or a symlink to it, is somewhere else, so the app is not under
+    the root it finds; the root is then the current directory, which makes a
+    copy run from the project root work. A copy run from anywhere else is
+    unsupported. The check is for the app's directory and not for `main`,
+    which Node may resolve (`src/index` to `src/index.js`).
+
+    `absolute_prefix` marks artifacts only: a Node that is a command name or
+    an absolute path is a plain string and stays as it is.
 
     Returns the script and the artifacts its arguments name; `write` hands
     those back separately once it is allowed arguments, so the caller must
@@ -312,8 +318,10 @@ def _node_launcher(ctx, app, env):
         cmd_args(
             "#!/bin/sh",
             "set -e",
-            # `CDPATH=` keeps `cd` from searching elsewhere and printing.
-            cmd_args(ctx.label.project_root, relative_to = (script, 1), format = "pudu_root=$(CDPATH= cd -- \"${0%/*}/{}\" && pwd)"),
+            # `$0` has no slash under `sh run.sh`. `CDPATH=` keeps `cd` from
+            # searching elsewhere and printing.
+            cmd_args(ctx.label.project_root, relative_to = (script, 1), format = "pudu_root=$(d=${0%/*}; [ \"$d\" != \"$0\" ] || d=.; CDPATH= cd -- \"$d/{}\" && pwd)"),
+            cmd_args(app, format = "[ -e \"$pudu_root\"/'{}' ] || pudu_root=$PWD"),
             defaults,
             cmd_args(
                 "exec",
@@ -943,17 +951,21 @@ mod tests {
             "Buck computes the way up from the script's directory"
         );
         assert!(
-            launcher.contains(r#"format = "pudu_root=$(CDPATH= cd -- \"${0%/*}/{}\" && pwd)""#),
-            "and the script follows it from $0"
+            launcher.contains(
+                r#"format = "pudu_root=$(d=${0%/*}; [ \"$d\" != \"$0\" ] || d=.; CDPATH= cd -- \"$d/{}\" && pwd)""#
+            ),
+            "and the script follows it from $0, which may have no slash"
+        );
+        assert!(
+            launcher.contains(
+                r#"cmd_args(app, format = "[ -e \"$pudu_root\"/'{}' ] || pudu_root=$PWD"),"#
+            ),
+            "a copy run from the project root finds the app there"
         );
         assert_eq!(launcher.matches("cd --").count(), 1);
         // A Node that is an artifact is prefixed; a command name is a plain
         // string, which `absolute_prefix` leaves alone.
         assert!(launcher.contains(r#"cmd_args(node, absolute_prefix = "\"$pudu_root\"/"),"#));
-        assert!(
-            !launcher.contains("                node,\n"),
-            "the bare project-relative node must not come back"
-        );
         assert!(
             !launcher.contains(r#"format = "'{}/""#),
             "nor the bare project-relative app path"

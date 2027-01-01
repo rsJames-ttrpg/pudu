@@ -578,6 +578,44 @@ fn fixups_show_keeps_a_stale_warning_on_one_line() {
         "{}",
         stderr_of(&out)
     );
+    // Only the reason's first line: no excerpt of the file.
+    assert!(warnings[0].contains("is not valid:"), "{}", warnings[0]);
+    assert!(!warnings[0].contains('|'), "{}", warnings[0]);
+}
+
+/// A manifest that is not UTF-8 cannot be read, which is an I/O error and
+/// not a stale snapshot.
+#[test]
+fn fixups_show_says_when_the_snapshot_cannot_be_checked() {
+    let tmp = fixture();
+    registry_file(&tmp, "ms/fixups.toml", "labels = [\"community\"]\n");
+    use_registry(&tmp);
+    ok(&vendor(&tmp));
+    let fresh = show(&tmp, "ms");
+    ok(&fresh);
+    std::fs::write(js(&tmp).join("community-fixups/snapshot.toml"), b"\xff\n").unwrap();
+    let out = show(&tmp, "ms");
+    ok(&out);
+    let err = stderr_of(&out);
+    let warnings: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("warning: could not check the community snapshot: "))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{err}");
+    assert!(stale_warnings(&out).is_empty(), "{err}");
+    assert_eq!(stdout_of(&out), stdout_of(&fresh));
+}
+
+#[test]
+fn fixups_show_with_no_registry_and_a_leftover_snapshot_still_warns() {
+    let tmp = fixture();
+    registry_file(&tmp, "ms/fixups.toml", "labels = [\"community\"]\n");
+    use_registry(&tmp);
+    ok(&vendor(&tmp));
+    set_registry(&tmp, "none");
+    let out = show(&tmp, "ms");
+    ok(&out);
+    assert_eq!(stale_warnings(&out).len(), 1, "{}", stderr_of(&out));
 }
 
 #[test]

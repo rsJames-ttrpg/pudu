@@ -174,6 +174,16 @@ jobs:
           echo "$out" | grep -qx "pngjs ok"
           echo "$out" | grep -qx "hoist ok"
         working-directory: ${{ env.FIXTURE }}
+      - name: a package's dependency bins are linked inside it, as pnpm links them
+        # react depends on loose-envify, whose bin belongs in react's own
+        # node_modules/.bin and not in a .bin beside react.
+        if: matrix.fixture == '03-peer-instances'
+        run: |
+          out=$(buck2 build //third-party/js:root_node_modules --show-full-output)
+          out=${out#* }
+          test -L "$out/.pnpm/react@18.3.1/node_modules/react/node_modules/.bin/loose-envify"
+          test ! -e "$out/.pnpm/react@18.3.1/node_modules/.bin"
+        working-directory: ${{ env.FIXTURE }}
       - name: buck2 run (workspace packages in the importer's tree)
         # app's tree holds lib (assembled from sources by workspace_package)
         # and ws-util (a genrule's output), reached only through lib. Each

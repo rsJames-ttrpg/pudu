@@ -36,7 +36,7 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 - **S9a — tech-debt cleardown.** `node_binary` and `node_test` run from any directory in the project, a package's dependency bins are linked where pnpm links them, the lifecycle-script check asks only about packages some tree places, and several errors and warnings are clearer. See the [ledger](docs/superpowers/TECH_DEBT.md).
 
-**Not yet.** `audit` and `unused` are listed in `--help` and exit with the stage that will implement them. `prefer_tarball` and a `[scripts]` section in a fixup are not supported yet, and a community registry can be a local directory or a public GitHub repository; other git hosts and private repositories are not. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+**Not yet.** `audit` and `unused` are listed in `--help` and exit with the stage that will implement them. `prefer_tarball` and a `[scripts]` section in a fixup are not supported yet, and a community registry can be a local directory or a public GitHub repository; other git hosts and private repositories are not. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Install
 
@@ -153,7 +153,7 @@ node_binary(
 
 The app's `node_modules` is a directory of links into the tree, so a tool that writes a new top-level entry (`node_modules/.cache`) keeps it in the app's output. A write inside a package directory still reaches the shared tree.
 
-`buck2 run` works from any directory in the project, and the program's working directory is the one you ran it from.
+`buck2 run` works from any directory in the project, and the program's working directory is the one you ran it from. A copy of the launcher (`buck2 build --out`), or a symlink to it, must be run from the project root.
 
 ### Build steps with `node_run`
 
@@ -609,7 +609,7 @@ Fixups for well-known packages need not be rewritten in every repository. `[fixu
 registry = "file:///abs/path/to/registry"   # an absolute path; "none" (the default) turns the layer off
 ```
 
-`pudu vendor` reads the registry and copies the fixups for the packages in your lockfile into `<third_party_dir>/community-fixups/`, with a `snapshot.toml` that records the registry and a hash of each copied directory. **Commit `community-fixups/`**, with `packages.toml`. A registry change is then a reviewable diff, and CI needs no registry: `pudu buckify` never reads the registry, the network or a cache outside the repository, and a community overlay is an ordinary Buck source under `community-fixups/`. `pudu vendor --check`, `buckify` and `buckify --check` fail with exit 5 when the snapshot is stale (the registry setting changed, a lockfile package's fixup is missing, a directory was edited or added by hand), and `pudu vendor` repairs it. Never edit the snapshot by hand. `registry = "none"` makes `pudu vendor` remove it. If your checkout rewrites line endings (`core.autocrlf`), add `community-fixups/** -text` to `.gitattributes` so the snapshot's bytes, which its hashes cover, stay as `pudu vendor` wrote them.
+`pudu vendor` reads the registry and copies the fixups for the packages in your lockfile into `<third_party_dir>/community-fixups/`, with a `snapshot.toml` that records the registry and a hash of each copied directory. **Commit `community-fixups/`**, with `packages.toml`. A registry change is then a reviewable diff, and CI needs no registry: `pudu buckify` never reads the registry, the network or a cache outside the repository, and a community overlay is an ordinary Buck source under `community-fixups/`. `pudu vendor --check`, `buckify` and `buckify --check` fail with exit 5 when the snapshot is stale (the registry setting changed, a lockfile package's fixup is missing, a directory was edited or added by hand), and `pudu vendor` repairs it. Never edit the snapshot by hand. `registry = "none"` makes `pudu vendor` remove it. If your checkout rewrites line endings (`core.autocrlf`), add `third-party/js/community-fixups/** -text` to the `.gitattributes` at the repository root, with the path your `third_party_dir` has there, so the snapshot's bytes, which its hashes cover, stay as `pudu vendor` wrote them.
 
 A `file://` registry is a local directory that each `pudu vendor` reads again, so a change in it is picked up by the next `pudu vendor`; the committed snapshot is what `buckify` uses, and `pudu config check` warns about it. `registry_rev` applies to a GitHub registry only: with a `file://` registry it is a configuration error. A relative `file://` path is a configuration error.
 

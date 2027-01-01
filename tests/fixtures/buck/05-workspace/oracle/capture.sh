@@ -11,7 +11,7 @@
 #    injected form below comes from the same resolution;
 # 2. adds `injectWorkspacePackages: true` and `dedupeInjectedDeps: false`
 #    to `pnpm-workspace.yaml`, runs `pnpm install --lockfile-only` again,
-#    and keeps the result as `pnpm-lock.injected.yaml`, and fails unless its
+#    keeps the result as `pnpm-lock.injected.yaml`, and fails unless its
 #    registry packages (the `packages:` keys that are not `file:`) are
 #    exactly the link-form lockfile's;
 # 3. installs that lockfile with `--frozen-lockfile --ignore-scripts`,
