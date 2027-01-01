@@ -4,6 +4,8 @@
 //! and the result is renamed into `<cache>/fixups/<commit>/` in one step, so
 //! a half-unpacked or hostile archive never leaves a cache entry behind.
 
+use std::cell::Cell;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::cache::Cache;
@@ -12,6 +14,8 @@ use crate::error::{ArchiveProblem, RegistryError};
 use crate::fetch::{HttpFailure, get_with_retry};
 
 pub const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
+/// Bytes the archive may decompress to: tar headers and entries outside
+/// `fixups/` count too.
 pub const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 20_000;
 
@@ -224,6 +228,32 @@ fn unreadable(e: impl std::fmt::Display) -> ArchiveProblem {
     ArchiveProblem::Unreadable(e.to_string())
 }
 
+/// A reader that fails, and records that it did, once `inner` yields more
+/// than `left` bytes. `Read::take` will not do: tar reads an end of input on
+/// a header boundary as the end of the archive.
+struct Capped<'a, R> {
+    inner: R,
+    left: u64,
+    exceeded: &'a Cell<bool>,
+}
+
+impl<R: Read> Read for Capped<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            // An input that ends exactly at the limit is within it.
+            if self.inner.read(&mut [0])? == 0 {
+                return Ok(0);
+            }
+            self.exceeded.set(true);
+            return Err(std::io::Error::other("size limit exceeded"));
+        }
+        let len = usize::try_from(self.left).map_or(buf.len(), |left| left.min(buf.len()));
+        let n = self.inner.read(&mut buf[..len])?;
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
 /// Unpack the `fixups/` tree of a GitHub tarball into `dest`, which exists
 /// and is empty. Entries are never handed to the `tar` crate to extract; each
 /// path is checked here and each file is created with `create_new`, so
@@ -234,13 +264,31 @@ fn unpack_with_limits(
     max_entries: usize,
     max_unpacked: u64,
 ) -> Result<(), ArchiveProblem> {
-    use std::io::Read as _;
+    let exceeded = Cell::new(false);
+    let result = unpack_entries(
+        Capped {
+            inner: flate2::read::GzDecoder::new(gz),
+            left: max_unpacked,
+            exceeded: &exceeded,
+        },
+        dest,
+        max_entries,
+    );
+    // Whatever tar made of the failed read, the limit is the reason.
+    if exceeded.get() {
+        return Err(ArchiveProblem::TooLarge {
+            limit: max_unpacked,
+        });
+    }
+    result
+}
+
+fn unpack_entries(tar: impl Read, dest: &Path, max_entries: usize) -> Result<(), ArchiveProblem> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(gz));
+    let mut archive = tar::Archive::new(tar);
     let mut entries_seen = 0usize;
-    let mut unpacked = 0u64;
 
     for entry in archive.entries().map_err(unreadable)? {
         let mut entry = entry.map_err(unreadable)?;
@@ -311,17 +359,7 @@ fn unpack_with_limits(
                         unreadable(e)
                     }
                 })?;
-            // Count as we copy: a header that lies about its size cannot
-            // get past the limit.
-            let room = max_unpacked - unpacked;
-            let copied =
-                std::io::copy(&mut (&mut entry).take(room + 1), &mut file).map_err(unreadable)?;
-            unpacked += copied;
-            if unpacked > max_unpacked {
-                return Err(ArchiveProblem::TooLarge {
-                    limit: max_unpacked,
-                });
-            }
+            std::io::copy(&mut entry, &mut file).map_err(unreadable)?;
             // The creation mode is subject to the umask.
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
                 .map_err(unreadable)?;
@@ -547,19 +585,57 @@ mod tests {
             E::File("r/fixups/b", "1", 0o644),
             E::File("r/fixups/c", "1", 0o644),
         ]);
-        assert!(unpack_with_limits(&a, dest.path(), 2, 1000).is_err());
+        assert!(unpack_with_limits(&a, dest.path(), 2, 1 << 20).is_err());
         let dest = tempfile::tempdir().unwrap();
-        assert!(unpack_with_limits(&a, dest.path(), 3, 1000).is_ok());
+        assert!(unpack_with_limits(&a, dest.path(), 3, 1 << 20).is_ok());
     }
 
     #[test]
     fn the_unpacked_byte_limit_is_enforced() {
-        let dest = tempfile::tempdir().unwrap();
         let a = archive(&[E::File("r/fixups/a", "0123456789", 0o644)]);
-        let err = unpack_with_limits(&a, dest.path(), 10, 9).unwrap_err();
-        assert!(matches!(err, ArchiveProblem::TooLarge { .. }), "{err}");
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&a[..])
+            .read_to_end(&mut plain)
+            .unwrap();
+        let len = plain.len() as u64;
+        let unpack = |limit| {
+            let dest = tempfile::tempdir().unwrap();
+            unpack_with_limits(&a, dest.path(), 10, limit)
+        };
+        assert!(unpack(len).is_ok());
+        // Every cut before the end-of-archive blocks, header boundaries
+        // included, is refused rather than read as a shorter archive.
+        for limit in 0..len - 1024 {
+            let err = unpack(limit).unwrap_err();
+            assert!(
+                matches!(err, ArchiveProblem::TooLarge { .. }),
+                "{limit}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_outside_fixups_count_against_the_limit() {
         let dest = tempfile::tempdir().unwrap();
-        assert!(unpack_with_limits(&a, dest.path(), 10, 10).is_ok());
+        let big = "x".repeat(4096);
+        let a = archive(&[E::File("r/big", &big, 0o644)]);
+        let err = unpack_with_limits(&a, dest.path(), 10, 1024).unwrap_err();
+        assert!(
+            matches!(err, ArchiveProblem::TooLarge { limit: 1024 }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_archive_under_the_limit_with_other_files_unpacks() {
+        let dest = tempfile::tempdir().unwrap();
+        let a = archive(&[
+            E::File("r/big", &"x".repeat(4096), 0o644),
+            E::File("r/fixups/a", "1", 0o644),
+        ]);
+        unpack_with_limits(&a, dest.path(), 10, 16 * 1024).unwrap();
+        assert_eq!(names(dest.path()), ["fixups"]);
+        assert_eq!(names(&dest.path().join("fixups")), ["a"]);
     }
 
     #[test]
