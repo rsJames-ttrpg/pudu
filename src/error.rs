@@ -245,8 +245,11 @@ pub enum ConfigError {
     )]
     BadConstraintLabel { platform: String, label: String },
 
-    #[error("registry scope `{scope}` must start with `@`")]
-    #[diagnostic(code(pudu::config::bad_registry_scope))]
+    #[error("`[registry]` key `{scope}` is neither `default` nor a scope starting with `@`")]
+    #[diagnostic(
+        code(pudu::config::bad_registry_scope),
+        help("a `[registry]` key is `default` or an npm scope such as `@myorg`")
+    )]
     BadRegistryScope { scope: String },
 
     #[error("`[fixups].registry` value `{value}` is not recognized")]
@@ -333,7 +336,7 @@ pub enum ConfigError {
     )]
     BadToolchainBzl { label: String },
 
-    #[error("no platforms configured")]
+    #[error("`pudu.toml` has no `[platforms.<name>]` table")]
     #[diagnostic(
         code(pudu::config::no_platforms),
         help("add at least one `[platforms.<name>]` table")

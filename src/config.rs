@@ -705,12 +705,19 @@ pub(crate) fn third_party_dir_label(path: &Path) -> std::result::Result<String, 
     Ok(normalized)
 }
 
-/// A Buck target label: `cell//path:target` or `//path:target`.
+/// A Buck target label: `cell//path:target` or `//path:target`, with no
+/// whitespace and no empty, `.` or `..` path segment.
 pub(crate) fn is_buck_label(s: &str) -> bool {
-    let Some((cell_and_path, target)) = s.rsplit_once(':') else {
+    let Some((_cell, rest)) = s.split_once("//") else {
         return false;
     };
-    !target.is_empty() && cell_and_path.contains("//")
+    let Some((path, target)) = rest.split_once(':') else {
+        return false;
+    };
+    !s.contains(char::is_whitespace)
+        && !target.is_empty()
+        && !target.contains(':')
+        && (path.is_empty() || path.split('/').all(|seg| !matches!(seg, "" | "." | "..")))
 }
 
 /// A Buck visibility entry: `PUBLIC`, or a target pattern `[cell]//pkg:name`,
@@ -1098,6 +1105,68 @@ registry_rev = "deadbeef"
         );
     }
 
+    #[test]
+    fn a_mistyped_registry_key_says_what_a_key_may_be() {
+        use miette::Diagnostic;
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n[registry]\ndefualt=\"https://x.example.com\"\n",
+        );
+        let (errors, _) = c.validate(d.path());
+        let error = errors
+            .iter()
+            .find(|e| matches!(e, ConfigError::BadRegistryScope { .. }))
+            .expect("the mistyped key is reported");
+        assert_eq!(
+            error.to_string(),
+            "`[registry]` key `defualt` is neither `default` nor a scope starting with `@`"
+        );
+        assert_eq!(
+            error.help().map(|h| h.to_string()).as_deref(),
+            Some("a `[registry]` key is `default` or an npm scope such as `@myorg`")
+        );
+    }
+
+    #[test]
+    fn a_registry_with_default_and_scopes_loads() {
+        let d = tempdir_with_lockfile();
+        let c = cfg(
+            "lockfile_path=\"pnpm-lock.yaml\"\n[platforms.a]\nos=\"linux\"\ncpu=\"x64\"\n[registry]\ndefault=\"https://registry.npmjs.org\"\n\"@myorg\"=\"https://x.example.com\"\n",
+        );
+        let (errors, _) = c.validate(d.path());
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn buck_labels_in_use_today_pass() {
+        for good in [
+            "//a:b",
+            "cell//a/b:c",
+            "//:root",
+            "//a:b.c-d_e",
+            "@cell//a:b",
+        ] {
+            assert!(is_buck_label(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn malformed_buck_labels_are_refused() {
+        for bad in [
+            "//a b:c",
+            "//a:b c",
+            "//a:b:c",
+            "//a/../b:c",
+            "//a/./b:c",
+            "//a//b:c",
+            "//a/:c",
+            "//a:",
+            "a:b",
+        ] {
+            assert!(!is_buck_label(bad), "{bad}");
+        }
+    }
+
     /// I2: spec §4.7 requires absolute http(s) registry URLs. `file://`
     /// would make a blessed config an arbitrary-path read once S3 starts
     /// fetching tarballs from it.
@@ -1201,6 +1270,14 @@ registry_rev = "deadbeef"
                 .iter()
                 .any(|e| matches!(e, ConfigError::LockfileNotFound { .. })),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn no_platforms_names_the_file_and_table() {
+        assert_eq!(
+            ConfigError::NoPlatforms.to_string(),
+            "`pudu.toml` has no `[platforms.<name>]` table"
         );
     }
 
