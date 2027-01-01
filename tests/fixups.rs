@@ -623,8 +623,7 @@ fn conflicting_env_fails_with_exit_3_naming_both_packages_and_writes_nothing() {
     for want in [
         "importer `.`",
         "platform `linux-x64-gnu`",
-        "platform `linux-x64-musl`",
-        "(production tree)",
+        "(and in 7 more trees)",
         "`X`",
         "\"one\"",
         "\"two\"",
@@ -639,6 +638,69 @@ fn conflicting_env_fails_with_exit_3_naming_both_packages_and_writes_nothing() {
             "{f} written"
         );
     }
+}
+
+/// The lines of `stderr` that state a conflict.
+fn conflict_lines(err: &str) -> Vec<&str> {
+    err.lines()
+        .filter(|l| l.contains("`runtime_env` sets"))
+        .collect()
+}
+
+#[test]
+fn one_conflict_in_several_trees_is_reported_once() {
+    let tmp = fixture();
+    // Both are dependencies of the root importer only, which has a full and
+    // a production tree on each of two platforms.
+    fixup(
+        &tmp,
+        "left-pad/fixups.toml",
+        "runtime_env = { X = \"one\" }\n",
+    );
+    fixup(
+        &tmp,
+        "@types/node/fixups.toml",
+        "runtime_env = { X = \"two\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    let lines = conflict_lines(&err);
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(
+        lines[0].contains("importer `.`, platform `linux-x64-gnu`: "),
+        "{err}"
+    );
+    assert!(lines[0].ends_with("(and in 3 more trees)"), "{err}");
+}
+
+#[test]
+fn a_conflict_in_a_single_tree_has_no_count() {
+    // One platform, and a dev dependency: only the full tree holds it.
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/09-install-script-error");
+    let tmp = tempfile::tempdir().unwrap();
+    copy_dir(&dir, tmp.path());
+    let toml = tmp.path().join("pudu.toml");
+    let mut text = std::fs::read_to_string(&toml).unwrap();
+    text.push_str("\n[scripts]\nallow = [\"esbuild\"]\n");
+    std::fs::write(&toml, text).unwrap();
+    fixup(
+        &tmp,
+        "esbuild/fixups.toml",
+        "runtime_env = { X = \"one\" }\n",
+    );
+    fixup(
+        &tmp,
+        "@esbuild/linux-x64/fixups.toml",
+        "runtime_env = { X = \"two\" }\n",
+    );
+    let out = buckify(&tmp);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+    let err = stderr_of(&out);
+    let lines = conflict_lines(&err);
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(lines[0].ends_with("`esbuild@0.23.0`"), "{err}");
 }
 
 #[test]

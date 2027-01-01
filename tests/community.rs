@@ -513,6 +513,82 @@ fn fixups_show_is_unchanged_without_a_community_layer() {
     assert_eq!(stdout_of(&after), expected);
 }
 
+fn stale_warnings(out: &std::process::Output) -> Vec<String> {
+    stderr_of(out)
+        .lines()
+        .filter(|l| l.starts_with("warning: the community snapshot is stale:"))
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn fixups_show_warns_when_the_snapshot_is_stale() {
+    let tmp = fixture();
+    registry_file(&tmp, "ms/fixups.toml", "labels = [\"community\"]\n");
+    use_registry(&tmp);
+    ok(&vendor(&tmp));
+    let fresh = show(&tmp, "ms");
+    ok(&fresh);
+    assert!(stale_warnings(&fresh).is_empty(), "{}", stderr_of(&fresh));
+
+    std::fs::write(
+        js(&tmp).join("community-fixups/ms/fixups.toml"),
+        "labels = [\"edited\"]\n",
+    )
+    .unwrap();
+    let stale = show(&tmp, "ms");
+    ok(&stale);
+    let warnings = stale_warnings(&stale);
+    assert_eq!(warnings.len(), 1, "{}", stderr_of(&stale));
+    assert!(warnings[0].contains("`ms`"), "{}", warnings[0]);
+    assert!(
+        warnings[0].ends_with("run `pudu vendor`"),
+        "{}",
+        warnings[0]
+    );
+    assert_eq!(
+        stdout_of(&stale),
+        stdout_of(&fresh).replace("\"community\"", "\"edited\"")
+    );
+
+    // A package with no fixup is answered from the same stale snapshot.
+    let out = show(&tmp, "debug");
+    ok(&out);
+    assert_eq!(stale_warnings(&out).len(), 1, "{}", stderr_of(&out));
+}
+
+/// A manifest that does not parse gives a reason of several lines.
+#[test]
+fn fixups_show_keeps_a_stale_warning_on_one_line() {
+    let tmp = fixture();
+    registry_file(&tmp, "ms/fixups.toml", "labels = [\"community\"]\n");
+    use_registry(&tmp);
+    ok(&vendor(&tmp));
+    std::fs::write(
+        js(&tmp).join("community-fixups/snapshot.toml"),
+        "registry = [\n",
+    )
+    .unwrap();
+    let out = show(&tmp, "ms");
+    ok(&out);
+    let warnings = stale_warnings(&out);
+    assert_eq!(warnings.len(), 1, "{}", stderr_of(&out));
+    assert!(
+        warnings[0].ends_with("run `pudu vendor`"),
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+#[test]
+fn fixups_show_without_a_registry_does_not_warn() {
+    let tmp = fixture();
+    set_registry(&tmp, "none");
+    let out = show(&tmp, "ms");
+    ok(&out);
+    assert!(stale_warnings(&out).is_empty(), "{}", stderr_of(&out));
+}
+
 /// The committed snapshot of `08-community-fixup` is what `vendor` makes of
 /// the fixture's own `registry/`: nothing was edited by hand. Only the
 /// manifest's `registry` line differs, since the committed one is a

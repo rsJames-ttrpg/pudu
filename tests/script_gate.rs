@@ -159,3 +159,52 @@ fn a_replaced_script_package_passes_the_gate() {
     let buck = std::fs::read_to_string(tmp.path().join("third-party/js/BUCK")).unwrap();
     assert!(buck.contains("\"//third-party/local:esbuild\""), "{buck}");
 }
+
+/// A temp copy of `01-pure-js` (`debug` depends on `ms`) in which `ms`
+/// declares a lifecycle script, with `fixup` as `debug`'s.
+fn scripted_ms(fixup: &str) -> tempfile::TempDir {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/buck/01-pure-js");
+    let tmp = tempfile::tempdir().unwrap();
+    let js = tmp.path().join("third-party/js");
+    for file in [
+        "pudu.toml",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "third-party/js/packages.toml",
+    ] {
+        std::fs::create_dir_all(&js).unwrap();
+        std::fs::copy(dir.join(file), tmp.path().join(file)).unwrap();
+    }
+    copy_dir(&dir.join("packages"), &tmp.path().join("packages"));
+
+    let table = std::fs::read_to_string(js.join("packages.toml")).unwrap();
+    let scripted = table.replace(
+        "[\"ms@2.1.2\"]\n",
+        "[\"ms@2.1.2\"]\nhas_install_script = true\n",
+    );
+    assert_ne!(scripted, table);
+    std::fs::write(js.join("packages.toml"), scripted).unwrap();
+
+    std::fs::create_dir_all(js.join("fixups/debug")).unwrap();
+    std::fs::write(js.join("fixups/debug/fixups.toml"), fixup).unwrap();
+    tmp
+}
+
+#[test]
+fn a_script_package_no_tree_places_is_not_gated() {
+    let tmp = scripted_ms("omit_deps = [\"ms\"]\n");
+    let out = common::pudu(tmp.path()).arg("buckify").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(tmp.path().join("third-party/js/BUCK").exists());
+}
+
+#[test]
+fn a_script_package_one_platform_still_places_is_gated() {
+    // Omitted on glibc only: the musl trees still hold `ms`.
+    let tmp = scripted_ms("['cfg(target_env = \"gnu\")']\nomit_deps = [\"ms\"]\n");
+    let out = common::pudu(tmp.path()).arg("buckify").output().unwrap();
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(err.contains("ms@2.1.2"), "{err}");
+    assert!(!tmp.path().join("third-party/js/BUCK").exists());
+}

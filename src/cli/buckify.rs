@@ -24,6 +24,7 @@ use crate::buck::emit::TreeId;
 use crate::cli::context::{load_fixups_checked, load_validated};
 use crate::cli::vendor::build_plan;
 use crate::error::{CliError, ConfigError, FixupError, VendorError, WorkspaceError, render};
+use crate::fixup::load::EnvConflict;
 use crate::lock::{Graph, RootKind};
 use crate::packages::{self, Loaded};
 use crate::platform::prune::prune_with;
@@ -95,20 +96,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
     // alike; `packages.toml` itself is untouched. No fixups, no copy.
     let overridden = fixups.with_bin_overrides(entries);
 
-    // Before any write: a package with a lifecycle script needs a human's
-    // acknowledgement in `[scripts] allow`.
-    let report = crate::scripts::gate(entries, &config.scripts.allow)?;
-    if verbose {
-        for key in &report.allowed {
-            eprintln!("note: {key}: lifecycle script not run (allowed in pudu.toml)");
-        }
-    }
-    for name in &report.unused_allow {
-        eprintln!(
-            "warning: `[scripts] allow` entry `{name}` matches no package with a lifecycle script"
-        );
-    }
-
+    let table_entries = entries;
     let entries = overridden.as_ref().unwrap_or(entries);
 
     // Every importer the lockfile lists, including one with no dependencies
@@ -169,7 +157,9 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
     let prod_kinds = [RootKind::Prod, RootKind::Optional];
     let no_nodes = BTreeSet::new();
     let mut trees: BTreeMap<TreeId, BTreeMap<String, buck::store::Tree>> = BTreeMap::new();
-    let mut env_conflicts = Vec::new();
+    // Each distinct conflict once, as first met, with how many more trees
+    // have it.
+    let mut env_conflicts: Vec<(TreeId, &str, EnvConflict, usize)> = Vec::new();
     for &importer in &importers {
         let folded = fold(&graph, importer, &manifests)?;
         let (tree_graph, added) = match &folded {
@@ -211,17 +201,12 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
                 // with this tree.
                 let runtime =
                     fixups.tree_runtime(&tree.packages, platform, &config.platforms[platform]);
-                env_conflicts.extend(runtime.conflicts.into_iter().map(|c| {
-                    FixupError::RuntimeEnvConflict {
-                        tree: id.describe(),
-                        platform: platform.clone(),
-                        name: c.name,
-                        first_package: c.first_package,
-                        first_value: c.first_value,
-                        second_package: c.second_package,
-                        second_value: c.second_value,
+                for c in runtime.conflicts {
+                    match env_conflicts.iter_mut().find(|(_, _, seen, _)| *seen == c) {
+                        Some((_, _, _, more)) => *more += 1,
+                        None => env_conflicts.push((id.clone(), platform, c, 0)),
                     }
-                }));
+                }
                 tree.runtime_env = runtime.env;
                 tree.extra_deps = runtime.extra_deps;
                 trees.entry(id).or_default().insert(platform.clone(), tree);
@@ -229,15 +214,42 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
         }
     }
 
+    // Before any write: a package with a lifecycle script that some tree
+    // places needs a human's acknowledgement in `[scripts] allow`. One that
+    // `omit_deps` or `replace_with` keeps out of every tree does not.
+    let placed: BTreeSet<String> = buck::emit::placed_packages(entries, &trees)
+        .into_iter()
+        .map(|(key, _)| key.clone())
+        .collect();
+    let report = crate::scripts::gate(table_entries, &placed, &config.scripts.allow)?;
+    if verbose {
+        for key in &report.allowed {
+            eprintln!("note: {key}: lifecycle script not run (allowed in pudu.toml)");
+        }
+    }
+    for name in &report.unused_allow {
+        eprintln!(
+            "warning: `[scripts] allow` entry `{name}` matches no package with a lifecycle script"
+        );
+    }
+
     // Every conflict is reported together, before a file is written.
     if !env_conflicts.is_empty() {
-        for e in &env_conflicts {
-            eprint!("{}", render(e));
+        let count = env_conflicts.len();
+        for (id, platform, c, more) in env_conflicts {
+            let e = FixupError::RuntimeEnvConflict {
+                tree: id.describe(),
+                platform: platform.to_string(),
+                name: c.name,
+                first_package: c.first_package,
+                first_value: c.first_value,
+                second_package: c.second_package,
+                second_value: c.second_value,
+                more,
+            };
+            eprint!("{}", render(&e));
         }
-        return Err(CliError::FixupsInvalid {
-            count: env_conflicts.len(),
-        }
-        .into());
+        return Err(CliError::FixupsInvalid { count }.into());
     }
 
     // The load() label is a Buck cell path (relative to the cell root), not
@@ -266,7 +278,7 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
 
     // The summary counts what `BUCK` holds: `entries` also has rows no tree
     // places, which get no `npm_package`.
-    let emitted = buck::emit::placed_packages(entries, &trees).len();
+    let emitted = placed.len();
 
     if check {
         generated.check(&third_party_dir)?;

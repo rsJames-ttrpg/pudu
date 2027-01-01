@@ -27,15 +27,19 @@ fn name_of(key: &str) -> String {
 }
 
 /// Refuse every script-bearing package whose name is not in `allow`.
+///
+/// `placed` holds the keys some tree on some configured platform holds. A row
+/// outside it is never installed, so it is not a decision for anyone.
 pub fn gate(
     entries: &BTreeMap<String, Entry>,
+    placed: &BTreeSet<String>,
     allow: &BTreeSet<String>,
 ) -> Result<GateReport, ScriptGateError> {
     let mut allowed = Vec::new();
     let mut refused = Vec::new();
     let mut seen_names = BTreeSet::new();
     for (key, entry) in entries {
-        if !entry.has_install_script {
+        if !placed.contains(key) || !entry.has_install_script {
             continue;
         }
         let name = name_of(key);
@@ -92,15 +96,23 @@ mod tests {
         names.iter().map(|s| s.to_string()).collect()
     }
 
+    /// `gate` with every row of the table placed in some tree.
+    fn gate_all(
+        entries: &BTreeMap<String, Entry>,
+        allow: &BTreeSet<String>,
+    ) -> Result<GateReport, ScriptGateError> {
+        gate(entries, &entries.keys().cloned().collect(), allow)
+    }
+
     #[test]
     fn no_script_packages_pass_with_an_empty_report() {
-        let r = gate(&table(&[("ms@2.1.2", false)]), &allow(&[])).unwrap();
+        let r = gate_all(&table(&[("ms@2.1.2", false)]), &allow(&[])).unwrap();
         assert_eq!(r, GateReport::default());
     }
 
     #[test]
     fn an_unlisted_script_package_is_an_error_naming_it() {
-        let e = gate(&table(&[("esbuild@0.23.0", true)]), &allow(&[])).unwrap_err();
+        let e = gate_all(&table(&[("esbuild@0.23.0", true)]), &allow(&[])).unwrap_err();
         assert_eq!(e.packages, ["esbuild@0.23.0"]);
         assert_eq!(e.allow_line, ["esbuild"]);
     }
@@ -108,28 +120,28 @@ mod tests {
     #[test]
     fn two_versions_of_one_package_are_both_listed_and_named_once() {
         let t = table(&[("esbuild@0.23.0", true), ("esbuild@0.21.5", true)]);
-        let e = gate(&t, &allow(&[])).unwrap_err();
+        let e = gate_all(&t, &allow(&[])).unwrap_err();
         assert_eq!(e.packages, ["esbuild@0.21.5", "esbuild@0.23.0"]);
         assert_eq!(e.allow_line, ["esbuild"]);
     }
 
     #[test]
     fn a_scoped_package_is_named_whole() {
-        let e = gate(&table(&[("@prisma/client@6.0.0", true)]), &allow(&[])).unwrap_err();
+        let e = gate_all(&table(&[("@prisma/client@6.0.0", true)]), &allow(&[])).unwrap_err();
         assert_eq!(e.allow_line, ["@prisma/client"]);
     }
 
     #[test]
     fn the_allow_line_keeps_names_already_allowed() {
         let t = table(&[("sharp@0.33.5", true), ("esbuild@0.23.0", true)]);
-        let e = gate(&t, &allow(&["zzz", "esbuild"])).unwrap_err();
+        let e = gate_all(&t, &allow(&["zzz", "esbuild"])).unwrap_err();
         assert_eq!(e.packages, ["sharp@0.33.5"]);
         assert_eq!(e.allow_line, ["esbuild", "sharp", "zzz"]);
     }
 
     #[test]
     fn an_allowed_package_is_reported_not_refused() {
-        let r = gate(&table(&[("esbuild@0.23.0", true)]), &allow(&["esbuild"])).unwrap();
+        let r = gate_all(&table(&[("esbuild@0.23.0", true)]), &allow(&["esbuild"])).unwrap();
         assert_eq!(r.allowed, ["esbuild@0.23.0"]);
         assert!(r.unused_allow.is_empty());
     }
@@ -137,7 +149,7 @@ mod tests {
     #[test]
     fn an_allow_entry_with_no_script_package_is_unused() {
         let t = table(&[("ms@2.1.2", false)]);
-        let r = gate(&t, &allow(&["ms", "left-pad"])).unwrap();
+        let r = gate_all(&t, &allow(&["ms", "left-pad"])).unwrap();
         assert_eq!(r.unused_allow, ["left-pad", "ms"]);
         assert!(r.allowed.is_empty());
     }
@@ -145,7 +157,7 @@ mod tests {
     #[test]
     fn a_package_without_a_script_is_never_listed() {
         let t = table(&[("ms@2.1.2", false), ("esbuild@0.23.0", true)]);
-        let r = gate(&t, &allow(&["esbuild"])).unwrap();
+        let r = gate_all(&t, &allow(&["esbuild"])).unwrap();
         assert_eq!(r.allowed, ["esbuild@0.23.0"]);
     }
 
@@ -156,10 +168,29 @@ mod tests {
             ("@prisma/client@6.0.0", true),
             ("esbuild@0.23.0", true),
         ]);
-        let e = gate(&t, &allow(&[])).unwrap_err();
+        let e = gate_all(&t, &allow(&[])).unwrap_err();
         assert_eq!(e.allow_line.len(), 3);
         for n in &e.allow_line {
             assert!(crate::config::is_script_allow_name(n), "{n}");
         }
+    }
+
+    #[test]
+    fn an_unplaced_script_package_is_not_gated() {
+        let t = table(&[("esbuild@0.23.0", true)]);
+        let r = gate(&t, &BTreeSet::new(), &allow(&[])).unwrap();
+        assert_eq!(r, GateReport::default());
+        let r = gate(&t, &BTreeSet::new(), &allow(&["esbuild"])).unwrap();
+        assert!(r.allowed.is_empty());
+        assert_eq!(r.unused_allow, ["esbuild"]);
+    }
+
+    #[test]
+    fn a_script_package_placed_on_one_platform_is_gated() {
+        let t = table(&[("esbuild@0.23.0", true), ("sharp@0.33.5", true)]);
+        let placed = BTreeSet::from(["esbuild@0.23.0".to_string()]);
+        let e = gate(&t, &placed, &allow(&[])).unwrap_err();
+        assert_eq!(e.packages, ["esbuild@0.23.0"]);
+        assert_eq!(e.allow_line, ["esbuild"]);
     }
 }

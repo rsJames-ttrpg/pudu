@@ -670,7 +670,8 @@ pub enum FixupError {
 
     #[error(
         "{tree}, platform `{platform}`: `runtime_env` sets `{name}` to {first_value:?} for \
-         `{first_package}` and to {second_value:?} for `{second_package}`"
+         `{first_package}` and to {second_value:?} for `{second_package}`{}",
+        more_trees(*more)
     )]
     #[diagnostic(
         code(pudu::fixup::runtime_env_conflict),
@@ -687,6 +688,8 @@ pub enum FixupError {
         first_value: String,
         second_package: String,
         second_value: String,
+        /// How many trees after this one have the same conflict.
+        more: usize,
     },
 
     #[error("fixup file {}: bad cfg predicate `{predicate}`: {reason}", path.display())]
@@ -1391,6 +1394,15 @@ fn http_help(status: u16) -> String {
         401 | 403 => "pudu sends no credentials — authentication is not implemented yet. A registry requiring a token cannot be vendored from.".to_string(),
         404 => "the package may have been unpublished, or the `[registry]` host may be wrong for it".to_string(),
         _ => "the registry rejected the request; pudu already retried transient failures".to_string(),
+    }
+}
+
+/// What follows a conflict that `more` further trees share.
+fn more_trees(more: usize) -> String {
+    match more {
+        0 => String::new(),
+        1 => " (and in 1 more tree)".to_string(),
+        n => format!(" (and in {n} more trees)"),
     }
 }
 
@@ -2226,6 +2238,13 @@ mod tests {
             out.contains("remove `libc`, or change `os` to \"linux\""),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_count_of_further_trees_is_singular_for_one() {
+        assert_eq!(more_trees(0), "");
+        assert_eq!(more_trees(1), " (and in 1 more tree)");
+        assert_eq!(more_trees(2), " (and in 2 more trees)");
     }
 
     #[test]
