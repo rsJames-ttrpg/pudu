@@ -10,7 +10,7 @@
 //! - Test A builds each importer's trees from the injected lockfile and
 //!   checks them against the install.
 //! - Test B builds them from the link-form `pnpm-lock.yaml` through
-//!   `workspace::fold`, exactly as `pudu buckify` does, and checks they equal
+//!   `compose::importer_trees`, as `pudu buckify` does, and checks they equal
 //!   Test A's trees up to the workspace packages' store directory names.
 //! - The hoisting test compares each tree's `.pnpm/node_modules/` with pnpm's
 //!   one workspace-wide hoisted directory.
@@ -18,7 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use pudu::buck::store::{Tree, TreeSpec, build};
+use pudu::buck::compose::{Inputs, importer_trees};
+use pudu::buck::store::Tree;
 use pudu::config::Config;
 use pudu::error::WorkspaceError;
 use pudu::lock::graph::{Graph, RootKind};
@@ -187,7 +188,7 @@ impl Install {
 }
 
 // ---------------------------------------------------------------------------
-// pudu's trees, composed as `pudu buckify` composes them.
+// pudu's trees, composed by `pudu::buck::compose`.
 
 struct Workspace {
     graph: Graph,
@@ -240,29 +241,24 @@ fn workspace(lockfile: &str) -> Workspace {
 }
 
 impl Workspace {
-    /// `importer`'s tree, with its link-form workspace dependencies folded
-    /// in when it has any (as `buckify::fold` decides).
+    /// `importer`'s tree, composed by the function `pudu buckify` uses.
     fn tree(&self, importer: &str, prod: bool) -> Tree {
-        let kinds: &[RootKind] = if prod { &PROD_KINDS } else { &ALL_KINDS };
-        let links = self
-            .graph
-            .roots
-            .iter()
-            .any(|r| r.importer == importer && r.link.is_some());
-        let folded = links.then(|| fold(&self.graph, importer, &self.manifests).expect("folds"));
-        let (graph, nodes) = match &folded {
-            Some(f) => (&f.graph, self.nodes.union(&f.added).cloned().collect()),
-            None => (&self.graph, self.nodes.clone()),
-        };
-        let spec = TreeSpec {
-            importer,
-            nodes: &nodes,
-            kinds,
-            hoist: self.hoist,
+        let inputs = Inputs {
+            graph: &self.graph,
+            entries: &self.entries,
             manifests: &self.manifests,
             replaced: &BTreeMap::new(),
+            hoist: self.hoist,
         };
-        build(graph, &self.entries, &spec)
+        importer_trees(&inputs, importer, [(PLATFORM, &self.nodes)], |_, _| {
+            BTreeSet::new()
+        })
+        .expect("folds")
+        .trees
+        .into_iter()
+        .find(|(_, p, _)| *p == prod)
+        .expect("a full and a production tree")
+        .2
     }
 }
 

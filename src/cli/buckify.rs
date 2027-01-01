@@ -13,7 +13,6 @@
 //! already a node. Their files come from a Buck target
 //! per package, and their bins from the package's own `package.json`.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -23,12 +22,12 @@ use crate::buck;
 use crate::buck::emit::TreeId;
 use crate::cli::context::{load_fixups_checked, load_validated};
 use crate::cli::vendor::build_plan;
-use crate::error::{CliError, ConfigError, FixupError, VendorError, WorkspaceError, render};
+use crate::error::{CliError, ConfigError, FixupError, VendorError, render};
 use crate::fixup::load::EnvConflict;
-use crate::lock::{Graph, RootKind};
+use crate::lock::Graph;
 use crate::packages::{self, Loaded};
 use crate::platform::prune::prune_with;
-use crate::workspace::{self, Folded};
+use crate::workspace;
 
 pub fn run(check: bool, verbose: bool) -> Result<()> {
     let (config, lockfile) = load_validated()?;
@@ -153,64 +152,60 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
     // trees are kept. Nothing is written until the loop is done, so a fold
     // that fails for any importer still fails before the first file.
     let replaced = fixups.replacements(&graph);
-    let all_kinds = [RootKind::Prod, RootKind::Dev, RootKind::Optional];
-    let prod_kinds = [RootKind::Prod, RootKind::Optional];
-    let no_nodes = BTreeSet::new();
+    let inputs = buck::compose::Inputs {
+        graph: &graph,
+        entries,
+        manifests: &manifests,
+        replaced: &replaced,
+        hoist: config.store.hoist,
+    };
     let mut trees: BTreeMap<TreeId, BTreeMap<String, buck::store::Tree>> = BTreeMap::new();
     // Each distinct conflict once, as first met, with how many more trees
     // have it.
     let mut env_conflicts: Vec<(TreeId, &str, EnvConflict, usize)> = Vec::new();
     for &importer in &importers {
-        let folded = fold(&graph, importer, &manifests)?;
-        let (tree_graph, added) = match &folded {
-            Some(f) => (&f.graph, &f.added),
-            None => (&graph, &no_nodes),
-        };
+        let built = buck::compose::importer_trees(
+            &inputs,
+            importer,
+            matrix
+                .views
+                .iter()
+                .map(|(platform, view)| (platform.as_str(), &view.nodes)),
+            // `omit_deps` varies by platform: the links it removes there.
+            |tree_graph, platform| {
+                fixups.omitted_links(tree_graph, platform, &config.platforms[platform])
+            },
+        )?;
         // A peer with no link builds green and fails only when Node runs,
         // like a dropped `link:`, so each one is named.
-        for unlinked in folded.iter().flat_map(|f| &f.unlinked_peers) {
+        for unlinked in &built.unlinked_peers {
             eprintln!(
                 "warning: importer {importer}: workspace package {} declares peer {}, which \
                  nothing in this tree provides; it gets no link",
                 unlinked.package, unlinked.peer
             );
         }
-        for (platform, view) in &matrix.views {
-            // `omit_deps` varies by platform: the links it removes here.
-            let omit = fixups.omitted_links(tree_graph, platform, &config.platforms[platform]);
-            let nodes: Cow<BTreeSet<String>> = if added.is_empty() {
-                Cow::Borrowed(&view.nodes)
-            } else {
-                Cow::Owned(view.nodes.union(added).cloned().collect())
+        for (platform, prod, mut tree) in built.trees {
+            let id = TreeId {
+                importer: importer.to_string(),
+                prod,
             };
-            for (prod, kinds) in [(false, &all_kinds[..]), (true, &prod_kinds[..])] {
-                let spec = buck::store::TreeSpec {
-                    importer,
-                    nodes: &nodes,
-                    kinds,
-                    hoist: config.store.hoist,
-                    manifests: &manifests,
-                    replaced: &replaced,
-                };
-                let id = TreeId {
-                    importer: importer.to_string(),
-                    prod,
-                };
-                let mut tree = buck::store::build_without(tree_graph, entries, &spec, &omit);
-                // What the packages placed here ask of whatever runs Node
-                // with this tree.
-                let runtime =
-                    fixups.tree_runtime(&tree.packages, platform, &config.platforms[platform]);
-                for c in runtime.conflicts {
-                    match env_conflicts.iter_mut().find(|(_, _, seen, _)| *seen == c) {
-                        Some((_, _, _, more)) => *more += 1,
-                        None => env_conflicts.push((id.clone(), platform, c, 0)),
-                    }
+            // What the packages placed here ask of whatever runs Node
+            // with this tree.
+            let runtime =
+                fixups.tree_runtime(&tree.packages, platform, &config.platforms[platform]);
+            for c in runtime.conflicts {
+                match env_conflicts.iter_mut().find(|(_, _, seen, _)| *seen == c) {
+                    Some((_, _, _, more)) => *more += 1,
+                    None => env_conflicts.push((id.clone(), platform, c, 0)),
                 }
-                tree.runtime_env = runtime.env;
-                tree.extra_deps = runtime.extra_deps;
-                trees.entry(id).or_default().insert(platform.clone(), tree);
             }
+            tree.runtime_env = runtime.env;
+            tree.extra_deps = runtime.extra_deps;
+            trees
+                .entry(id)
+                .or_default()
+                .insert(platform.to_string(), tree);
         }
     }
 
@@ -289,20 +284,4 @@ pub fn run(check: bool, verbose: bool) -> Result<()> {
     generated.write(&third_party_dir)?;
     eprintln!("wrote BUCK, pudu.bzl and config/BUCK ({emitted} packages)");
     Ok(())
-}
-
-/// `importer`'s graph with its link-form workspace dependencies folded in;
-/// `None` when it has none, so the shared graph serves as it is.
-fn fold(
-    graph: &Graph,
-    importer: &str,
-    manifests: &BTreeMap<String, workspace::Manifest>,
-) -> Result<Option<Folded>, WorkspaceError> {
-    let links = graph
-        .roots
-        .iter()
-        .any(|r| r.importer == importer && r.link.is_some());
-    links
-        .then(|| workspace::fold(graph, importer, manifests))
-        .transpose()
 }

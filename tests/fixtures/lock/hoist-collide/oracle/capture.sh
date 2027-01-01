@@ -4,7 +4,7 @@
 # The committed lockfile is installed frozen, with `--ignore-scripts`, in a
 # fresh temporary directory, with `supportedArchitectures` pinned to linux /
 # x64 / glibc. If pnpm rewrites the lockfile, the script aborts before writing
-# anything. It then writes three files beside itself:
+# anything. It then writes four files beside itself:
 #
 # hoist.txt — pnpm's private hoisted directory, `node_modules/.pnpm/node_modules/`,
 # in the same format as the `real` fixture's `hoist-<platform>.txt`. One line
@@ -42,6 +42,15 @@
 # This stands in for the `packages.toml` entries `pudu vendor` would write, so
 # the test needs no network. A package whose bins live in `directories.bin`
 # aborts the capture: a manifest alone cannot say what they are.
+#
+# pkg-bins.txt — where each package's own `.bin` links are. For every
+# directory of the virtual store but the hoisted one, every name in
+# `.pnpm/<store dir>/node_modules/.bin/` (beside the package) and in
+# `.pnpm/<store dir>/node_modules/<name>/node_modules/.bin/` (inside it). One
+# line per name, its path relative to `.pnpm/`:
+#
+#     <store dir>/node_modules/.bin/<bin name>
+#     <store dir>/node_modules/<name>/node_modules/.bin/<bin name>
 #
 # Requires pnpm and node on PATH. Run from anywhere:
 #     ./tests/fixtures/lock/hoist-collide/oracle/capture.sh
@@ -191,10 +200,30 @@ for (const dir of fs.readdirSync(store)) {
 JS
 LC_ALL=C sort "$OUT/bins.unsorted" > "$OUT/bins.txt"
 
+# pkg-bins.txt: the `.bin/` beside and inside each package (see the header).
+# The package's own directory is the entry that is not a symlink.
+STORE="$W/node_modules/.pnpm"
+for dir in "$STORE"/*/node_modules; do
+  [ "$dir" = "$STORE/node_modules/node_modules" ] && continue
+  bin_dirs=("$dir/.bin")
+  for pkg in "$dir"/* "$dir"/@*/*; do
+    [ -d "$pkg" ] && [ ! -L "$pkg" ] || continue
+    bin_dirs+=("$pkg/node_modules/.bin")
+  done
+  for bin_dir in "${bin_dirs[@]}"; do
+    for bin in "$bin_dir"/*; do
+      [ -e "$bin" ] || [ -L "$bin" ] || continue
+      printf '%s\n' "${bin#"$STORE"/}"
+    done
+  done
+done | LC_ALL=C sort > "$OUT/pkg-bins.txt"
+
 echo "pnpm $(pnpm --version), node $(node --version)"
 echo "  hoist.txt: $(wc -l < "$OUT/hoist.txt") entries;" \
   "hoist-bin.txt: $(wc -l < "$OUT/hoist-bin.txt") bins;" \
-  "bins.txt: $(wc -l < "$OUT/bins.txt") bins"
+  "bins.txt: $(wc -l < "$OUT/bins.txt") bins;" \
+  "pkg-bins.txt: $(wc -l < "$OUT/pkg-bins.txt") links"
 
 # Everything was captured: only now touch the committed files.
-cp "$OUT/hoist.txt" "$OUT/hoist-bin.txt" "$OUT/bins.txt" "$HERE"/
+cp "$OUT/hoist.txt" "$OUT/hoist-bin.txt" "$OUT/bins.txt" "$OUT/pkg-bins.txt" \
+  "$HERE"/

@@ -11,7 +11,9 @@
 #    injected form below comes from the same resolution;
 # 2. adds `injectWorkspacePackages: true` and `dedupeInjectedDeps: false`
 #    to `pnpm-workspace.yaml`, runs `pnpm install --lockfile-only` again,
-#    and keeps the result as `pnpm-lock.injected.yaml`;
+#    and keeps the result as `pnpm-lock.injected.yaml`, and fails unless its
+#    registry packages (the `packages:` keys that are not `file:`) are
+#    exactly the link-form lockfile's;
 # 3. installs that lockfile with `--frozen-lockfile --ignore-scripts`,
 #    `supportedArchitectures` pinned to linux/x64/glibc (the fixture's one
 #    platform, `linux-x64` in `pudu.toml`), and records the result as
@@ -147,6 +149,14 @@ inject() {
     >> "$1/pnpm-workspace.yaml"
 }
 
+# registry_keys <lockfile>: the `packages:` keys that name a registry package,
+# which leaves out the injected workspace packages (`<name>@file:<dir>`).
+registry_keys() {
+  awk '/^[^ #]/ { in_packages = ($0 == "packages:"); next }
+    in_packages && /^  [^ ]/ && !/@file:/ { sub(/^  /, ""); sub(/:$/, ""); print }' \
+    "$1" | LC_ALL=C sort
+}
+
 # install <dir> <output file> [pnpm install flags...]
 install() {
   local w="$1" out="$2"
@@ -192,6 +202,18 @@ workspace "$OUT/injected"
 inject "$OUT/injected"
 pnpm_in "$OUT/injected" install --lockfile-only
 cp "$OUT/injected/pnpm-lock.yaml" "$OUT/pnpm-lock.injected.yaml"
+registry_keys "$SRC/pnpm-lock.yaml" > "$OUT/keys.link"
+registry_keys "$OUT/pnpm-lock.injected.yaml" > "$OUT/keys.injected"
+if [ ! -s "$OUT/keys.link" ]; then
+  echo "FATAL: no registry package keys read from the link-form lockfile. Nothing was written." >&2
+  exit 1
+fi
+if ! diff "$OUT/keys.link" "$OUT/keys.injected" >"$OUT/keys.diff"; then
+  echo "FATAL: the two lockfiles resolve different registry packages" \
+    "(< link-form only, > injected only). Nothing was written." >&2
+  grep '^[<>]' "$OUT/keys.diff" >&2
+  exit 1
+fi
 
 # 3. The installs.
 install "$OUT/full" "$OUT/install-$PLATFORM.txt"

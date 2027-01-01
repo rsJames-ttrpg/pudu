@@ -5,6 +5,7 @@
 //! all rendering with the write path. The two cannot drift.
 
 pub mod bzl;
+pub mod compose;
 pub mod config;
 pub mod emit;
 pub mod format;
