@@ -561,17 +561,21 @@ pub fn build(graph: &Graph, entries: &BTreeMap<String, Entry>, spec: &TreeSpec) 
                 ),
             );
 
-            // A package's dependencies' bins are visible to it, at
-            // `.pnpm/<tn(k)>/node_modules/.bin/`. Three levels below
-            // `.pnpm/`: `<tn>`, `node_modules`, `.bin`.
+            // A package's dependencies' bins are linked inside the package's
+            // own directory, at `<name>/node_modules/.bin/`, not beside it
+            // (pnpm 10.21.0). Below `.pnpm/` that is `<tn>`, `node_modules`,
+            // the one or two segments of `<name>`, `node_modules`, `.bin`.
             for (bin_name, bin_path) in bins_of(entries, spec, target) {
                 link_bin(
                     &mut tree,
                     &mut claims,
-                    format!(".pnpm/{}/node_modules/.bin/{bin_name}", target_name(key)),
+                    format!(
+                        "{}/node_modules/.bin/{bin_name}",
+                        store_path(key, &node.name)
+                    ),
                     format!(
                         "{}{}/node_modules/{}/{bin_path}",
-                        up(3),
+                        up(4 + segments(&node.name)),
                         target_name(&edge.target),
                         target.name
                     ),
@@ -917,8 +921,9 @@ snapshots:
         );
         let t = replaced_tree(&[("b", "bin/b.js")]);
         assert_eq!(
-            t.links.get(".pnpm/a@1.0.0/node_modules/.bin/b"),
-            Some(&"../../../b@1.0.0/node_modules/b/bin/b.js".to_string())
+            t.links
+                .get(".pnpm/a@1.0.0/node_modules/a/node_modules/.bin/b"),
+            Some(&"../../../../../b@1.0.0/node_modules/b/bin/b.js".to_string())
         );
         assert_eq!(
             t.links.get(".pnpm/node_modules/.bin/b"),
@@ -952,7 +957,7 @@ snapshots:
         assert!(
             plain
                 .links
-                .contains_key(".pnpm/a@1.0.0/node_modules/.bin/b")
+                .contains_key(".pnpm/a@1.0.0/node_modules/a/node_modules/.bin/b")
         );
     }
 
@@ -970,7 +975,10 @@ snapshots:
         let t = omit_tree(&graph, &[("a@1.0.0", "b")], &[("b@1.0.0", "b", "bin/b.js")]);
         assert!(t.copies.contains_key(".pnpm/b@1.0.0/node_modules/b"));
         assert!(!t.links.contains_key(".pnpm/a@1.0.0/node_modules/b"));
-        assert!(!t.links.contains_key(".pnpm/a@1.0.0/node_modules/.bin/b"));
+        assert!(
+            !t.links
+                .contains_key(".pnpm/a@1.0.0/node_modules/a/node_modules/.bin/b")
+        );
         assert!(t.links.contains_key(".pnpm/c@1.0.0/node_modules/b"));
         assert!(t.links.contains_key(".pnpm/node_modules/b"));
     }
@@ -1027,7 +1035,10 @@ snapshots:
         };
         let before = build(&graph, &entries(&[("b@1.0.0", "old", "bin/old.js")]), &spec);
         let after = build(&graph, &entries(&[("b@1.0.0", "new", "bin/new.js")]), &spec);
-        for dir in [".pnpm/a@1.0.0/node_modules/.bin", ".pnpm/node_modules/.bin"] {
+        for dir in [
+            ".pnpm/a@1.0.0/node_modules/a/node_modules/.bin",
+            ".pnpm/node_modules/.bin",
+        ] {
             assert!(before.links.contains_key(&format!("{dir}/old")), "{dir}");
             assert!(!after.links.contains_key(&format!("{dir}/old")), "{dir}");
             let link = &after.links[&format!("{dir}/new")];
@@ -1366,9 +1377,12 @@ snapshots:
             "hoisted .bin"
         );
         assert_eq!(
-            t.links
-                .get(&format!(".pnpm/r@1.0.0/node_modules/.bin/{bin}")),
-            Some(&format!("../../../{store_dir}/node_modules/{name}/b.js")),
+            t.links.get(&format!(
+                ".pnpm/r@1.0.0/node_modules/r/node_modules/.bin/{bin}"
+            )),
+            Some(&format!(
+                "../../../../../{store_dir}/node_modules/{name}/b.js"
+            )),
             "r's own .bin"
         );
     }
@@ -1739,10 +1753,10 @@ snapshots:
         );
     }
 
-    /// And a dependency's own bin is linked inside that dependency's virtual
-    /// store directory, three levels below `.pnpm/`.
+    /// And a dependency's own bin is linked inside the package that depends
+    /// on it, five levels below `.pnpm/` for an unscoped name.
     #[test]
-    fn a_transitive_bin_is_linked_inside_the_dependents_store_directory() {
+    fn a_transitive_bin_is_linked_inside_the_dependent_package() {
         let graph = Graph::build(&lockfile()).unwrap();
         let nodes: BTreeSet<String> = graph.nodes.keys().cloned().collect();
         let t = build_tree(
@@ -1752,8 +1766,31 @@ snapshots:
             ".",
         );
         assert_eq!(
-            t.links.get(".pnpm/debug@4.3.4/node_modules/.bin/ms"),
-            Some(&"../../../ms@2.1.2/node_modules/ms/bin/ms.js".to_string())
+            t.links
+                .get(".pnpm/debug@4.3.4/node_modules/debug/node_modules/.bin/ms"),
+            Some(&"../../../../../ms@2.1.2/node_modules/ms/bin/ms.js".to_string())
+        );
+    }
+
+    /// A scoped dependent's directory is one level deeper, so its bin links
+    /// climb one level further.
+    #[test]
+    fn a_scoped_dependents_bin_link_climbs_one_level_further() {
+        let graph = graph_of(
+            &[("@s/a", "1.0.0")],
+            &[("@s/a@1.0.0", &[("@s/b", "1.0.0")]), ("@s/b@1.0.0", &[])],
+        );
+        let t = hoisted_tree(
+            &graph,
+            &all_nodes(&graph),
+            &entries(&[("@s/b@1.0.0", "b", "b.js")]),
+        );
+        assert_eq!(
+            t.links
+                .get(".pnpm/@s+a@1.0.0/node_modules/@s/a/node_modules/.bin/b"),
+            Some(&"../../../../../../@s+b@1.0.0/node_modules/@s/b/b.js".to_string()),
+            "{:?}",
+            t.links
         );
     }
 
@@ -1813,8 +1850,9 @@ snapshots:
     fn a_dependents_bin_directory_links_a_peer_suffixed_dependencys_bin() {
         let tree = peer_suffixed_tool_tree();
         assert_eq!(
-            tree.links.get(".pnpm/a@1.0.0/node_modules/.bin/tool"),
-            Some(&"../../../tool@1.0.0_peer@1.0.0/node_modules/tool/cli.js".to_string())
+            tree.links
+                .get(".pnpm/a@1.0.0/node_modules/a/node_modules/.bin/tool"),
+            Some(&"../../../../../tool@1.0.0_peer@1.0.0/node_modules/tool/cli.js".to_string())
         );
     }
 

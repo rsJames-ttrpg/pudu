@@ -250,8 +250,27 @@ fn set_registry_rev_lf(text: &str, sha: &str) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-/// Replace `path` with `text`, through a temporary file beside it.
+/// Replace `path` with `text`, through a temporary file beside it. A symbolic
+/// link stays one: the file it points at is replaced. Through
+/// a link, errors name `path`.
 fn write_pin(path: &Path, text: &str) -> io::Result<()> {
+    // Only a link is resolved, so that errors about a plain file read as they
+    // did.
+    let target = match std::fs::canonicalize(path) {
+        Ok(real) if path.is_symlink() => real,
+        _ => return replace_file(path, text),
+    };
+    replace_file(&target, text).map_err(|e| {
+        // The cause may name the temporary file beside the target.
+        let cause = e
+            .raw_os_error()
+            .map(io::Error::from_raw_os_error)
+            .map_or_else(|| e.kind().to_string(), |o| o.to_string());
+        io::Error::new(e.kind(), format!("{}: {cause}", path.display()))
+    })
+}
+
+fn replace_file(path: &Path, text: &str) -> io::Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -479,6 +498,44 @@ mod tests {
         write_pin(&path, "new").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         assert!(write_pin(&dir.path().join("missing/pudu.toml"), "x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_through_a_link_names_the_path_given() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("pudu.toml"), "old").unwrap();
+        let link = dir.path().join("pudu.toml");
+        std::os::unix::fs::symlink("real/pudu.toml", &link).unwrap();
+        let mode = |m| std::fs::set_permissions(&real, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o555);
+        // Running as root: permissions do not apply.
+        if std::fs::File::create(real.join(".probe")).is_ok() {
+            mode(0o755);
+            return;
+        }
+        let err = write_pin(&link, "new");
+        mode(0o755);
+        let text = err.unwrap_err().to_string();
+        assert!(text.contains(&link.display().to_string()), "{text}");
+        assert!(!text.contains(".pudu-toml-"), "{text}");
+    }
+
+    /// The link's target is a directory, so the final rename fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rename_through_a_link_keeps_the_os_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        let link = dir.path().join("pudu.toml");
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let text = write_pin(&link, "new").unwrap_err().to_string();
+        assert!(text.contains(&link.display().to_string()), "{text}");
+        assert!(text.contains("(os error "), "{text}");
+        assert!(!text.contains(".pudu-toml-"), "{text}");
     }
 
     #[test]

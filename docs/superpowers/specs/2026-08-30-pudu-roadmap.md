@@ -205,9 +205,9 @@ S5.6 was split into six pieces, each with its own spec and pull request, and all
 - **Done in S5.6c:** `04-musl`, in the `buck2-build` matrix: a platform pair differing only by libc, with the abi constraint on both and a lockfile that carries `libc`. CI checks that the glibc tree holds the gnu rollup and no musl one, that the musl tree (built with `--target-platforms`) holds the musl rollup and no gnu one, and that `node_run` bundles through the execution platform's tree for both `//:bundle` and the musl-configured `//:bundle-musl`, using a fixture-defined execution platform that carries the abi constraint (TD-S5.5-15). No musl host is run.
 - **Done in S5.6d:** `node_run` puts the tree's `.bin` and the toolchain's Node on `PATH` and runs a shell or native bin (TD-S5.5-09, -04, closed); a step that writes into the tree fails the build and created entries are removed (TD-S5.5-06, closed); `node_binary` and `node_test` get a `node_modules` that is a directory of links (TD-S5.5-02, narrowed). `04-musl` checks the `PATH` in CI. Prisma 7.2.0 was tried as a code generator and is documented in the README, not exercised in CI.
 - **Done in S5.6e:** a package is downloaded and unpacked once per execution platform, however many target platforms' trees are built (TD-S5.5-12, closed); Buck not using pudu's vendor cache is accepted (TD-S5.5-13).
-- **Done in S5.6f:** TD-S5.5-18, -16, -08, -17 and -14 are closed; re-checking the CI buck2 jobs when the buck2 pin is bumped (TD-S5.5-10) moved to S9.
-- Unscheduled: the remote-execution round trip of an output holding symlinks and hardlinks (TD-S5-01).
-- Unscheduled: a tool run by `node_binary` or `node_test` that writes inside a package directory still reaches the shared tree and nothing detects it (TD-S5.5-02, narrowed), and a tool that must write inside `node_modules` has no supported path (TD-S5.6d-01).
+- **Done in S5.6f:** TD-S5.5-18, -16, -08, -17 and -14 are closed; re-checking the CI buck2 jobs when the buck2 pin is bumped (TD-S5.5-10) was merged into TD-S4-02 in S9a.
+- Waiting for remote execution (the trigger TD-S5-01 carries since S9a): the remote-execution round trip of an output holding symlinks and hardlinks.
+- Waiting for a tool that writes into `node_modules` (the trigger TD-S5.5-02 and TD-S5.6d-01 carry since S9a): a tool run by `node_binary` or `node_test` that writes inside a package directory still reaches the shared tree and nothing detects it (TD-S5.5-02, narrowed), and a tool that must write inside `node_modules` has no supported path (TD-S5.6d-01).
 - The other S5.5 follow-ups are recorded in `docs/superpowers/TECH_DEBT.md`: the CI fixture for the empty-tree case (TD-S5.5-11, closed in S5.6b), `node_run`'s execution platform when trees are split by libc (TD-S5.5-15, exercised in S5.6c; accepted).
 
 **Exit criteria:**
@@ -291,6 +291,14 @@ Split into two sub-stages, following muntjac's S7a/S7b precedent — layering is
 **Exit criteria:** `pudu fixups update` resolves, fetches, caches by commit, prints a diff, and writes the pin, leaving `pudu.toml` and the snapshot untouched on failure; `--no-network` works on a cache hit and errors naming the commit and cache on a miss; `buckify` and the `--check` commands make no request and exit 5 when the pin and the snapshot disagree; tests run against a mock of GitHub, with no real host contacted.
 
 **Deferred:** the seed repository (sharp, prisma, `@swc/core`, better-sqlite3, canvas), with its README, CONTRIBUTING, license and schema-only CI.
+
+---
+
+### S9a — Tech-debt cleardown
+
+✅ done. Spec: [`2027-01-01-pudu-s9a-tech-debt-design.md`](./2027-01-01-pudu-s9a-tech-debt-design.md); plan: [`2027-01-01-pudu-s9a-tech-debt.md`](../plans/2027-01-01-pudu-s9a-tech-debt.md).
+
+Twelve ledger rows fixed, the rest either accepted or given a trigger in place of a stage target (see `docs/superpowers/TECH_DEBT.md`). The S9 launch items below are unchanged.
 
 ---
 
@@ -398,6 +406,7 @@ S1 and S2 can be developed in parallel after S0; both feed S3.
 | S7b | [2026-12-28-pudu-s7b-fixup-targets-design.md](./2026-12-28-pudu-s7b-fixup-targets-design.md) | [2026-12-28-pudu-s7b-fixup-targets.md](../plans/2026-12-28-pudu-s7b-fixup-targets.md) | ✅ done (S7 complete) |
 | S8a | [2026-12-28-pudu-s8a-community-layering-design.md](./2026-12-28-pudu-s8a-community-layering-design.md) | [2026-12-28-pudu-s8a-community-layering.md](../plans/2026-12-28-pudu-s8a-community-layering.md) | ✅ done |
 | S8b | [2026-12-28-pudu-s8b-git-registry-design.md](./2026-12-28-pudu-s8b-git-registry-design.md) | [2026-12-28-pudu-s8b-git-registry.md](../plans/2026-12-28-pudu-s8b-git-registry.md) | ✅ done (seed repository deferred) |
+| S9a | [2027-01-01-pudu-s9a-tech-debt-design.md](./2027-01-01-pudu-s9a-tech-debt-design.md) | [2027-01-01-pudu-s9a-tech-debt.md](../plans/2027-01-01-pudu-s9a-tech-debt.md) | ✅ done |
 | S9 | (not yet written) | (not yet written) | ⬜ planned |
 
 ---

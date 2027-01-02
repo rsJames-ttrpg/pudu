@@ -174,6 +174,16 @@ jobs:
           echo "$out" | grep -qx "pngjs ok"
           echo "$out" | grep -qx "hoist ok"
         working-directory: ${{ env.FIXTURE }}
+      - name: a package's dependency bins are linked inside it, as pnpm links them
+        # react depends on loose-envify, whose bin belongs in react's own
+        # node_modules/.bin and not in a .bin beside react.
+        if: matrix.fixture == '03-peer-instances'
+        run: |
+          out=$(buck2 build //third-party/js:root_node_modules --show-full-output)
+          out=${out#* }
+          test -L "$out/.pnpm/react@18.3.1/node_modules/react/node_modules/.bin/loose-envify"
+          test ! -e "$out/.pnpm/react@18.3.1/node_modules/.bin"
+        working-directory: ${{ env.FIXTURE }}
       - name: buck2 run (workspace packages in the importer's tree)
         # app's tree holds lib (assembled from sources by workspace_package)
         # and ws-util (a genrule's output), reached only through lib. Each
@@ -276,6 +286,15 @@ jobs:
           echo "$out" | grep -qx "ms ok"
           echo "$out" | grep -qx "node custom"
         working-directory: ${{ env.FIXTURE }}
+      - name: buck2 run from a subdirectory (the custom Node is a file in the repository)
+        if: matrix.fixture == '06-layout'
+        run: |
+          want=$(buck2 run //apps/web/packages/app:main)
+          cd apps/web/packages/app
+          out=$(buck2 run //apps/web/packages/app:main)
+          echo "$out"
+          test "$out" = "$want"
+        working-directory: ${{ env.FIXTURE }}
       - name: the dev-only importer's production tree builds and is empty
         if: matrix.fixture == '06-layout'
         run: |
@@ -308,6 +327,22 @@ jobs:
           echo "$out" | grep -qx "set-array dir: absent"
           echo "$out" | grep -qx "replaced: resolve-uri comes from //replacements:resolve-uri"
           echo "$out" | grep -qx "probe file: probe-content: read through runtime_env"
+        working-directory: ${{ env.FIXTURE }}
+      - name: buck2 run from a subdirectory prints the same and keeps the caller's directory
+        # Buck's paths are relative to the project root, so the launcher joins
+        # the app and the located runtime_env value to it. The second run
+        # names a relative file, which is found only if the app's working
+        # directory is still packages/app.
+        if: matrix.fixture == '07-local-fixup'
+        run: |
+          want=$(buck2 run //packages/app:main)
+          cd packages/app
+          out=$(buck2 run //packages/app:main)
+          echo "$out"
+          test "$out" = "$want"
+          out=$(PUDU_PROBE_FILE=package.json buck2 run //packages/app:main)
+          echo "$out"
+          echo "$out" | grep -qx "probe file: {"
         working-directory: ${{ env.FIXTURE }}
       - name: a variable already in the environment wins over the fixup's runtime_env
         if: matrix.fixture == '07-local-fixup'
@@ -638,4 +673,12 @@ jobs:
           echo "$out" | grep -q "hello from pudu"
           echo "$out" | grep -q "/.pnpm/debug@4.3.4/node_modules/debug/"
           echo "$out" | grep -q "/.pnpm/ms@2.1.2/node_modules/ms/"
+        working-directory: ${{ env.PURE_JS }}
+      - name: 01-pure-js, buck2 run from a subdirectory prints the same
+        run: |
+          want=$(buck2 run //packages/app:main)
+          cd packages/app
+          out=$(buck2 run //packages/app:main)
+          echo "$out"
+          test "$out" = "$want"
         working-directory: ${{ env.PURE_JS }}

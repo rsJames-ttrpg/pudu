@@ -124,15 +124,16 @@ pub fn require_pin(config: &Config) -> Result<Option<&str>> {
     }
 }
 
-/// `load_fixups` for the commands that read only the committed snapshot
-/// (`buckify`, `buckify --check`, `vendor --check`): the snapshot is checked
-/// against `pudu.toml` and the lockfile first, without reading the registry,
-/// and every reason it is out of date is reported together (exit 5).
-pub fn load_fixups_checked(config: &Config, graph: &Graph) -> Result<FixupSet> {
-    require_pin(config)?;
-    let third_party_dir = std::env::current_dir()?.join(&config.third_party_dir);
-    let reasons = crate::fixup::snapshot::staleness(
-        &third_party_dir,
+/// Why the committed snapshot under `third_party_dir` is out of date; empty
+/// when it is current. Reads neither the registry nor the network, and does
+/// not require a pin.
+pub fn snapshot_staleness(
+    config: &Config,
+    graph: &Graph,
+    third_party_dir: &Path,
+) -> std::io::Result<Vec<String>> {
+    crate::fixup::snapshot::staleness(
+        third_party_dir,
         registry_value(config).as_deref(),
         match config.fixups.registry {
             FixupRegistry::Github { .. } => config.fixups.registry_rev.as_deref(),
@@ -140,7 +141,16 @@ pub fn load_fixups_checked(config: &Config, graph: &Graph) -> Result<FixupSet> {
         },
         &lockfile_names(graph),
     )
-    .with_context(|| {
+}
+
+/// `load_fixups` for the commands that read only the committed snapshot
+/// (`buckify`, `buckify --check`, `vendor --check`): the snapshot is checked
+/// against `pudu.toml` and the lockfile first, without reading the registry,
+/// and every reason it is out of date is reported together (exit 5).
+pub fn load_fixups_checked(config: &Config, graph: &Graph) -> Result<FixupSet> {
+    require_pin(config)?;
+    let third_party_dir = std::env::current_dir()?.join(&config.third_party_dir);
+    let reasons = snapshot_staleness(config, graph, &third_party_dir).with_context(|| {
         format!(
             "reading {}",
             third_party_dir.join(crate::fixup::snapshot::DIR).display()

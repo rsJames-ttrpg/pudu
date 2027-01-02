@@ -34,7 +34,9 @@ pudu is the world's smallest deer. reindeer does Cargo, muntjac does uv, pudu do
 
 - **S7b — fixups that bring Buck targets.** `replace_with` supplies a package from your own Buck target, `runtime_env` sets environment variables for anything Node runs with a package in its tree, and `extra_deps` keeps Buck targets built and present beside it. See [Fixups](#fixups).
 
-**Not yet.** `audit` and `unused` are listed in `--help` and exit with the stage that will implement them. `prefer_tarball` and a `[scripts]` section in a fixup are not supported yet, and a community registry can be a local directory or a public GitHub repository; other git hosts and private repositories are not. `node_run` hardening is done; build cost is next. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
+- **S9a — tech-debt cleardown.** `node_binary` and `node_test` run from any directory in the project, a package's dependency bins are linked where pnpm links them, the lifecycle-script check asks only about packages some tree places, and several errors and warnings are clearer. See the [ledger](docs/superpowers/TECH_DEBT.md).
+
+**Not yet.** `audit` and `unused` are listed in `--help` and exit with the stage that will implement them. `prefer_tarball` and a `[scripts]` section in a fixup are not supported yet, and a community registry can be a local directory or a public GitHub repository; other git hosts and private repositories are not. See the [design spec](docs/superpowers/specs/2026-08-30-pudu-design.md) and [roadmap](docs/superpowers/specs/2026-08-30-pudu-roadmap.md).
 
 ## Install
 
@@ -127,6 +129,8 @@ node_modules_tree(
 
 Node's resolution algorithm then works unmodified, because the layout *is* pnpm's, including its hoisted `.pnpm/node_modules` directory, which is what lets a package import a dependency it never declared, as under pnpm. Hoisting follows pnpm's default rules and is on unless `[store] hoist = false`.
 
+Bins are linked where pnpm links them: those of the importer's direct dependencies in `node_modules/.bin`, those of a package's own dependencies inside that package, at `.pnpm/<store dir>/node_modules/<name>/node_modules/.bin`, and those of hoisted packages in `.pnpm/node_modules/.bin`.
+
 Each importer's public name is `<importer>_node_modules` (`root_node_modules` for the workspace root, `packages_app_node_modules` for `packages/app`), and a second target, `<importer>_node_modules_prod`, holds only what `pnpm install --prod` would install. When every platform's tree is identical (a pure-JS project) each public name is one plain target. Otherwise it is an `alias` over per-platform trees chosen by `select()` with **no default arm**: a build whose target platform matches none of the platforms in `pudu.toml` fails rather than getting another platform's tree.
 
 Packages are fetched by `http_file` and unpacked by a small Node script pudu ships, which writes regular files only and normalises modes the way pnpm does. The prelude's `http_archive` is not used, and there is no `[root]` sub-target: a package's output is its root, and `//third-party/js:esbuild@0.23.0[bin/esbuild]` projects a declared bin. Packages are execution dependencies of the tree, so a package reached through trees is downloaded and unpacked once per execution platform, however many target platforms' trees are built; a package target built directly, or depended on by a rule of yours with a plain dep (for example through its `[bin/...]` sub-target or a `...` pattern), is unpacked again in the target configuration. Buck does the download and does not read `pudu vendor`'s cache, so a clean `buck-out` downloads again unless a remote cache is configured.
@@ -148,6 +152,8 @@ node_binary(
 ```
 
 The app's `node_modules` is a directory of links into the tree, so a tool that writes a new top-level entry (`node_modules/.cache`) keeps it in the app's output. A write inside a package directory still reaches the shared tree.
+
+`buck2 run` works from any directory in the project, and the program's working directory is the one you ran it from. A copy of the launcher (`buck2 build --out`), or a symlink to it, must be run from the project root.
 
 ### Build steps with `node_run`
 
@@ -428,7 +434,7 @@ registry              = "none"
 allow_local_overrides = true                  # false: a local fixup for a package with a community one is an error
 
 [scripts]
-allow = []      # packages whose lifecycle scripts are acknowledged (not run); buckify fails for any other script package
+allow = []      # packages whose lifecycle scripts are acknowledged (not run); buckify fails for any other script package a tree places
 
 [store]
 hoist = true    # pnpm's .pnpm/node_modules; false emits no hoisted directory
@@ -449,7 +455,7 @@ package_target = "pkg"                          # name of the target that provid
 
 pudu never runs `preinstall`, `install` or `postinstall` scripts, the same stance pnpm 10 takes: running them means arbitrary package code executing in every build, usually reaching the network, which forfeits the hermeticity you buckified for.
 
-`pudu buckify` goes further and fails when a package in the lockfile has a lifecycle script and is not named in `[scripts] allow`. The rule is pnpm's requires-build rule: a non-empty `preinstall`, `install` or `postinstall` script, a `binding.gyp` at the package root, or anything under `.hooks/`. Only packages that survive on at least one configured platform are checked. For one such package, `esbuild@0.23.0`, it prints:
+`pudu buckify` goes further and fails when a package that some tree places has a lifecycle script and is not named in `[scripts] allow`. The rule is pnpm's requires-build rule: a non-empty `preinstall`, `install` or `postinstall` script, a `binding.gyp` at the package root, or anything under `.hooks/`. Only packages that some tree places on some configured platform are checked: one kept out of every tree by platform, `omit_deps` or `replace_with` needs no entry. For one such package, `esbuild@0.23.0`, it prints:
 
 ```
 error: 1 package has a lifecycle script and is not in `[scripts] allow`:
@@ -469,7 +475,7 @@ error: 1 package has a lifecycle script and is not in `[scripts] allow`:
   and set `replace_with` in its fixup: see `pudu fixups show <package>`.
 ```
 
-The exit code is 3. Check each package, then paste the `allow` line into `pudu.toml`. The entry is a package name and covers every version of it. A listed package is emitted as usual with its script not run; `pudu buckify -v` lists them. An entry that matches no package with a script produces a warning, so a stale entry does not stay behind.
+The exit code is 3. Check each package, then paste the `allow` line into `pudu.toml`. The entry is a package name and covers every version of it. A listed package is emitted as usual with its script not run; `pudu buckify -v` lists them. An entry that matches no placed package with a script produces a warning, so a stale entry does not stay behind.
 
 If you are upgrading from a version without this gate, run `pudu buckify` once and list the packages it names.
 
@@ -565,7 +571,7 @@ extra_deps = ["//replacements:probe.txt"]
 
 - `runtime_env` is collected per tree from the packages placed in it on that platform. Two packages giving one name different values in one tree is an error from `pudu buckify` naming the tree, the variable, both packages and both values; equal values are fine. Names must match `[A-Za-z_][A-Za-z0-9_]*` and values may not contain control characters. A `$(` in a value must open `$(location <label>)` closed by `)`; anything else (`$(whoami)`, an unterminated macro) is an error, while a bare `$` is plain text. `runtime_env` cannot set `PATH` (the tree's `.bin` directory and the toolchain's Node are put on it for you), and a value may not contain the reserved text `%PUDU_ROOT%`.
 - Precedence: `node_binary` and `node_test` set a variable only if the process environment does not already have it (a variable that is set but empty counts as set). `node_run` sets it for every step unless the target's own `env` names it, and the target's `env` wins.
-- A value may hold `$(location //some:target)`, which Buck resolves to that target's output path. The path is relative to the project root for `node_binary` and `node_test`, so run those from the root (or `buck2 run --chdir <root>`); `node_run` makes it absolute, because its steps run in a scratch directory.
+- A value may hold `$(location //some:target)`, which Buck resolves to that target's output path. The variable holds an absolute path under all three rules, so it does not depend on the directory the program runs in.
 - The labels in `extra_deps` and `$(location …)` are written as given into the generated `BUCK` under the third-party directory, like `replace_with`: `//x:y` resolves from that file's cell root, not from `pudu.toml`'s directory when `[buck] package_prefix` is used, and those targets must be visible to the third-party package.
 - `extra_deps` are built and present whenever Node runs with a tree that holds the package: they are inputs of `node_binary`, `node_test` and `node_run`. They are not copied into `node_modules`.
 
@@ -603,7 +609,7 @@ Fixups for well-known packages need not be rewritten in every repository. `[fixu
 registry = "file:///abs/path/to/registry"   # an absolute path; "none" (the default) turns the layer off
 ```
 
-`pudu vendor` reads the registry and copies the fixups for the packages in your lockfile into `<third_party_dir>/community-fixups/`, with a `snapshot.toml` that records the registry and a hash of each copied directory. **Commit `community-fixups/`**, with `packages.toml`. A registry change is then a reviewable diff, and CI needs no registry: `pudu buckify` never reads the registry, the network or a cache outside the repository, and a community overlay is an ordinary Buck source under `community-fixups/`. `pudu vendor --check`, `buckify` and `buckify --check` fail with exit 5 when the snapshot is stale (the registry setting changed, a lockfile package's fixup is missing, a directory was edited or added by hand), and `pudu vendor` repairs it. Never edit the snapshot by hand. `registry = "none"` makes `pudu vendor` remove it. If your checkout rewrites line endings (`core.autocrlf`), add `community-fixups/** -text` to `.gitattributes` so the snapshot's bytes, which its hashes cover, stay as `pudu vendor` wrote them.
+`pudu vendor` reads the registry and copies the fixups for the packages in your lockfile into `<third_party_dir>/community-fixups/`, with a `snapshot.toml` that records the registry and a hash of each copied directory. **Commit `community-fixups/`**, with `packages.toml`. A registry change is then a reviewable diff, and CI needs no registry: `pudu buckify` never reads the registry, the network or a cache outside the repository, and a community overlay is an ordinary Buck source under `community-fixups/`. `pudu vendor --check`, `buckify` and `buckify --check` fail with exit 5 when the snapshot is stale (the registry setting changed, a lockfile package's fixup is missing, a directory was edited or added by hand), and `pudu vendor` repairs it. Never edit the snapshot by hand. `registry = "none"` makes `pudu vendor` remove it. If your checkout rewrites line endings (`core.autocrlf`), add `third-party/js/community-fixups/** -text` to the `.gitattributes` at the repository root, with the path your `third_party_dir` has there, so the snapshot's bytes, which its hashes cover, stay as `pudu vendor` wrote them.
 
 A `file://` registry is a local directory that each `pudu vendor` reads again, so a change in it is picked up by the next `pudu vendor`; the committed snapshot is what `buckify` uses, and `pudu config check` warns about it. `registry_rev` applies to a GitHub registry only: with a `file://` registry it is a configuration error. A relative `file://` path is a configuration error.
 
@@ -617,7 +623,7 @@ registry_rev = "0123456789abcdef0123456789abcdef01234567"
 
 `pudu fixups update` writes the pin. It resolves a revision (`--rev <branch, tag or commit>`; the default branch if omitted) to a commit, runs the whole of `pudu vendor` at it, prints what changed in the snapshot, and then, only if all of that succeeded, writes `registry_rev` in `pudu.toml`, leaving the rest of the file as it was. It does not change anything when the pin is already that commit and the snapshot is current, and a fixup at the new commit that does not validate leaves `pudu.toml` and the snapshot as they were. The output lists the packages added, changed (with their files) and removed in the snapshot, and the registry's number of fixups before and after; `git diff` then shows the lines. Until a registry is pinned, `pudu vendor`, `buckify` and their `--check` forms exit 3 and name `pudu fixups update`; `pudu config check` warns.
 
-`pudu vendor` downloads the pinned commit once, as a tarball from GitHub over HTTPS, and keeps its `fixups/` directory in a cache (`PUDU_CACHE_DIR`, else `pudu` under the operating system's cache directory); a later run reads the cache. Only `pudu vendor` and `pudu fixups update` use the network or the cache. `buckify`, `buckify --check`, `vendor --check`, `fixups show` and `config check` read the repository only; a snapshot taken at a different commit from the pin makes `buckify`, `buckify --check` and `vendor --check` exit 5, while `fixups show` and `config check` are offline and do not check. With `--no-network`, both commands work when the commit is cached and fail, naming the commit and the cache directory, when it is not; `fixups update --no-network` also needs `--rev` to be a full commit hash, since nothing else can be resolved. The registry must be public: pudu sends no credentials, and GitHub's unauthenticated rate limit applies. The archive has no checksum, so the trust is in TLS to GitHub and the commit hash in the URL, and the review is of the snapshot diff.
+`pudu vendor` downloads the pinned commit once, as a tarball from GitHub over HTTPS, and keeps its `fixups/` directory in a cache (`PUDU_CACHE_DIR`, else `pudu` under the operating system's cache directory); a later run reads the cache. Only `pudu vendor` and `pudu fixups update` use the network or the cache. `buckify`, `buckify --check`, `vendor --check`, `fixups show` and `config check` read the repository only; a snapshot taken at a different commit from the pin makes `buckify`, `buckify --check` and `vendor --check` exit 5. `fixups show` warns on stderr that the snapshot is stale and still succeeds; `config check` does not check. With `--no-network`, both commands work when the commit is cached and fail, naming the commit and the cache directory, when it is not; `fixups update --no-network` also needs `--rev` to be a full commit hash, since nothing else can be resolved. The registry must be public: pudu sends no credentials, and GitHub's unauthenticated rate limit applies. The archive has no checksum, so the trust is in TLS to GitHub and the commit hash in the URL, and the review is of the snapshot diff.
 
 **What a community fixup may hold.** `omit_deps`, `bin`, `overlay`, `labels`, and `runtime_env` values with no `$(...)`, in sections as in a local file. A shared file cannot name a target or a platform of your repository, so these are errors, each naming the file and the key: `replace_with`, `extra_deps`, `visibility`, a `runtime_env` value with `$(location ...)`, `replace_community`, `exclude_platforms`. A symbolic link anywhere in a registry fixup directory is an error.
 

@@ -325,7 +325,10 @@ fn expected_links(
             lands_at.insert(dest.clone(), store_dir(graph, &e.target));
             add("sibling", dest);
             for bin in bins_of_node(bins, &graph.nodes[&e.target]) {
-                add("sibling bin", format!(".pnpm/{tn}/node_modules/.bin/{bin}"));
+                add(
+                    "dependency bin",
+                    format!(".pnpm/{tn}/node_modules/{name}/node_modules/.bin/{bin}"),
+                );
             }
         }
     }

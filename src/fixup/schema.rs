@@ -339,7 +339,7 @@ fn bad_macro(value: &str) -> Option<String> {
         let ok = close.is_some_and(|c| {
             tail[2..c]
                 .strip_prefix("location ")
-                .is_some_and(is_buck_label)
+                .is_some_and(|label| is_buck_label(label.trim()))
         });
         if !ok {
             return Some(tail[..close.map_or(tail.len(), |c| c + 1)].to_string());
@@ -1015,6 +1015,8 @@ bin = { tool = "bin/tool.js" }
             "cost $",
             "$(location //x:y)",
             "p=$(location //x:y)/z:$(location c//a:b)",
+            "$(location  //x:y)",
+            "$(location //x:y )",
         ] {
             assert!(
                 FixupFile::parse(&format!("runtime_env = {{ A = '{ok}' }}\n")).is_ok(),
@@ -1027,6 +1029,7 @@ bin = { tool = "bin/tool.js" }
             ("$(location //x:y", "$(location //x:y"),
             ("$(location nope)", "$(location nope)"),
             ("$(location )", "$(location )"),
+            ("$(location //a b:c)", "$(location //a b:c)"),
             ("$(", "$("),
         ] {
             assert_eq!(

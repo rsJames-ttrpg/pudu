@@ -21,9 +21,10 @@ differ; the lockfile-drift check covers that difference.
 |---|---|
 | `oracle/hoist.txt` | `.pnpm/node_modules/`, one `<alias>\t<store dir>/node_modules/<name>` line per entry, in the `real` fixture's format; the workspace package is written `WORKSPACE` |
 | `oracle/hoist-bin.txt` | `.pnpm/node_modules/.bin/`, one `<bin name>\t<store dir>/node_modules/<name>/<path>` line per bin, read from pnpm's shell shims as `capture.sh` describes |
+| `oracle/pkg-bins.txt` | each package's own `.bin/` links, one path under `.pnpm/` per line, beside the package or inside it |
 | `oracle/bins.txt` | the bin map of each installed package, from its installed `package.json`; it stands in for the `packages.toml` entries `pudu vendor` would write |
 
-Regenerate all three together, and update the versions here.
+Regenerate all four together, and update the versions here.
 
 ## What each package is for
 
@@ -66,10 +67,15 @@ name wins). It does not pin:
   must look at the name;
 - names that collate differently from their bytes (`_` against the other
   punctuation, or uppercase), where `localeCompare` matters;
-- the importer's own `.bin/` and each package's `.bin/`, which the oracle
-  does not capture.
+- the importer's own `.bin/`, which the oracle does not capture;
+- which package wins a conflict in a package's own `.bin/`, or what each
+  link there points at: `pkg-bins.txt` records names only.
 
 Those are covered by unit tests in `src/buck/store.rs` only.
+
+`pkg-bins.txt` pins where a package's dependencies' bins are linked: inside
+the package, at `<dir>/node_modules/<name>/node_modules/.bin/`, and none
+beside it.
 
 Two differences from pnpm are known, not merely unpinned:
 

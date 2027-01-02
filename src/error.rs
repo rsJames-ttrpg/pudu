@@ -245,8 +245,11 @@ pub enum ConfigError {
     )]
     BadConstraintLabel { platform: String, label: String },
 
-    #[error("registry scope `{scope}` must start with `@`")]
-    #[diagnostic(code(pudu::config::bad_registry_scope))]
+    #[error("`[registry]` key `{scope}` is neither `default` nor a scope starting with `@`")]
+    #[diagnostic(
+        code(pudu::config::bad_registry_scope),
+        help("a `[registry]` key is `default` or an npm scope such as `@myorg`")
+    )]
     BadRegistryScope { scope: String },
 
     #[error("`[fixups].registry` value `{value}` is not recognized")]
@@ -333,7 +336,7 @@ pub enum ConfigError {
     )]
     BadToolchainBzl { label: String },
 
-    #[error("no platforms configured")]
+    #[error("`pudu.toml` has no `[platforms.<name>]` table")]
     #[diagnostic(
         code(pudu::config::no_platforms),
         help("add at least one `[platforms.<name>]` table")
@@ -667,7 +670,8 @@ pub enum FixupError {
 
     #[error(
         "{tree}, platform `{platform}`: `runtime_env` sets `{name}` to {first_value:?} for \
-         `{first_package}` and to {second_value:?} for `{second_package}`"
+         `{first_package}` and to {second_value:?} for `{second_package}`{}",
+        more_trees(*more)
     )]
     #[diagnostic(
         code(pudu::fixup::runtime_env_conflict),
@@ -684,6 +688,8 @@ pub enum FixupError {
         first_value: String,
         second_package: String,
         second_value: String,
+        /// How many trees after this one have the same conflict.
+        more: usize,
     },
 
     #[error("fixup file {}: bad cfg predicate `{predicate}`: {reason}", path.display())]
@@ -1391,6 +1397,15 @@ fn http_help(status: u16) -> String {
     }
 }
 
+/// What follows a conflict that `more` further trees share.
+fn more_trees(more: usize) -> String {
+    match more {
+        0 => String::new(),
+        1 => " (and in 1 more tree)".to_string(),
+        n => format!(" (and in {n} more trees)"),
+    }
+}
+
 impl VendorError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
@@ -1433,7 +1448,7 @@ pub enum ArchiveProblem {
     Collision { path: String },
     #[error("it holds more than {limit} entries under `fixups/`")]
     TooManyEntries { limit: usize },
-    #[error("it unpacks to more than {limit} bytes under `fixups/`")]
+    #[error("it unpacks to more than {limit} bytes")]
     TooLarge { limit: u64 },
     #[error("it is larger than {limit} bytes compressed")]
     TooLargeCompressed { limit: u64 },
@@ -2223,6 +2238,13 @@ mod tests {
             out.contains("remove `libc`, or change `os` to \"linux\""),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_count_of_further_trees_is_singular_for_one() {
+        assert_eq!(more_trees(0), "");
+        assert_eq!(more_trees(1), " (and in 1 more tree)");
+        assert_eq!(more_trees(2), " (and in 2 more trees)");
     }
 
     #[test]

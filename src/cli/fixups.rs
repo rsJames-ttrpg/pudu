@@ -7,7 +7,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use semver::Version;
 
-use crate::cli::context::{load_fixups, load_validated};
+use crate::cli::context::{load_fixups, load_validated, snapshot_staleness};
+use crate::config::Config;
 use crate::error::CliError;
 use crate::lock::Graph;
 
@@ -38,9 +39,39 @@ fn layer_block(heading: &str, path: &Path, base: &Path) -> Result<String> {
     ))
 }
 
+/// Say on stderr that the snapshot shown is out of date, or that it could not
+/// be checked. Advisory only: `show` goes on either way.
+fn warn_if_stale(config: &Config, graph: &Graph) {
+    let Ok(base) = std::env::current_dir() else {
+        return;
+    };
+    let third_party_dir = base.join(&config.third_party_dir);
+    let reasons = match snapshot_staleness(config, graph, &third_party_dir) {
+        Ok(reasons) => reasons,
+        Err(e) => {
+            eprintln!("warning: could not check the community snapshot: {e}");
+            return;
+        }
+    };
+    if reasons.is_empty() {
+        return;
+    }
+    // A parse error's reason spans several lines; the first says what is wrong.
+    let reasons: Vec<&str> = reasons
+        .iter()
+        .filter_map(|r| r.lines().map(str::trim).find(|l| !l.is_empty()))
+        .collect();
+    eprintln!(
+        "warning: the community snapshot is stale: {}; run `pudu vendor`",
+        reasons.join("; ")
+    );
+}
+
 pub fn show(package: &str) -> Result<()> {
     let (config, lockfile) = load_validated()?;
     let graph = Graph::build(&lockfile)?;
+    // Before loading, so it also explains errors a stale snapshot causes.
+    warn_if_stale(&config, &graph);
     let fixups = load_fixups(&config, &graph)?;
 
     // One entry per distinct version; peer-suffixed instances of a version

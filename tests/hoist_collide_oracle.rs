@@ -32,6 +32,10 @@
 //! The `.` tree's hoisted directory is then the workspace's, which the test
 //! checks link for link against `hoist.txt` before comparing bins, and
 //! `skipped_importer_installs_nothing` keeps that premise from rotting.
+//!
+//! `oracle/pkg-bins.txt` records where that install put each package's own
+//! `.bin/` links: all of them inside the package, at
+//! `<dir>/node_modules/<name>/node_modules/.bin/`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -264,4 +268,62 @@ fn reproduces_pnpms_hoisted_bins_of_the_colliding_workspace() {
         })
         .collect();
     assert_same("hoist-bin.txt", &bins, &pairs("hoist-bin.txt"));
+}
+
+/// Every link pudu's tree puts in a package's own `.bin/`, its path relative
+/// to `.pnpm/` as `pkg-bins.txt` writes it. The one tree is the whole virtual
+/// store, as `skipped_importer_installs_nothing` establishes.
+fn package_bin_links() -> BTreeSet<String> {
+    let (graph, _) = graph();
+    let installed = installed(&graph);
+    let tree = store::build(
+        &graph,
+        &entries(),
+        &TreeSpec {
+            importer: ".",
+            nodes: &installed,
+            kinds: ALL_KINDS,
+            hoist: true,
+            manifests: &BTreeMap::new(),
+            replaced: &BTreeMap::new(),
+        },
+    );
+    tree.links
+        .keys()
+        .filter(|dest| !dest.starts_with(HOISTED))
+        .filter_map(|dest| dest.strip_prefix(".pnpm/"))
+        .filter(|path| path.contains("/node_modules/.bin/"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn package_bin_oracle() -> BTreeSet<String> {
+    let lines: BTreeSet<String> = read("oracle/pkg-bins.txt")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(!lines.is_empty(), "pkg-bins.txt: the oracle is empty");
+    lines
+}
+
+/// Which bin names each store directory's package sees, wherever the `.bin/`
+/// holding them sits.
+#[test]
+fn links_the_bin_names_pnpm_links_for_each_package() {
+    let names = |paths: BTreeSet<String>| -> BTreeSet<(String, String)> {
+        paths
+            .iter()
+            .map(|p| {
+                let (dir, _) = p.split_once('/').expect("a store directory");
+                let (_, bin) = p.rsplit_once('/').expect("a bin name");
+                (dir.to_string(), bin.to_string())
+            })
+            .collect()
+    };
+    assert_eq!(names(package_bin_links()), names(package_bin_oracle()));
+}
+
+#[test]
+fn links_each_packages_bins_where_pnpm_does() {
+    assert_eq!(package_bin_links(), package_bin_oracle());
 }

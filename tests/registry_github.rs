@@ -814,6 +814,28 @@ fn a_failure_in_the_vendor_body_leaves_everything_as_it_was() {
 
 #[cfg(unix)]
 #[test]
+fn a_symlinked_pudu_toml_stays_a_link() {
+    let s = setup();
+    let _newer = two_commits(&s);
+    let gh = project(&s.server, None);
+    let link = gh.path().join("pudu.toml");
+    let real = gh.path().join("real/pudu.toml");
+    std::fs::create_dir(gh.path().join("real")).unwrap();
+    std::fs::rename(&link, &real).unwrap();
+    std::os::unix::fs::symlink("real/pudu.toml", &link).unwrap();
+
+    let (code, _, err) = run(gh.path(), &s.server, s.cache.path(), &["fixups", "update"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        Path::new("real/pudu.toml")
+    );
+    let text = std::fs::read_to_string(&real).unwrap();
+    assert!(text.contains(&pin_line(OTHER)), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_pin_that_cannot_be_written_names_the_commit_and_the_line_to_add() {
     use std::os::unix::fs::PermissionsExt as _;
     let s = setup();
